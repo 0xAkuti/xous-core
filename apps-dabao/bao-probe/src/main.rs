@@ -11,6 +11,9 @@
 mod bio;
 mod keys;
 mod map;
+mod phys;
+mod pl230;
+mod sce;
 mod usb;
 
 use core::fmt::Write;
@@ -25,11 +28,14 @@ pub const OP_KEYS_WRITE: usize = 3;
 pub const OP_USB: usize = 4;
 pub const OP_BIO: usize = 5;
 pub const OP_ALL: usize = 6;
+pub const OP_PL230: usize = 7;
+pub const OP_SCE: usize = 8;
 
 /// Buffer layout (little-endian u32 words unless noted):
 ///   [0]      in:  canary needle for the BIO search (0 = no search)
 ///   [1]      out: report text length in bytes
 ///   [2]      out: number of search hits written
+///   [3]      in:  virtual address of the canary in the sender (PL230 and SCE tests)
 ///   [4..]    out: up to MAX_HITS hits of HIT_WORDS words: address, then 8 words read there
 ///   TEXT_OFFSET..  out: report text (UTF-8)
 pub const BUF_LEN: usize = 16 * 1024;
@@ -61,18 +67,22 @@ macro_rules! say {
     ($r:expr, $($arg:tt)*) => { $r.line(format_args!($($arg)*)) };
 }
 
-fn run(op: usize, needle: u32, r: &mut Report) {
+fn run(op: usize, needle: u32, sender: Option<xous::PID>, target_va: u32, r: &mut Report) {
     match op {
         OP_MAP => map::run(r),
         OP_KEYS => keys::run(r, false),
         OP_KEYS_WRITE => keys::run(r, true),
         OP_USB => usb::run(r),
         OP_BIO => bio::run(r, needle),
+        OP_PL230 => pl230::run(r, sender, target_va),
+        OP_SCE => sce::run(r, sender, target_va),
         OP_ALL => {
             map::run(r);
             keys::run(r, false);
             usb::run(r);
             bio::run(r, needle);
+            pl230::run(r, sender, target_va);
+            sce::run(r, sender, target_va);
         }
         _ => say!(r, "unknown probe opcode {}", op),
     }
@@ -120,6 +130,7 @@ fn main() -> ! {
     loop {
         let mut msg = xous::receive_message(sid).unwrap();
         let op = msg.body.id();
+        let sender = msg.sender.pid();
         let Some(mem) = msg.body.memory_message_mut() else {
             log::warn!("bao-probe: opcode {} without a buffer, ignored", op);
             continue;
@@ -130,9 +141,10 @@ fn main() -> ! {
             continue;
         }
         let needle = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let target_va = u32::from_le_bytes(buf[12..16].try_into().unwrap());
         let mut r = Report::new();
         say!(r, "bao-probe PID {} (unprivileged app)", xous::process::id());
-        run(op, needle, &mut r);
+        run(op, needle, sender, target_va, &mut r);
         write_back(&mut buf[..BUF_LEN], &r);
         // dropping msg returns the buffer to the console
     }

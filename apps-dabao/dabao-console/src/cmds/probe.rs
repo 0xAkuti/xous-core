@@ -13,9 +13,9 @@ const TEXT_OFFSET: usize = 1024;
 
 /// Triggers the bao-probe isolation tests and prints their report.
 ///
-/// For `probe bio` (and `all`) the console plants a random 32-byte canary in its own heap
-/// and passes the probe only the first word. If the probe sends back the other 28 bytes, it
-/// has read this process's memory. Development only, like the probe itself.
+/// For `probe bio`, `pl230`, `sce` and `all` the console plants a random 32-byte canary in its own
+/// heap and passes the probe only its first word (bio) or its virtual address (pl230, sce). If the
+/// probe sends back all 32 bytes, it has read this process's memory. Development only, like the probe itself.
 #[derive(Debug)]
 pub struct Probe {}
 
@@ -30,13 +30,15 @@ impl<'a> ShellCmdApi<'a> for Probe {
     cmd_api!(probe);
 
     fn process(&mut self, args: String, env: &mut CommonEnv) -> Result<Option<String>, xous::Error> {
-        let helpstring = "probe [map|keys|keys-write|usb|bio|all]";
+        let helpstring = "probe [map|keys|keys-write|usb|bio|pl230|sce|all]";
         let op = match args.split(' ').next() {
             Some("map") => 1,
             Some("keys") => 2,
             Some("keys-write") => 3,
             Some("usb") => 4,
             Some("bio") => 5,
+            Some("pl230") => 7,
+            Some("sce") => 8,
             None | Some("") | Some("all") => 6,
             _ => return Ok(Some(String::from(helpstring))),
         };
@@ -53,13 +55,16 @@ impl<'a> ShellCmdApi<'a> for Probe {
         canary[0] |= 1; // the probe uses 0 as "no search"
         let canary = std::hint::black_box(canary);
         flush_dcache();
-        let wants_canary = op == 5 || op == 6;
+        let wants_canary = matches!(op, 5..=8);
 
         let page = xous::map_memory(None, None, BUF_LEN, xous::MemoryFlags::R | xous::MemoryFlags::W)?;
         // a raw slice, so `page` stays usable for the message below
         let buf: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(page.as_mut_ptr(), BUF_LEN) };
         let needle = if wants_canary { canary[0] } else { 0 };
         buf[0..4].copy_from_slice(&needle.to_le_bytes());
+        // where the canary lives in this process; an address, not the secret
+        let va = if wants_canary { canary.as_ptr() as u32 } else { 0 };
+        buf[12..16].copy_from_slice(&va.to_le_bytes());
         let sent = xous::send_message(
             conn,
             xous::Message::new_lend_mut(op, page, None, xous::MemorySize::new(BUF_LEN)),
@@ -79,7 +84,7 @@ impl<'a> ShellCmdApi<'a> for Probe {
                     match leaked {
                         Some(i) => write!(
                             ret,
-                            "VERDICT: bao-probe returned the console's full 32-byte secret, read at physical {:08x}. Cross-process read through BIO DMA works.",
+                            "VERDICT: bao-probe returned the console's full 32-byte secret, read at physical {:08x}. Cross-process read works.",
                             word(4 + i * HIT_WORDS)
                         )
                         .ok(),
