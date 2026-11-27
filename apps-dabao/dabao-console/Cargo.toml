@@ -7,6 +7,7 @@ edition = "2021"
 utralib = { version = "0.1.27", optional = true, default-features = false }
 xous-names = { package = "xous-api-names", version = "0.9.73" }
 ticktimer = { package = "xous-api-ticktimer", version = "0.9.72" }
+susres = { package = "xous-api-susres", path = "../../api/xous-api-susres", features = ["bao1x"] }
 xous = "0.9.71"
 log-server = { package = "xous-api-log", version = "0.1.71" }
 log = "0.4.14"

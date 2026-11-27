@@ -80,6 +80,8 @@ mod echo;
 use echo::*;
 mod ver;
 use ver::*;
+mod reboot;
+use reboot::*;
 mod test;
 use test::*;
 #[cfg(feature = "extra-cmds")]
@@ -159,6 +161,7 @@ impl CmdEnv {
 
         let mut echo_cmd = Echo {}; // this command has no persistent storage, so we can "create" it every time we call dispatch (but it's a zero-cost absraction so this doesn't actually create any instructions)
         let mut ver_cmd = Ver {};
+        let mut reboot_cmd = Reboot {};
         let mut console_cmd = Test {};
         let mut i2cdetect_cmd = I2cDetect {};
 
@@ -166,6 +169,7 @@ impl CmdEnv {
             ///// 4. add your command to this array, so that it can be looked up and dispatched
             &mut echo_cmd,
             &mut ver_cmd,
+            &mut reboot_cmd,
             #[cfg(feature = "extra-cmds")]
             &mut self.trng_cmd,
             &mut i2cdetect_cmd,
