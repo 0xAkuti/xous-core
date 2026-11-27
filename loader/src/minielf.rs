@@ -46,6 +46,9 @@ impl MiniElfSection {
     }
 
     pub fn no_copy(&self) -> bool { self.size_and_flags & (1 << 25) != 0 }
+
+    /// The raw second word of the section entry: size, with the flags in the top byte.
+    pub fn size_and_flags(&self) -> u32 { self.size_and_flags }
 }
 
 /// Describes a Mini ELF file, suitable for loading into RAM

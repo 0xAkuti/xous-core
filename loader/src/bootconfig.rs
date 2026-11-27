@@ -88,6 +88,10 @@ pub struct BootConfig {
     /// root swap page table of the process
     #[cfg(feature = "swap")]
     pub swap_root: &'static mut [usize],
+
+    /// Verified Bao app identities, by PID (`identity.rs`)
+    #[cfg(feature = "board-dabao")]
+    pub bao_apps: crate::identity::Table,
 }
 
 impl Default for BootConfig {
@@ -117,6 +121,8 @@ impl Default for BootConfig {
             last_swap_page: 0,
             #[cfg(feature = "swap")]
             swap_root: Default::default(),
+            #[cfg(feature = "board-dabao")]
+            bao_apps: crate::identity::Table::new(),
         }
     }
 }

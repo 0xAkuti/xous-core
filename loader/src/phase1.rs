@@ -70,6 +70,20 @@ pub fn phase_1(cfg: &mut BootConfig, detached_app: bool, fb: Option<&mut dyn Fra
         println!("Copying args");
         copy_args(cfg, detached_app);
     }
+
+    // Check the detached apps' Bao manifests now, while nothing runs yet (identity.rs).
+    #[cfg(feature = "board-dabao")]
+    if detached_app {
+        let app_args = crate::args::KernelArguments::new(
+            (bao1x_api::offsets::dabao::APP_RRAM_START + bao1x_api::signatures::SIGBLOCK_LEN) as *const usize,
+        );
+        let is_ini = |n: u32| n == u32::from_le_bytes(*b"IniE") || n == u32::from_le_bytes(*b"IniF");
+        let all = cfg.args.iter().filter(|t| is_ini(t.name)).count();
+        let apps = app_args.iter().filter(|t| t.name == u32::from_le_bytes(*b"IniF")).count();
+        // phase 2 numbers processes from 2 in tag order, and copy_args appended the apps last
+        let first_app_pid = 2 + all - apps;
+        cfg.bao_apps = crate::identity::build(cfg, &app_args, first_app_pid as u8);
+    }
     if VDBG {
         let check_iter = cfg.args.iter();
         for _a in check_iter {

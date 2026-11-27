@@ -12,38 +12,44 @@
 use crate::bootconfig::BootConfig;
 use crate::{PAGE_SIZE, XousPid, println};
 
-/// Owner recorded for reserved pages. The kernel never maps these pages itself.
+/// Owner recorded for pages no process may map. The kernel never maps these pages itself.
 const RESERVED_OWNER: XousPid = 1;
 
-/// `(name, start, length)`. Lengths are rounded up to whole pages.
-const RESERVED: &[(&str, usize, usize)] = &[
+/// `(name, start, length, owner)`. Lengths are rounded up to whole pages.
+const RESERVED: &[(&str, usize, usize, XousPid)] = &[
     // Crypto engine segment RAM and SFRs, except the TRNG page (0x4002e000), which the
     // hal-service maps at runtime.
-    ("SCE segment RAM", 0x4002_0000, 0x8000),
-    ("SCE global, DMA, hash, PKE, AES", 0x4002_8000, 0x6000),
-    ("SCE ALU", utralib::HW_ALU_BASE, PAGE_SIZE),
-    ("PL230 DMA", utralib::HW_PL230_BASE, PAGE_SIZE),
-    ("MDMA", utralib::HW_MDMA_BASE, PAGE_SIZE),
-    ("mailbox (APB)", utralib::HW_MBOX_APB_BASE, PAGE_SIZE),
-    ("mailbox (CSR)", utralib::HW_MAILBOX_BASE, PAGE_SIZE),
-    ("watchdog", utralib::HW_WDG_INTF_BASE, PAGE_SIZE),
-    ("COREUSER", utralib::HW_COREUSER_BASE, PAGE_SIZE),
+    ("SCE segment RAM", 0x4002_0000, 0x8000, RESERVED_OWNER),
+    ("SCE global, DMA, hash, PKE, AES", 0x4002_8000, 0x6000, RESERVED_OWNER),
+    ("SCE ALU", utralib::HW_ALU_BASE, PAGE_SIZE, RESERVED_OWNER),
+    ("PL230 DMA", utralib::HW_PL230_BASE, PAGE_SIZE, RESERVED_OWNER),
+    ("MDMA", utralib::HW_MDMA_BASE, PAGE_SIZE, RESERVED_OWNER),
+    ("mailbox (APB)", utralib::HW_MBOX_APB_BASE, PAGE_SIZE, RESERVED_OWNER),
+    ("mailbox (CSR)", utralib::HW_MAILBOX_BASE, PAGE_SIZE, RESERVED_OWNER),
+    ("watchdog", utralib::HW_WDG_INTF_BASE, PAGE_SIZE, RESERVED_OWNER),
+    ("COREUSER", utralib::HW_COREUSER_BASE, PAGE_SIZE, RESERVED_OWNER),
     // Pages of the USB controller window that usb-bao1x does not map.
-    ("USB controller (unused head)", utralib::HW_UDC_MEM, 0x2000),
+    ("USB controller (unused head)", utralib::HW_UDC_MEM, 0x2000, RESERVED_OWNER),
+    // Header page of the apps image, with the apps' Bao manifests: the keystore reads it to
+    // check app identities (identity.rs), so no app may claim it first.
+    ("apps image header", APPS_HEADER, PAGE_SIZE, crate::identity::KEYSTORE_PID),
 ];
 
-/// Marks every tracked page of `RESERVED` as owned by `RESERVED_OWNER`. Pages outside the
+/// The apps image starts one signature block before a page boundary, so its tags start on one.
+const APPS_HEADER: usize = bao1x_api::offsets::dabao::APP_RRAM_START + bao1x_api::signatures::SIGBLOCK_LEN;
+
+/// Marks every tracked page of `RESERVED` as owned by its listed owner. Pages outside the
 /// tracked regions can't be mapped by anyone and are skipped. A page that is already owned
 /// (by a process image) is left alone and reported.
 pub fn reserve_peripherals(cfg: &mut BootConfig) {
-    for &(name, start, len) in RESERVED {
+    for &(name, start, len, owner) in RESERVED {
         let mut reserved = 0;
         let mut untracked = 0;
         let mut addr = start & !(PAGE_SIZE - 1);
         while addr < start + len {
             match tracker_index(cfg, addr) {
                 Some(i) if cfg.extra_page_tracker[i] == 0 => {
-                    cfg.extra_page_tracker[i] = RESERVED_OWNER;
+                    cfg.extra_page_tracker[i] = owner;
                     reserved += 1;
                 }
                 Some(i) => {
