@@ -412,7 +412,9 @@ version = "0.1.0"
 dependencies = [
  "bao1x-api 0.1.4",
  "bao1x-hal",
+ "curve25519-dalek-bao1x",
  "keystore",
+ "keystore-api",
  "log",
  "usb-bao1x",
  "utralib 0.1.27",
@@ -3949,6 +3951,7 @@ dependencies = [
  "bao1x-hal-service",
  "byteorder",
  "cipher 0.4.4",
+ "curve25519-dalek-bao1x",
  "digest 0.10.7",
  "ed25519-dalek-compat",
  "hex 0.4.3",

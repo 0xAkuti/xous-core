@@ -406,6 +406,43 @@ impl Keystore {
         id?.ok_or(xous::Error::InternalError)
     }
 
+    fn bao_key_op(
+        &self,
+        op: Opcode,
+        purpose: &str,
+        input: &[u8; 32],
+    ) -> Result<[u8; 32], keystore_api::bao::KeyResult> {
+        use keystore_api::bao::{KeyOp, KeyResult};
+        let mut page = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)
+            .map_err(|_| KeyResult::NoAnswer)?;
+        KeyOp::request(unsafe { page.as_slice_mut() }, purpose.as_bytes(), input);
+        let sent = xous::send_message(
+            self.conn,
+            xous::Message::new_lend_mut(op.to_usize().unwrap(), page, None, xous::MemorySize::new(4096)),
+        );
+        let (r, out) = KeyOp::result(unsafe { page.as_slice() });
+        xous::unmap_memory(page).ok();
+        match (sent, r) {
+            (Ok(_), KeyResult::Ok) => Ok(out),
+            (Ok(_), r) => Err(r),
+            (Err(_), _) => Err(KeyResult::NoAnswer),
+        }
+    }
+
+    /// Public half of this app's X25519 key for `purpose` (Bao key service).
+    pub fn bao_x25519_public(&self, purpose: &str) -> Result<[u8; 32], keystore_api::bao::KeyResult> {
+        self.bao_key_op(Opcode::BaoX25519Public, purpose, &[0; 32])
+    }
+
+    /// X25519 shared secret between this app's key for `purpose` and `peer` (Bao key service).
+    pub fn bao_x25519_agree(
+        &self,
+        purpose: &str,
+        peer: &[u8; 32],
+    ) -> Result<[u8; 32], keystore_api::bao::KeyResult> {
+        self.bao_key_op(Opcode::BaoX25519Agree, purpose, peer)
+    }
+
     #[cfg(feature = "app-keys")]
     pub fn read_app_key(&self, index: usize) -> Result<[u8; 32], xous::Error> {
         let app_key = AppKey::ReadRequest { guard: APPKEY_GUARD, index };

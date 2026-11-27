@@ -34,6 +34,8 @@ pub fn keystore(sid: SID) -> ! {
     #[cfg(feature = "board-dabao")]
     let bao_apps = super::bao::load_identities();
     #[cfg(feature = "board-dabao")]
+    let mut bao_keys = super::bao::KeyService::new(store.bao_master_secret(&mut rram), store.is_developer());
+    #[cfg(feature = "board-dabao")]
     for (pid, id) in bao_apps.iter() {
         log::info!("app PID {}: {} v{} status {}", pid, id.app_id(), id.app_version, id.status);
     }
@@ -269,8 +271,21 @@ pub fn keystore(sid: SID) -> ! {
                     }
                 }
             }
+            #[cfg(feature = "board-dabao")]
+            Opcode::BaoX25519Public | Opcode::BaoX25519Agree => {
+                let agree = matches!(opcode, Opcode::BaoX25519Agree);
+                let sender = msg.sender.pid().map(|p| p.get());
+                let caller = bao_apps.iter().find(|(pid, _)| Some(*pid) == sender).map(|(_, id)| id);
+                bao_keys.ensure_master(|| store.bao_master_secret(&mut rram));
+                if let Some(mem) = msg.body.memory_message_mut() {
+                    let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
+                    if page.len() >= keystore_api::bao::KeyOp::LEN {
+                        bao_keys.x25519(caller, page, agree);
+                    }
+                }
+            }
             #[cfg(not(feature = "board-dabao"))]
-            Opcode::BaoWhoAmI => {}
+            Opcode::BaoWhoAmI | Opcode::BaoX25519Public | Opcode::BaoX25519Agree => {}
             Opcode::InvalidCall => {
                 log::error!("Invalid call in keystore: {:?}", opcode);
             }
@@ -287,6 +302,11 @@ fn caller_allowed(sender: Option<xous::PID>, opcode: &Opcode) -> bool {
     bao1x_hal::board::is_system_pid(sender.map(|p| p.get() as u32))
         || matches!(
             opcode,
-            Opcode::IsDeveloper | Opcode::GetFlags | Opcode::GetOneWayCounter | Opcode::BaoWhoAmI
+            Opcode::IsDeveloper
+                | Opcode::GetFlags
+                | Opcode::GetOneWayCounter
+                | Opcode::BaoWhoAmI
+                | Opcode::BaoX25519Public
+                | Opcode::BaoX25519Agree
         )
 }

@@ -119,3 +119,68 @@ fn parse_tags(page: &[u8]) -> Vec<([u8; 4], &[u8])> {
     }
     out
 }
+
+/// Per-app keys (Bao docs/app-identity.md, "Key derivation"). Keys are derived on demand from
+/// the device master secret and the caller's identity; they are never stored or returned.
+pub struct KeyService {
+    master: Option<zeroize::Zeroizing<[u8; 32]>>,
+    dev_mode: bool,
+}
+
+impl KeyService {
+    pub fn new(master: Option<zeroize::Zeroizing<[u8; 32]>>, dev_mode: bool) -> Self {
+        if master.is_none() {
+            log::error!("no Bao master secret: key operations will fail");
+        }
+        KeyService { master, dev_mode }
+    }
+
+    /// Retries setting up the master secret if that failed earlier (e.g. at boot).
+    pub fn ensure_master(&mut self, get: impl FnOnce() -> Option<zeroize::Zeroizing<[u8; 32]>>) {
+        if self.master.is_none() {
+            self.master = get();
+        }
+    }
+
+    /// `HKDF-SHA256(ikm = master, salt = "bao.keys.v1" || dev_mode, info = identity || kind ||
+    /// purpose)`. `kind` separates key types, so an X25519 key never doubles as another.
+    fn derive(&self, identity: &[u8; 32], kind: &[u8], purpose: &[u8]) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        let master = self.master.as_ref()?;
+        let salt = [&b"bao.keys.v1\0"[..], &[self.dev_mode as u8]].concat();
+        let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), &master[..]);
+        let mut out = zeroize::Zeroizing::new([0u8; 32]);
+        let len = [kind.len() as u8, purpose.len() as u8];
+        hk.expand_multi_info(&[identity, &len, kind, purpose], &mut out[..]).ok()?;
+        Some(out)
+    }
+
+    /// Handles a `KeyOp` page for `caller` (None: not a detached app). `agree` selects
+    /// `BaoX25519Agree` over `BaoX25519Public`.
+    pub fn x25519(&self, caller: Option<&Identity>, page: &mut [u8], agree: bool) {
+        use keystore_api::bao::{KeyOp, KeyResult};
+        let reply = |page: &mut [u8], r: KeyResult, out: &[u8; 32]| KeyOp::answer(page, r, out);
+        let Some(id) = caller.filter(|id| id.verified()) else {
+            return reply(page, KeyResult::NoIdentity, &[0; 32]);
+        };
+        if id.permissions & bao_manifest::perm::KEYS == 0 {
+            return reply(page, KeyResult::NoPermission, &[0; 32]);
+        }
+        let Some((purpose, input)) = KeyOp::parse(page) else {
+            return reply(page, KeyResult::BadInput, &[0; 32]);
+        };
+        let Some(sk) = self.derive(&id.identity, b"x25519", purpose) else {
+            return reply(page, KeyResult::NotReady, &[0; 32]);
+        };
+        let out = if agree {
+            let shared = bao_curve::montgomery::MontgomeryPoint(input).mul_clamped(*sk).to_bytes();
+            // a low-order peer point gives an all-zero secret (RFC 7748 section 6.1)
+            if shared.iter().all(|&b| b == 0) {
+                return reply(page, KeyResult::BadInput, &[0; 32]);
+            }
+            shared
+        } else {
+            bao_curve::montgomery::MontgomeryPoint::mul_base_clamped(*sk).to_bytes()
+        };
+        reply(page, KeyResult::Ok, &out)
+    }
+}

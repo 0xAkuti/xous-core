@@ -462,9 +462,63 @@ impl KeyStore {
         }
     }
 
+    /// The Bao device master secret (Bao docs/app-identity.md), in app-key slot
+    /// `MASTER_APP_KEY`, generated from the TRNG on first use and kept from then on.
+    ///
+    /// Its protection is the MMU (this process claims the whole data-slot region), the DMA
+    /// lockdown, and `AppKeyOp` refusing the reserved slots to everyone. The slot's hardware ACL
+    /// stays `Open`: once boot1 has sealed the RRAM controller, ACL writes from here fail
+    /// (tried on the board: `WriteError`), so a Fw0-only ACL needs a boot1 provisioning step.
+    #[cfg(feature = "board-dabao")]
+    pub fn bao_master_secret(&self, rram: &mut Reram) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        use bao1x_api::{PartitionAccess, RwPerms, SlotIndex};
+
+        let index = keystore_api::bao::MASTER_APP_KEY + bao1x_api::common::APPLICATION.get_base();
+        let slot = SlotIndex::Data(index, PartitionAccess::Open, RwPerms::ReadWrite);
+        let blank = |v: &[u8]| v.iter().all(|&b| b == 0) || v.iter().all(|&b| b == 0xff);
+        match self.slot_mgr.read(&slot) {
+            Ok(v) if !blank(v) => {
+                let mut m = zeroize::Zeroizing::new([0u8; 32]);
+                m.copy_from_slice(v);
+                return Some(m);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::error!("can't read the master secret slot: {:?}", e);
+                return None;
+            }
+        }
+
+        log::info!("generating the Bao master secret");
+        let xns = xous_names::XousNames::new().unwrap();
+        let mut trng = bao1x_hal_service::trng::Trng::new(&xns).ok()?;
+        let mut m = zeroize::Zeroizing::new([0u8; 32]);
+        trng.fill_bytes(&mut m[..]);
+        if blank(&m[..]) {
+            log::error!("TRNG returned a blank secret");
+            return None;
+        }
+        if let Err(e) = self.slot_mgr.write(rram, &slot, &m[..]) {
+            log::error!("can't store the master secret: {:?}", e);
+            return None;
+        }
+        match self.slot_mgr.read(&slot) {
+            Ok(v) if v == &m[..] => Some(m),
+            _ => {
+                log::error!("master secret did not read back");
+                None
+            }
+        }
+    }
+
     #[cfg(feature = "app-keys")]
     pub fn read_app_key(&self, index: usize) -> Result<[u8; 32], xous::Error> {
         use bao1x_api::common::APPLICATION;
+        // the key service's own slots (master secret) are never handed out
+        #[cfg(feature = "board-dabao")]
+        if keystore_api::bao::RESERVED_APP_KEYS.contains(&index) {
+            return Err(xous::Error::AccessDenied);
+        }
         let real_index = index + bao1x_api::common::APPLICATION.get_base();
         if real_index < APPLICATION.get_base() || real_index >= APPLICATION.get_base() + APPLICATION.len() {
             return Err(xous::Error::AccessDenied);
@@ -487,6 +541,11 @@ impl KeyStore {
     // indices are absolute offsets
     pub fn write_app_key(&self, rram: &mut Reram, index: usize, data: [u8; 32]) -> Result<(), xous::Error> {
         use bao1x_api::common::APPLICATION;
+        // the key service's own slots (master secret) are never handed out
+        #[cfg(feature = "board-dabao")]
+        if keystore_api::bao::RESERVED_APP_KEYS.contains(&index) {
+            return Err(xous::Error::AccessDenied);
+        }
         let real_index = index + bao1x_api::common::APPLICATION.get_base();
         if real_index < APPLICATION.get_base() || real_index >= APPLICATION.get_base() + APPLICATION.len() {
             return Err(xous::Error::AccessDenied);

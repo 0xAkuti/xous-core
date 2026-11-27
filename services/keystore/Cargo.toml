@@ -69,6 +69,8 @@ xous-swapper = { path = "../xous-swapper", optional = true } # contains spinor
 # Bao app manifests (docs/app-identity.md in the Bao repo), checked with the software
 # ed25519 below (curve25519-dalek-bao1x has no crypto-engine backend).
 bao-manifest = { path = "../../libs/bao-manifest", optional = true }
+# X25519 for Bao app keys; curve25519-dalek-bao1x defaults to a software backend on riscv32.
+bao-curve = { package = "curve25519-dalek-bao1x", path = "../../bao1x-boot/curve25519-dalek-bao1x", default-features = false, optional = true }
 ed25519-dalek = { package = "ed25519-dalek-compat", path = "../../bao1x-boot/ed25519-dalek-compat", default-features = false, features = [
     "digest",
     "zeroize",
@@ -141,6 +143,7 @@ board-baosor = [
 loader-baosor = []
 board-dabao = [
     "bao-manifest",
+    "bao-curve",
     "ed25519-dalek",
     "utralib/bao1x",
     "keystore-api/gen2",
