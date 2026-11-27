@@ -9,6 +9,8 @@ pub mod gen2_api;
 #[cfg(feature = "gen2")]
 pub use gen2_api::*;
 
+#[cfg(all(feature = "gen2", feature = "std"))]
+pub mod bao;
 pub mod common;
 pub use common::*;
 pub mod rkyv_enum;

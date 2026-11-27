@@ -41,6 +41,11 @@ pub enum Opcode {
     Bootwait = 4096,
     IsDeveloper = 4097,
 
+    // ----- Bao key service (Bao docs/app-identity.md). Open to apps; answers per caller -----
+    /// The caller's app identity as the loader verified it. Lent-mutable page, layout in
+    /// `bao::Identity`.
+    BaoWhoAmI = 8192,
+
     /// Used to map unknown opcodes
     InvalidCall = 65535,
 }
