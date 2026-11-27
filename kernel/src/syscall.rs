@@ -1201,9 +1201,13 @@ pub fn handle_inner(pid: PID, tid: TID, in_irq: bool, call: SysCall) -> SysCallR
             }
         }
         #[cfg(feature = "v2p")]
-        SysCall::VirtToPhysPid(pid, vaddr) => {
-            if vaddr < USER_AREA_END {
-                let phys_addr = crate::arch::mem::virt_to_phys_pid(pid, vaddr as usize);
+        SysCall::VirtToPhysPid(target_pid, vaddr) => {
+            if target_pid != pid {
+                // Another process's physical addresses are what a DMA engine needs to read
+                // its memory, so a process may only translate its own addresses.
+                Err(xous_kernel::Error::AccessDenied)
+            } else if vaddr < USER_AREA_END {
+                let phys_addr = crate::arch::mem::virt_to_phys_pid(target_pid, vaddr as usize);
                 match phys_addr {
                     Ok(pa) => Ok(xous_kernel::Result::Scalar1(pa)),
                     Err(_) => Err(xous_kernel::Error::BadAddress),
