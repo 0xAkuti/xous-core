@@ -290,6 +290,15 @@ pub(crate) fn main_hw() -> ! {
         let msg = msg_opt.as_mut().unwrap();
         let opcode = num_traits::FromPrimitive::from_usize(msg.body.id()).unwrap_or(Opcode::InvalidCall);
         log::debug!("{:?}", opcode);
+        // USB reaches the host: an app that could hook serial or send key codes could read the
+        // console or type into the host. Only system processes may use it on dabao; apps will
+        // get a framed channel through a router service instead.
+        #[cfg(feature = "board-dabao")]
+        if !bao1x_hal::board::is_system_pid(msg.sender.pid().map(|p| p.get() as u32)) {
+            log::warn!("refused {:?} from PID {:?}", opcode, msg.sender.pid());
+            // the reply at the top of the loop hands the message back unprocessed
+            continue;
+        }
         if cu.double_lock_detected() {
             log::warn!(
                 "Double lock error detected in USB stack. Meditations: services/usb-bao1x/src/hw.rs@226 (composite_handler inner loop) and consider adding more IRQ enable/disable similar to libs/bao1x-hal/src/usb/driver.rs@2549 (write impl)"
