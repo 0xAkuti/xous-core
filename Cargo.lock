@@ -399,6 +399,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bao-probe"
+version = "0.1.0"
+dependencies = [
+ "bao1x-api 0.1.4",
+ "bao1x-hal",
+ "keystore",
+ "log",
+ "usb-bao1x",
+ "utralib 0.1.27",
+ "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
+ "xous-api-log",
+ "xous-api-names",
+]
+
+[[package]]
 name = "bao-video"
 version = "0.1.0"
 dependencies = [

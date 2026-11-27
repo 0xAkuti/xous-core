@@ -1,0 +1,139 @@
+//! bao-probe: an unprivileged app that tests what an ordinary Xous process can reach on a
+//! Dabao. It answers the Bao day-1 checks (HANDOFF B5 #2, #3, #5 and the app-key slot test)
+//! with measurements on the board instead of source reading.
+//!
+//! It is driven by the dabao-console `probe` command: the console lends a buffer, the probe
+//! runs one test group and writes a text report (and, for the BIO test, raw search hits)
+//! back into it. The probe holds no privileges and uses only calls any app can make.
+//!
+//! Development tool. It deliberately pokes at other processes' resources; never ship it.
+
+mod bio;
+mod keys;
+mod map;
+mod usb;
+
+use core::fmt::Write;
+
+/// Name the console connects to. Duplicated in dabao-console `cmds/probe.rs`.
+pub const SERVER_NAME: &str = "bao-probe";
+
+/// Opcodes, also duplicated in the console. Each takes a lent-mutable buffer.
+pub const OP_MAP: usize = 1;
+pub const OP_KEYS: usize = 2;
+pub const OP_KEYS_WRITE: usize = 3;
+pub const OP_USB: usize = 4;
+pub const OP_BIO: usize = 5;
+pub const OP_ALL: usize = 6;
+
+/// Buffer layout (little-endian u32 words unless noted):
+///   [0]      in:  canary needle for the BIO search (0 = no search)
+///   [1]      out: report text length in bytes
+///   [2]      out: number of search hits written
+///   [4..]    out: up to MAX_HITS hits of HIT_WORDS words: address, then 8 words read there
+///   TEXT_OFFSET..  out: report text (UTF-8)
+pub const BUF_LEN: usize = 16 * 1024;
+pub const MAX_HITS: usize = 16;
+pub const HIT_WORDS: usize = 9;
+pub const TEXT_OFFSET: usize = 1024;
+
+pub struct Hit {
+    pub addr: u32,
+    pub words: [u32; 8],
+}
+
+pub struct Report {
+    pub text: String,
+    pub hits: Vec<Hit>,
+}
+
+impl Report {
+    fn new() -> Self { Self { text: String::new(), hits: Vec::new() } }
+
+    pub fn line(&mut self, s: core::fmt::Arguments) {
+        self.text.write_fmt(s).ok();
+        self.text.push('\n');
+    }
+}
+
+#[macro_export]
+macro_rules! say {
+    ($r:expr, $($arg:tt)*) => { $r.line(format_args!($($arg)*)) };
+}
+
+fn run(op: usize, needle: u32, r: &mut Report) {
+    match op {
+        OP_MAP => map::run(r),
+        OP_KEYS => keys::run(r, false),
+        OP_KEYS_WRITE => keys::run(r, true),
+        OP_USB => usb::run(r),
+        OP_BIO => bio::run(r, needle),
+        OP_ALL => {
+            map::run(r);
+            keys::run(r, false);
+            usb::run(r);
+            bio::run(r, needle);
+        }
+        _ => say!(r, "unknown probe opcode {}", op),
+    }
+}
+
+fn write_back(buf: &mut [u8], r: &Report) {
+    let put = |buf: &mut [u8], word: usize, v: u32| {
+        buf[word * 4..word * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let nhits = r.hits.len().min(MAX_HITS);
+    for (i, h) in r.hits.iter().take(nhits).enumerate() {
+        let base = 4 + i * HIT_WORDS;
+        put(buf, base, h.addr);
+        for (j, w) in h.words.iter().enumerate() {
+            put(buf, base + 1 + j, *w);
+        }
+    }
+    put(buf, 2, nhits as u32);
+
+    let text = r.text.as_bytes();
+    let room = buf.len() - TEXT_OFFSET;
+    let n = if text.len() > room {
+        // keep the report valid UTF-8 when truncating
+        let mut n = room;
+        while !r.text.is_char_boundary(n) {
+            n -= 1;
+        }
+        n
+    } else {
+        text.len()
+    };
+    buf[TEXT_OFFSET..TEXT_OFFSET + n].copy_from_slice(&text[..n]);
+    put(buf, 1, n as u32);
+}
+
+fn main() -> ! {
+    log_server::init_wait().unwrap();
+    log::set_max_level(log::LevelFilter::Info);
+
+    let xns = xous_names::XousNames::new().unwrap();
+    // no connection limit: the probe is a dev tool and the console connects on demand
+    let sid = xns.register_name(SERVER_NAME, None).expect("can't register bao-probe");
+    log::info!("bao-probe ready, PID {}", xous::process::id());
+
+    loop {
+        let mut msg = xous::receive_message(sid).unwrap();
+        let op = msg.body.id();
+        let Some(mem) = msg.body.memory_message_mut() else {
+            log::warn!("bao-probe: opcode {} without a buffer, ignored", op);
+            continue;
+        };
+        let buf: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
+        if buf.len() < BUF_LEN {
+            log::warn!("bao-probe: buffer too small ({} bytes)", buf.len());
+            continue;
+        }
+        let needle = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let mut r = Report::new();
+        say!(r, "bao-probe PID {} (unprivileged app)", xous::process::id());
+        run(op, needle, &mut r);
+        write_back(&mut buf[..BUF_LEN], &r);
+        // dropping msg returns the buffer to the console
+    }
+}
