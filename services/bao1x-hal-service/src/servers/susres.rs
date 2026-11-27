@@ -106,6 +106,16 @@ fn susres_service() {
     let mut gated_pids = Vec::<xous::MessageSender>::new();
     loop {
         let msg = xous::receive_message(susres_sid).unwrap();
+        // Any process can connect here; on dabao only system processes may reset the chip.
+        #[cfg(feature = "board-dabao")]
+        if matches!(
+            FromPrimitive::from_usize(msg.body.id()),
+            Some(Opcode::RebootRequest | Opcode::RebootCpuConfirm | Opcode::RebootSocConfirm)
+        ) && !bao1x_hal::board::is_system_pid(msg.sender.pid().map(|p| p.get() as u32))
+        {
+            log::warn!("refused reboot op {} from PID {:?}", msg.body.id(), msg.sender.pid());
+            continue;
+        }
         if reboot_requested {
             match FromPrimitive::from_usize(msg.body.id()) {
                 Some(Opcode::RebootCpuConfirm) => {
