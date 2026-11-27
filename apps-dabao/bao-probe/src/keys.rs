@@ -39,6 +39,19 @@ pub fn run(r: &mut Report, write: bool) {
     }
     let ks = keystore::Keystore::new(&xns);
 
+    match ks.bao_whoami() {
+        Ok(id) if id.verified() => say!(
+            r,
+            "  whoami: {} v{} (verified), identity {}, perms {:#x}",
+            id.app_id(),
+            id.app_version,
+            short(&id.identity),
+            id.permissions
+        ),
+        Ok(id) => say!(r, "  whoami: no identity (status {})", id.status),
+        Err(e) => say!(r, "  whoami: failed ({:?})", e),
+    }
+
     if write {
         match ks.write_app_key(MARKER_INDEX, MARKER) {
             Ok(()) => say!(r, "  write marker to app key {}: accepted", MARKER_INDEX),
