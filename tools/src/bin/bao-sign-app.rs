@@ -7,7 +7,7 @@
 //!   bao-sign-app sign <keyfile> <elf> <app-id> <app-version> <permissions> <out>
 //!
 //! `<keyfile>` holds the 32-byte ed25519 secret as hex. `<permissions>` is a comma list of
-//! keys, usb-frames, user-presence (or "none").
+//! names from `bao_manifest::perm::NAMES` (or "none").
 
 use std::fs;
 use std::io::Write;
@@ -37,12 +37,11 @@ fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{:02x}", x)).collect() }
 fn parse_perms(s: &str) -> Res<u32> {
     let mut p = 0;
     for name in s.split(',').filter(|n| !n.is_empty() && *n != "none") {
-        p |= match name {
-            "keys" => perm::KEYS,
-            "usb-frames" => perm::USB_FRAMES,
-            "user-presence" => perm::USER_PRESENCE,
-            other => return Err(format!("unknown permission {other}").into()),
-        };
+        let (_, bit) = perm::NAMES
+            .iter()
+            .find(|(n, _)| *n == name)
+            .ok_or_else(|| format!("unknown permission {name}"))?;
+        p |= bit;
     }
     Ok(p)
 }

@@ -39,6 +39,26 @@ pub mod perm {
     pub const USB_FRAMES: u32 = 1 << 1;
     /// The app may ask for a touch (user presence).
     pub const USER_PRESENCE: u32 = 1 << 2;
+
+    // System permissions, for development tools like dabao-console. They replace trust by
+    // position in the image; only the owner's bundle signature decides who gets them.
+    /// Full use of the USB device: serial console hooks, CDC writes, keystrokes to the host.
+    pub const HOST_CONSOLE: u32 = 1 << 8;
+    /// Reset the chip.
+    pub const RESET: u32 = 1 << 9;
+    /// Raw keystore operations: app-key slots outside the Bao range, wrap/unwrap oracle,
+    /// ephemeral key, flags, bootwait, counters.
+    pub const KEYSTORE_ADMIN: u32 = 1 << 10;
+
+    /// (name, bit) for tools that read and print permissions.
+    pub const NAMES: &[(&str, u32)] = &[
+        ("keys", KEYS),
+        ("usb-frames", USB_FRAMES),
+        ("user-presence", USER_PRESENCE),
+        ("host-console", HOST_CONSOLE),
+        ("reset", RESET),
+        ("keystore-admin", KEYSTORE_ADMIN),
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
