@@ -7,6 +7,7 @@ use std::fs::File;
 
 use clap::{App, Arg};
 use xous_tools::elf::read_minielf;
+use xous_tools::tags::baoa::BaoA;
 use xous_tools::tags::inif::IniF;
 use xous_tools::tags::pnam::ProcessNames;
 use xous_tools::utils::parse_u32;
@@ -27,6 +28,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .multiple(true)
                 .number_of_values(1)
                 .help("Initial program to load from FLASH"),
+        )
+        .arg(
+            Arg::with_name("manifest")
+                .long("manifest")
+                .takes_value(true)
+                .multiple(true)
+                .number_of_values(1)
+                .value_name("APP=FILE")
+                .help("Signed Bao manifest (from bao-sign-app) for the --inif program named APP"),
         )
         .arg(
             Arg::with_name("output")
@@ -71,6 +81,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             pid += 1;
             let init = read_minielf(init_path).expect("couldn't parse init file");
             args.add(IniF::new(init.entry_point, init.sections, init.program, init.alignment_offset));
+        }
+    }
+
+    // Bao manifests, bound to their app by index. The code hash is checked here too, so a
+    // stale manifest fails the build instead of leaving the app without an identity.
+    let inifs: Vec<&str> = matches.values_of("inif").map(|v| v.collect()).unwrap_or_default();
+    if let Some(specs) = matches.values_of("manifest") {
+        for spec in specs {
+            let (app, file) = spec.split_once('=').ok_or("--manifest takes APP=FILE")?;
+            let index = inifs
+                .iter()
+                .position(|p| std::path::Path::new(p).file_stem().and_then(|s| s.to_str()) == Some(app))
+                .ok_or_else(|| format!("--manifest {app}: no --inif program of that name"))?;
+            let bytes = std::fs::read(file)?;
+            let manifest =
+                bao_manifest::Manifest::parse(&bytes).map_err(|e| format!("{file}: bad manifest ({e:?})"))?;
+            if manifest.code_hash != xous_tools::bao::elf_code_hash(inifs[index])? {
+                return Err(format!("{file}: code hash does not match {} (re-sign the app)", inifs[index]).into());
+            }
+            args.add(BaoA::new(index as u32, manifest));
         }
     }
 
