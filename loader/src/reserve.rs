@@ -1,0 +1,73 @@
+//! Boot-time reservation of MMIO pages that no process may map.
+//!
+//! The kernel hands an unowned MMIO page to the first process that asks for it. On dabao no
+//! service uses the pages below, so any detached app could map them: the crypto engine and its
+//! DMA read any physical address, the PL230 and MDMA are DMA engines, the watchdog and mailbox
+//! can reset or disturb the system, and COREUSER maps process IDs to hardware key-slot users.
+//!
+//! Claiming them from a service at startup would race the apps, which start at the same time.
+//! Here the loader records PID 1 (the kernel) as their owner before any process runs, so every
+//! `MapMemory` of them from userspace fails with `MemoryInUse`.
+
+use crate::bootconfig::BootConfig;
+use crate::{PAGE_SIZE, XousPid, println};
+
+/// Owner recorded for reserved pages. The kernel never maps these pages itself.
+const RESERVED_OWNER: XousPid = 1;
+
+/// `(name, start, length)`. Lengths are rounded up to whole pages.
+const RESERVED: &[(&str, usize, usize)] = &[
+    // Crypto engine segment RAM and SFRs, except the TRNG page (0x4002e000), which the
+    // hal-service maps at runtime.
+    ("SCE segment RAM", 0x4002_0000, 0x8000),
+    ("SCE global, DMA, hash, PKE, AES", 0x4002_8000, 0x6000),
+    ("SCE ALU", utralib::HW_ALU_BASE, PAGE_SIZE),
+    ("PL230 DMA", utralib::HW_PL230_BASE, PAGE_SIZE),
+    ("MDMA", utralib::HW_MDMA_BASE, PAGE_SIZE),
+    ("mailbox (APB)", utralib::HW_MBOX_APB_BASE, PAGE_SIZE),
+    ("mailbox (CSR)", utralib::HW_MAILBOX_BASE, PAGE_SIZE),
+    ("watchdog", utralib::HW_WDG_INTF_BASE, PAGE_SIZE),
+    ("COREUSER", utralib::HW_COREUSER_BASE, PAGE_SIZE),
+    // Pages of the USB controller window that usb-bao1x does not map.
+    ("USB controller (unused head)", utralib::HW_UDC_MEM, 0x2000),
+];
+
+/// Marks every tracked page of `RESERVED` as owned by `RESERVED_OWNER`. Pages outside the
+/// tracked regions can't be mapped by anyone and are skipped. A page that is already owned
+/// (by a process image) is left alone and reported.
+pub fn reserve_peripherals(cfg: &mut BootConfig) {
+    for &(name, start, len) in RESERVED {
+        let mut reserved = 0;
+        let mut untracked = 0;
+        let mut addr = start & !(PAGE_SIZE - 1);
+        while addr < start + len {
+            match tracker_index(cfg, addr) {
+                Some(i) if cfg.extra_page_tracker[i] == 0 => {
+                    cfg.extra_page_tracker[i] = RESERVED_OWNER;
+                    reserved += 1;
+                }
+                Some(i) => {
+                    println!("  reserve {}: {:08x} already owned by {}", name, addr, cfg.extra_page_tracker[i]);
+                }
+                None => untracked += 1,
+            }
+            addr += PAGE_SIZE;
+        }
+        println!("  reserved {} ({:08x}): {} pages, {} untracked", name, start, reserved, untracked);
+    }
+}
+
+/// Index of `addr` in the extra page tracker, using the same layout as the kernel
+/// (`kernel/src/mem.rs`): regions in order, each `length / PAGE_SIZE` pages.
+fn tracker_index(cfg: &BootConfig, addr: usize) -> Option<usize> {
+    let mut offset = 0;
+    for region in cfg.regions.iter() {
+        let rstart = region.start as usize;
+        let pages = region.length as usize / PAGE_SIZE;
+        if addr >= rstart && addr < rstart + pages * PAGE_SIZE {
+            return Some(offset + (addr - rstart) / PAGE_SIZE);
+        }
+        offset += pages;
+    }
+    None
+}

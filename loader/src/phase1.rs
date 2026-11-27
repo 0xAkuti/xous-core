@@ -57,6 +57,12 @@ pub fn phase_1(cfg: &mut BootConfig, detached_app: bool, fb: Option<&mut dyn Fra
     println!("Allocating processes");
     allocate_processes(cfg);
 
+    #[cfg(feature = "board-dabao")]
+    {
+        println!("Reserving peripherals");
+        crate::reserve::reserve_peripherals(cfg);
+    }
+
     // Copy the arguments, if requested
     if cfg.no_copy {
         // TODO: place args into cfg.args

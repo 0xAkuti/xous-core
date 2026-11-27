@@ -86,6 +86,8 @@ mod murmur3;
 mod phase1;
 mod phase2;
 mod platform;
+#[cfg(feature = "board-dabao")]
+mod reserve;
 #[cfg(feature = "swap")]
 pub mod swap;
 
