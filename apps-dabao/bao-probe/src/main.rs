@@ -34,6 +34,7 @@ pub const OP_SCE: usize = 8;
 pub const OP_REBOOT: usize = 9;
 /// Ends the probe after replying, so the console can test PID reuse (`probe spawn`).
 pub const OP_EXIT: usize = 10;
+pub const OP_SPAWN: usize = 11;
 
 /// Buffer layout (little-endian u32 words unless noted):
 ///   [0]      in:  canary needle for the BIO search (0 = no search)
@@ -82,6 +83,7 @@ fn run(op: usize, needle: u32, sender: Option<xous::PID>, target_va: u32, r: &mu
         OP_SCE => sce::run(r, sender, target_va),
         OP_REBOOT => lifecycle::reboot(r),
         OP_EXIT => lifecycle::exit_note(r),
+        OP_SPAWN => lifecycle::spawn(r),
         OP_ALL => {
             map::run(r);
             keys::run(r, false);

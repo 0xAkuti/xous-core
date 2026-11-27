@@ -32,3 +32,18 @@ pub fn exit_note(r: &mut Report) {
     say!(r, "== exit: bao-probe ends now; its PID {} is free ==", xous::process::id());
     say!(r, "  run `probe spawn` to see which PID the next new process gets");
 }
+
+pub fn spawn(r: &mut Report) {
+    say!(r, "== spawn-app: CreateProcess from an app ==");
+    // addi a0, zero, 22 (TerminateProcess); addi a1, zero, 0; ecall; j .
+    const STUB: [u32; 4] = [0x0160_0513, 0x0000_0593, 0x0000_0073, 0x0000_006f];
+    let mut code = [0u8; 16];
+    for (i, w) in STUB.iter().enumerate() {
+        code[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let at = xous::MemoryAddress::new(0x2000_0000).unwrap();
+    match xous::create_process(xous::ProcessArgs::new(&code, at, at)) {
+        Ok(p) => say!(r, "  new process got PID {}: apps can start unsigned code", p.pid),
+        Err(e) => say!(r, "  CreateProcess refused ({:?})", e),
+    }
+}
