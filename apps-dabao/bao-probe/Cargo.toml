@@ -14,6 +14,8 @@ bao1x-api = { path = "../../libs/bao1x-api" }
 bao1x-hal = { path = "../../libs/bao1x-hal", features = ["std"], optional = true }
 usb-bao1x = { path = "../../services/usb-bao1x" }
 keystore = { path = "../../services/keystore", features = ["board-dabao"] }
+keystore-api = { path = "../../libs/keystore-api", features = ["gen2"] }
+bao-curve = { package = "curve25519-dalek-bao1x", path = "../../bao1x-boot/curve25519-dalek-bao1x", default-features = false }
 susres = { package = "xous-api-susres", path = "../../api/xous-api-susres", features = ["bao1x"] }
 ticktimer = { package = "xous-api-ticktimer", version = "0.9.72" }
 

@@ -51,6 +51,7 @@ pub fn run(r: &mut Report, write: bool) {
         Ok(id) => say!(r, "  whoami: no identity (status {})", id.status),
         Err(e) => say!(r, "  whoami: failed ({:?})", e),
     }
+    x25519_checks(r, &ks);
 
     if write {
         match ks.write_app_key(MARKER_INDEX, MARKER) {
@@ -80,3 +81,35 @@ pub fn run(r: &mut Report, write: bool) {
 }
 
 const KEYSTORE_NAME: &str = "_Keystore server_";
+
+/// Bao key service: the app's X25519 key for a purpose, checked against a local computation.
+fn x25519_checks(r: &mut Report, ks: &keystore::Keystore) {
+    use bao_curve::montgomery::MontgomeryPoint;
+    let hex8 = |b: &[u8; 32]| b[..8].iter().map(|x| format!("{:02x}", x)).collect::<String>();
+    let public = match ks.bao_x25519_public("probe") {
+        Ok(p) => {
+            say!(r, "  x25519 public (probe): {}..", hex8(&p));
+            p
+        }
+        Err(e) => {
+            say!(r, "  x25519 public (probe): refused ({:?})", e);
+            return;
+        }
+    };
+    match ks.bao_x25519_public("other") {
+        Ok(p) => say!(r, "  x25519 public (other): {}.. ({})", hex8(&p), if p == public { "SAME KEY: bad" } else { "differs: ok" }),
+        Err(e) => say!(r, "  x25519 public (other): refused ({:?})", e),
+    }
+    // a fixed test peer: the service must agree on the secret we compute locally
+    let peer_sk = [0x42u8; 32];
+    let peer_pk = MontgomeryPoint::mul_base_clamped(peer_sk).to_bytes();
+    let local = MontgomeryPoint(public).mul_clamped(peer_sk).to_bytes();
+    match ks.bao_x25519_agree("probe", &peer_pk) {
+        Ok(s) => say!(r, "  x25519 agree: {}.. ({})", hex8(&s), if s == local { "matches local: ok" } else { "MISMATCH" }),
+        Err(e) => say!(r, "  x25519 agree: refused ({:?})", e),
+    }
+    match ks.bao_x25519_agree("probe", &[0u8; 32]) {
+        Ok(_) => say!(r, "  x25519 agree with a low-order point: accepted (bad)"),
+        Err(e) => say!(r, "  x25519 agree with a low-order point: refused ({:?})", e),
+    }
+}
