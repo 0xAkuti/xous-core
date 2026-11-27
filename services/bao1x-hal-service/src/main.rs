@@ -135,6 +135,13 @@ fn main() {
     log_server::init_wait().unwrap();
     log::set_max_level(log::LevelFilter::Info);
     log::info!("my PID is {}", xous::process::id());
+    // the trust checks in keystore, usb-bao1x and susres assume this image layout
+    #[cfg(feature = "board-dabao")]
+    assert_eq!(
+        xous::process::id() as u32,
+        bao1x_hal::board::LAST_SERVICE_PID,
+        "image layout changed: update bao1x_hal::board::LAST_SERVICE_PID"
+    );
 
     let xns = xous_names::XousNames::new().unwrap();
     let sid = xns.register_name(bao1x_api::SERVER_NAME_BAO1X_HAL, None).expect("can't register server");

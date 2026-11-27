@@ -129,3 +129,21 @@ pub const SPINOR_LEN: u32 = 16384 * 1024;
 // <data> is free-form data, which will be split at comma boundaries by the parser
 pub const BOOKEND_START: &str = "_|TT|_";
 pub const BOOKEND_END: &str = "_|TE|_";
+
+// Process trust on dabao. The loader starts the services of the signed kernel image in the
+// order `xtask` lists them (xous-ticktimer, keystore, xous-log, xous-names, usb-bao1x,
+// bao1x-hal-service), so they get PIDs 2..=7, and dabao-console, the first detached app,
+// gets PID 8. Every other detached app gets a higher PID. The kernel writes the sender's PID
+// into every message, so servers use it to keep apps away from operations that only the system
+// needs (keystore secrets, USB keystroke injection, reboot). bao1x-hal-service and dabao-console
+// check their own PIDs at startup, so a change to the image order fails loudly.
+
+/// PID of bao1x-hal-service, the last service in the kernel image.
+pub const LAST_SERVICE_PID: u32 = 7;
+/// PID of dabao-console, the first detached app.
+pub const CONSOLE_PID: u32 = 8;
+
+/// True for the kernel image's services and for dabao-console.
+pub fn is_system_pid(pid: Option<u32>) -> bool {
+    matches!(pid, Some(p) if p >= 2 && p <= CONSOLE_PID)
+}
