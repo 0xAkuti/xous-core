@@ -7,6 +7,7 @@ edition = "2021"
 unused_dependencies = "allow"
 
 [dependencies]
+bao-manifest = { path = "../../libs/bao-manifest" }
 utralib = { version = "0.1.27", optional = true, default-features = false }
 xous-names = { package = "xous-api-names", version = "0.9.73" }
 ticktimer = { package = "xous-api-ticktimer", version = "0.9.72" }

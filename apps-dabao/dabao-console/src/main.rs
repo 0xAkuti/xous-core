@@ -10,10 +10,6 @@ fn main() {
     log_server::init_wait().unwrap();
     log::set_max_level(log::LevelFilter::Info);
     log::info!("my PID is {}", xous::process::id());
-    if xous::process::id() as u32 != bao1x_hal::board::CONSOLE_PID {
-        // keystore, usb-bao1x and susres only trust bao1x_hal::board::CONSOLE_PID
-        log::error!("dabao-console is not PID {}: system services will refuse it", bao1x_hal::board::CONSOLE_PID);
-    }
     let tt = ticktimer::Ticktimer::new().unwrap();
 
     let hal = bao1x_hal_service::Hal::new();

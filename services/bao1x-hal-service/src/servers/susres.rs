@@ -104,14 +104,17 @@ fn susres_service() {
     let mut current_op_order = xous_api_susres::SuspendOrder::Early;
 
     let mut gated_pids = Vec::<xous::MessageSender>::new();
+    #[cfg(feature = "board-dabao")]
+    let mut app_perms = bao1x_hal::board::AppPermissions::new();
     loop {
         let msg = xous::receive_message(susres_sid).unwrap();
-        // Any process can connect here; on dabao only system processes may reset the chip.
+        // Any process can connect here; on dabao only services and apps whose manifest grants
+        // `reset` may reset the chip.
         #[cfg(feature = "board-dabao")]
         if matches!(
             FromPrimitive::from_usize(msg.body.id()),
             Some(Opcode::RebootRequest | Opcode::RebootCpuConfirm | Opcode::RebootSocConfirm)
-        ) && !bao1x_hal::board::is_system_pid(msg.sender.pid().map(|p| p.get() as u32))
+        ) && !app_perms.allows(msg.sender.pid().map(|p| p.get() as u32), bao_manifest::perm::RESET)
         {
             log::warn!("refused reboot op {} from PID {:?}", msg.body.id(), msg.sender.pid());
             continue;

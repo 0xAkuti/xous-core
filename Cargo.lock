@@ -589,6 +589,7 @@ name = "bao1x-hal-service"
 version = "0.1.0"
 dependencies = [
  "arbitrary-int",
+ "bao-manifest",
  "bao1x-api 0.1.4",
  "bao1x-hal",
  "bio-lib",
@@ -7379,6 +7380,7 @@ dependencies = [
 name = "usb-bao1x"
 version = "0.1.0"
 dependencies = [
+ "bao-manifest",
  "bao1x-api 0.1.4",
  "bao1x-emu",
  "bao1x-hal",

@@ -284,6 +284,8 @@ pub(crate) fn main_hw() -> ! {
 
     log::debug!("Entering main loop");
 
+    #[cfg(feature = "board-dabao")]
+    let mut app_perms = bao1x_hal::board::AppPermissions::new();
     let mut msg_opt = None;
     loop {
         xous::reply_and_receive_next(usbdev_sid, &mut msg_opt).expect("Error fetching next message");
@@ -291,10 +293,10 @@ pub(crate) fn main_hw() -> ! {
         let opcode = num_traits::FromPrimitive::from_usize(msg.body.id()).unwrap_or(Opcode::InvalidCall);
         log::debug!("{:?}", opcode);
         // USB reaches the host: an app that could hook serial or send key codes could read the
-        // console or type into the host. Only system processes may use it on dabao; apps will
-        // get a framed channel through a router service instead.
+        // console or type into the host. On dabao only services and apps whose manifest grants
+        // `host-console` may use it; apps will get a framed channel through a router instead.
         #[cfg(feature = "board-dabao")]
-        if !bao1x_hal::board::is_system_pid(msg.sender.pid().map(|p| p.get() as u32)) {
+        if !app_perms.allows(msg.sender.pid().map(|p| p.get() as u32), bao_manifest::perm::HOST_CONSOLE) {
             log::warn!("refused {:?} from PID {:?}", opcode, msg.sender.pid());
             // the reply at the top of the loop hands the message back unprocessed
             continue;

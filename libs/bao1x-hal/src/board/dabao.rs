@@ -130,20 +130,76 @@ pub const SPINOR_LEN: u32 = 16384 * 1024;
 pub const BOOKEND_START: &str = "_|TT|_";
 pub const BOOKEND_END: &str = "_|TE|_";
 
-// Process trust on dabao. The loader starts the services of the signed kernel image in the
-// order `xtask` lists them (xous-ticktimer, keystore, xous-log, xous-names, usb-bao1x,
-// bao1x-hal-service), so they get PIDs 2..=7, and dabao-console, the first detached app,
-// gets PID 8. Every other detached app gets a higher PID. The kernel writes the sender's PID
-// into every message, so servers use it to keep apps away from operations that only the system
-// needs (keystore secrets, USB keystroke injection, reboot). bao1x-hal-service and dabao-console
-// check their own PIDs at startup, so a change to the image order fails loudly.
+// Process trust on dabao (Bao docs/app-identity.md, "Permissions").
+//
+// Services of the signed kernel image are trusted as part of that image. The loader starts them
+// in the order `xtask` lists them (xous-ticktimer, keystore, xous-log, xous-names, usb-bao1x,
+// bao1x-hal-service), so they get PIDs 2..=7; bao1x-hal-service checks its own PID at startup,
+// so a change to the image fails loudly. Detached apps (PID 8 and up, dabao-console included)
+// get privileges only from permission bits in their verified, developer-signed manifest, which
+// services ask the keystore about (`AppPermissions`). The kernel writes the sender's PID into
+// every message, and boot PIDs are never reassigned, so a PID names one process per boot.
 
 /// PID of bao1x-hal-service, the last service in the kernel image.
 pub const LAST_SERVICE_PID: u32 = 7;
-/// PID of dabao-console, the first detached app.
-pub const CONSOLE_PID: u32 = 8;
 
-/// True for the kernel image's services and for dabao-console.
-pub fn is_system_pid(pid: Option<u32>) -> bool {
-    matches!(pid, Some(p) if p >= 2 && p <= CONSOLE_PID)
+/// True for the kernel image's services.
+pub fn is_service_pid(pid: Option<u32>) -> bool { matches!(pid, Some(p) if p >= 2 && p <= LAST_SERVICE_PID) }
+
+/// Keystore server name and the `BaoPermissionsOf` opcode (keystore-api `gen2_api.rs`; the
+/// keystore asserts they match). Blocking scalar: arg1 = pid; reply arg1 = identity status
+/// (1 = verified), arg2 = permission bits.
+pub const KEYSTORE_SERVER_NAME: &str = "_Keystore server_";
+pub const BAO_PERMISSIONS_OF_OPCODE: usize = 8195;
+
+/// Permission checks for services, by sender PID. Services always pass; an app passes if its
+/// verified manifest grants the permission. Answers are cached per PID for the boot.
+#[cfg(feature = "std")]
+pub struct AppPermissions {
+    conn: Option<xous::CID>,
+    cache: std::vec::Vec<(u32, u32)>,
+}
+
+#[cfg(feature = "std")]
+impl AppPermissions {
+    pub const fn new() -> Self { AppPermissions { conn: None, cache: std::vec::Vec::new() } }
+
+    pub fn allows(&mut self, pid: Option<u32>, permission: u32) -> bool {
+        let Some(pid) = pid else { return false };
+        if is_service_pid(Some(pid)) {
+            return true;
+        }
+        self.permissions_of(pid) & permission != 0
+    }
+
+    fn permissions_of(&mut self, pid: u32) -> u32 {
+        if let Some((_, p)) = self.cache.iter().find(|(c, _)| *c == pid) {
+            return *p;
+        }
+        let conn = match self.conn {
+            Some(c) => c,
+            None => {
+                let xns = xous_api_names::XousNames::new().unwrap();
+                match xns.request_connection_blocking(KEYSTORE_SERVER_NAME) {
+                    Ok(c) => {
+                        self.conn = Some(c);
+                        c
+                    }
+                    Err(_) => return 0,
+                }
+            }
+        };
+        match xous::send_message(
+            conn,
+            xous::Message::new_blocking_scalar(BAO_PERMISSIONS_OF_OPCODE, pid as usize, 0, 0, 0),
+        ) {
+            Ok(xous::Result::Scalar5(_, status, perms, _, _)) => {
+                let perms = if status == 1 { perms as u32 } else { 0 };
+                self.cache.push((pid, perms));
+                perms
+            }
+            // no answer: refuse now, but ask again next time
+            _ => 0,
+        }
+    }
 }

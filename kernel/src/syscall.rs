@@ -1055,10 +1055,10 @@ pub fn handle_inner(pid: PID, tid: TID, in_irq: bool, call: SysCall) -> SysCallR
             })
         }),
         SysCall::CreateProcess(process_init) => {
-            // Apps on dabao may not start processes: a new process runs code no signature covers.
-            // (A failed reuse of a terminated slot also hangs the system, see create_process.)
+            // Only services may start processes on dabao: a new process runs code no signature
+            // covers. (A failed reuse of a terminated slot also hangs the system.)
             #[cfg(feature = "board-dabao")]
-            if !bao1x_hal::board::is_system_pid(Some(pid.get() as u32)) {
+            if !bao1x_hal::board::is_service_pid(Some(pid.get() as u32)) {
                 return Err(xous_kernel::Error::AccessDenied);
             }
             SystemServices::with_mut(|ss| ss.create_process(process_init).map(xous_kernel::Result::NewProcess))

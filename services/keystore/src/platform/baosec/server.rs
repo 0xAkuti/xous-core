@@ -32,6 +32,8 @@ pub fn keystore(sid: SID) -> ! {
     // App identities (Bao docs/app-identity.md): the loader's PID/code-hash table, checked
     // here against the developers' signed manifests.
     #[cfg(feature = "board-dabao")]
+    assert_eq!(SERVER_NAME_KEYS, bao1x_hal::board::KEYSTORE_SERVER_NAME);
+    #[cfg(feature = "board-dabao")]
     let bao_apps = super::bao::load_identities();
     #[cfg(feature = "board-dabao")]
     let mut bao_keys = super::bao::KeyService::new(store.bao_master_secret(&mut rram), store.is_developer());
@@ -50,7 +52,7 @@ pub fn keystore(sid: SID) -> ! {
         let opcode = num_traits::FromPrimitive::from_usize(msg.body.id()).unwrap_or(Opcode::InvalidCall);
         log::debug!("{:?}", opcode);
         #[cfg(feature = "board-dabao")]
-        if !caller_allowed(msg.sender.pid(), &opcode) {
+        if !caller_allowed(msg.sender.pid(), &opcode, &bao_apps) {
             log::warn!("refused {:?} from PID {:?}", opcode, msg.sender.pid());
             #[cfg(feature = "app-keys")]
             if let (Opcode::AppKeyOp, Some(mem)) = (&opcode, msg.body.memory_message_mut()) {
@@ -284,8 +286,21 @@ pub fn keystore(sid: SID) -> ! {
                     }
                 }
             }
+            #[cfg(feature = "board-dabao")]
+            Opcode::BaoPermissionsOf => {
+                if let Some(scalar) = msg.body.scalar_message_mut() {
+                    let pid = scalar.arg1;
+                    let (status, perms) = bao_apps
+                        .iter()
+                        .find(|(p, _)| *p as usize == pid)
+                        .map(|(_, id)| (id.status as usize, id.permissions as usize))
+                        .unwrap_or((keystore_api::bao::STATUS_UNKNOWN as usize, 0));
+                    scalar.arg1 = status;
+                    scalar.arg2 = if status == keystore_api::bao::STATUS_VERIFIED as usize { perms } else { 0 };
+                }
+            }
             #[cfg(not(feature = "board-dabao"))]
-            Opcode::BaoWhoAmI | Opcode::BaoX25519Public | Opcode::BaoX25519Agree => {}
+            Opcode::BaoWhoAmI | Opcode::BaoX25519Public | Opcode::BaoX25519Agree | Opcode::BaoPermissionsOf => {}
             Opcode::InvalidCall => {
                 log::error!("Invalid call in keystore: {:?}", opcode);
             }
@@ -293,20 +308,36 @@ pub fn keystore(sid: SID) -> ! {
     }
 }
 
-/// Detached apps may only read public state and use the Bao key service, which answers each
-/// caller for itself. Everything else (wrap/unwrap oracles, the
-/// ephemeral key, app keys, flags, bootwait, counters) is for the system processes, see
-/// `bao1x_hal::board::is_system_pid`.
+/// Services of the kernel image may use everything. Detached apps may read public state and use
+/// the Bao key service, which answers each caller for itself; everything else (wrap/unwrap
+/// oracles, the ephemeral key, raw app keys, flags, bootwait, counters, other apps'
+/// permissions) needs the `keystore-admin` permission in the app's verified manifest.
 #[cfg(feature = "board-dabao")]
-fn caller_allowed(sender: Option<xous::PID>, opcode: &Opcode) -> bool {
-    bao1x_hal::board::is_system_pid(sender.map(|p| p.get() as u32))
-        || matches!(
-            opcode,
-            Opcode::IsDeveloper
-                | Opcode::GetFlags
-                | Opcode::GetOneWayCounter
-                | Opcode::BaoWhoAmI
-                | Opcode::BaoX25519Public
-                | Opcode::BaoX25519Agree
-        )
+fn caller_allowed(
+    sender: Option<xous::PID>,
+    opcode: &Opcode,
+    apps: &[(u8, keystore_api::bao::Identity)],
+) -> bool {
+    let pid = sender.map(|p| p.get());
+    if bao1x_hal::board::is_service_pid(pid.map(|p| p as u32)) {
+        return true;
+    }
+    if matches!(
+        opcode,
+        Opcode::IsDeveloper
+            | Opcode::GetFlags
+            | Opcode::GetOneWayCounter
+            | Opcode::BaoWhoAmI
+            | Opcode::BaoX25519Public
+            | Opcode::BaoX25519Agree
+    ) {
+        return true;
+    }
+    apps.iter().any(|(p, id)| {
+        Some(*p) == pid && id.verified() && id.permissions & bao_manifest::perm::KEYSTORE_ADMIN != 0
+    })
 }
+
+// bao1x-hal duplicates these so services can ask without depending on keystore-api
+#[cfg(feature = "board-dabao")]
+const _: () = assert!(Opcode::BaoPermissionsOf as usize == bao1x_hal::board::BAO_PERMISSIONS_OF_OPCODE);
