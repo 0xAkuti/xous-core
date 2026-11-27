@@ -159,6 +159,15 @@ impl XousArguments {
             w.write_all(tag_data.get_ref())?;
         }
 
+        // Payloads start on the page after the tags, as `finalize()` assumed when it computed
+        // their load offsets. Without this, a header shorter than the first payload's in-page
+        // offset put the payloads one page lower than their offsets say.
+        let pos = w.stream_position()?;
+        let payload_start = header_offset + crate::tags::align_size_up(total_length as usize, 0) as u64;
+        if pos < payload_start && self.arguments.iter().any(|a| !a.last_data().is_empty()) {
+            w.write_all(&vec![0u8; (payload_start - pos) as usize])?;
+        }
+
         // Write any pending data, such as payloads
         for arg in &self.arguments {
             // align for FLASH mapping
