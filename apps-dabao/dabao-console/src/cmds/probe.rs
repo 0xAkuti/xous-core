@@ -30,7 +30,13 @@ impl<'a> ShellCmdApi<'a> for Probe {
     cmd_api!(probe);
 
     fn process(&mut self, args: String, env: &mut CommonEnv) -> Result<Option<String>, xous::Error> {
-        let helpstring = "probe [map|keys|keys-write|usb|bio|pl230|sce|all]";
+        let helpstring = "probe [map|keys|keys-write|usb|bio|pl230|sce|reboot|exit|spawn|all]";
+        if args.split(' ').next() == Some("spawn") {
+            for line in spawn().lines() {
+                println!("{}\r", line);
+            }
+            return Ok(None);
+        }
         let op = match args.split(' ').next() {
             Some("map") => 1,
             Some("keys") => 2,
@@ -39,6 +45,8 @@ impl<'a> ShellCmdApi<'a> for Probe {
             Some("bio") => 5,
             Some("pl230") => 7,
             Some("sce") => 8,
+            Some("reboot") => 9,
+            Some("exit") => 10,
             None | Some("") | Some("all") => 6,
             _ => return Ok(Some(String::from(helpstring))),
         };
@@ -109,4 +117,23 @@ impl<'a> ShellCmdApi<'a> for Probe {
         }
         Ok(None)
     }
+}
+
+/// Starts a new process with `CreateProcess` and reports the PID the kernel gave it. Run after
+/// `probe exit`: if the new process gets the probe's old PID, a program that kills a boot
+/// process can take over its PID, and with it whatever services grant that PID.
+fn spawn() -> String {
+    // addi a0, zero, 22 (TerminateProcess); addi a1, zero, 0; ecall; j .
+    const STUB: [u32; 4] = [0x0160_0513, 0x0000_0593, 0x0000_0073, 0x0000_006f];
+    let mut code = [0u8; 16];
+    for (i, w) in STUB.iter().enumerate() {
+        code[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let at = xous::MemoryAddress::new(0x2000_0000).unwrap();
+    let mut ret = String::from("== spawn: CreateProcess from dabao-console ==\n");
+    match xous::create_process(xous::ProcessArgs::new(&code, at, at)) {
+        Ok(p) => write!(ret, "  new process got PID {} (it exits at once)", p.pid).ok(),
+        Err(e) => write!(ret, "  CreateProcess failed: {:?}", e).ok(),
+    };
+    ret
 }
