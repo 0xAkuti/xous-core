@@ -38,6 +38,17 @@ pub fn keystore(sid: SID) -> ! {
         let msg = msg_opt.as_mut().unwrap();
         let opcode = num_traits::FromPrimitive::from_usize(msg.body.id()).unwrap_or(Opcode::InvalidCall);
         log::debug!("{:?}", opcode);
+        #[cfg(feature = "board-dabao")]
+        if !caller_allowed(msg.sender.pid(), &opcode) {
+            log::warn!("refused {:?} from PID {:?}", opcode, msg.sender.pid());
+            #[cfg(feature = "app-keys")]
+            if let (Opcode::AppKeyOp, Some(mem)) = (&opcode, msg.body.memory_message_mut()) {
+                let mut buffer = unsafe { Buffer::from_memory_message_mut(mem) };
+                buffer.replace(AppKey::AccessDenied).ok();
+            }
+            // the reply at the top of the loop hands the message back unprocessed
+            continue;
+        }
         match opcode {
             Opcode::AesOracle => {
                 if let Some(mem) = msg.body.memory_message_mut() {
@@ -238,4 +249,13 @@ pub fn keystore(sid: SID) -> ! {
             }
         }
     }
+}
+
+/// Detached apps may only read public state. Everything else (wrap/unwrap oracles, the
+/// ephemeral key, app keys, flags, bootwait, counters) is for the system processes, see
+/// `bao1x_hal::board::is_system_pid`.
+#[cfg(feature = "board-dabao")]
+fn caller_allowed(sender: Option<xous::PID>, opcode: &Opcode) -> bool {
+    bao1x_hal::board::is_system_pid(sender.map(|p| p.get() as u32))
+        || matches!(opcode, Opcode::IsDeveloper | Opcode::GetFlags | Opcode::GetOneWayCounter)
 }
