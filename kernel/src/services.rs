@@ -58,6 +58,10 @@ pub struct ExceptionHandler {
 
 /// A big unifying struct containing all of the system state.
 /// This is inherited from the stage 1 bootloader.
+/// Highest PID started by the loader at boot. See `create_process`.
+#[cfg(feature = "bao1x")]
+static BOOT_PID_MAX: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
 pub struct SystemServices {
     /// A table of all processes in the system
     pub processes: [Process; MAX_PROCESS_COUNT],
@@ -403,6 +407,8 @@ impl SystemServices {
         // KernelArguments value to a SystemServices Process value.
         for init in init_offsets.iter() {
             let pid = init.pid().get();
+            #[cfg(feature = "bao1x")]
+            BOOT_PID_MAX.fetch_max(pid as u8, core::sync::atomic::Ordering::Relaxed);
             let proc_idx = pid - 1;
             let process = &mut self.processes[proc_idx as usize];
             // println!(
@@ -486,6 +492,13 @@ impl SystemServices {
             if idx + 1 == xous_kernel::SWAPPER_PID as usize {
                 // don't allow re-allocation of the swapper PID. It has special privileges, if it crashes,
                 // it shall remain empty forever.
+                continue;
+            }
+            #[cfg(feature = "bao1x")]
+            if idx + 1 <= BOOT_PID_MAX.load(core::sync::atomic::Ordering::Relaxed) as usize {
+                // Services check callers by PID, so a PID the loader assigned must never be given
+                // to another program. Otherwise a process that crashes a boot process and then
+                // calls CreateProcess inherits its PID, and with it that process's privileges.
                 continue;
             }
             #[cfg(feature = "bao1x")]
