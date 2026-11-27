@@ -1553,6 +1553,11 @@ impl Builder {
         let detached_offset =
             format!("{}", bao1x_api::offsets::dabao::APP_RRAM_START - bao1x_api::offsets::KERNEL_START);
         args.push(&detached_offset);
+        let manifests = self.sign_bao_apps(inif, output_file.parent().unwrap())?;
+        for m in manifests.iter() {
+            args.push("--manifest");
+            args.push(m);
+        }
         let status = cargo(&self.cargo_configs).current_dir(project_root()).args(&args).status()?;
 
         if !status.success() {
@@ -1595,6 +1600,43 @@ impl Builder {
             .status()?;
 
         Ok(project_root().join(output_file))
+    }
+
+    /// Signs every detached app that has an `apps-dabao/<name>/bao.app` description with the
+    /// developer key in `$BAO_DEV_KEY`, and returns `name=manifest` arguments for
+    /// `xous-create-detached-app`. Apps without a description get no identity. See Bao
+    /// `docs/app-identity.md`.
+    fn sign_bao_apps(&self, inif: &[String], out_dir: &std::path::Path) -> Result<Vec<String>, DynError> {
+        let mut out = Vec::new();
+        for elf in inif {
+            let elf = if elf.contains('@') { elf.split('@').next().unwrap() } else { elf };
+            let name = std::path::Path::new(elf).file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            let desc_path = project_root().join("apps-dabao").join(name).join("bao.app");
+            let Ok(desc) = std::fs::read_to_string(&desc_path) else { continue };
+            let Ok(key) = std::env::var("BAO_DEV_KEY") else {
+                println!("warning: {} exists but BAO_DEV_KEY is not set; {} gets no identity", desc_path.display(), name);
+                continue;
+            };
+            let field = |k: &str| -> Result<String, DynError> {
+                desc.lines()
+                    .filter_map(|l| l.split_once('='))
+                    .find(|(key, _)| key.trim() == k)
+                    .map(|(_, v)| v.trim().to_string())
+                    .ok_or_else(|| format!("{}: missing `{}`", desc_path.display(), k).into())
+            };
+            let manifest = out_dir.join(format!("{}.baoapp", name));
+            let status = cargo(&self.cargo_configs)
+                .current_dir(project_root())
+                .args(["run", "--package", "xous-tools", "--features", "bao1x", "--bin", "bao-sign-app", "--"])
+                .args(["sign", &key, elf, &field("id")?, &field("version")?, &field("permissions")?])
+                .arg(&manifest)
+                .status()?;
+            if !status.success() {
+                return Err(format!("signing {} failed", name).into());
+            }
+            out.push(format!("{}={}", name, manifest.display()));
+        }
+        Ok(out)
     }
 
     fn fetch_prebuilds(&self) -> Result<Vec<String>, DynError> {
