@@ -181,13 +181,18 @@ fn bio_service() {
             }
 
             BioOp::DmaWindows => {
+                let sender = msg_opt.as_ref().unwrap().sender.pid();
                 let buf = unsafe {
                     xous_ipc::Buffer::from_memory_message(
                         msg_opt.as_mut().unwrap().body.memory_message().unwrap(),
                     )
                 };
                 let windows = buf.to_original::<DmaFilterWindows, _>().unwrap();
-                bio_ss.setup_dma_windows(windows).unwrap();
+                if dma_windows_allowed(sender) {
+                    bio_ss.setup_dma_windows(windows).unwrap();
+                } else {
+                    log::warn!("refused BIO DMA windows {:x?} from PID {:?}", windows, sender);
+                }
             }
 
             BioOp::FifoEventTriggers => {
@@ -614,3 +619,9 @@ impl Clone for ResourceTracker {
         }
     }
 }
+
+/// The DMA filter windows are shared by all four BIO cores and decide which physical memory a
+/// BIO program may read and write. Opening them for a caller lets that caller's BIO code read
+/// every other process's memory, keys included. No process in the dabao image needs BIO DMA,
+/// so the windows stay closed there whoever asks.
+fn dma_windows_allowed(_sender: Option<xous::PID>) -> bool { cfg!(not(feature = "board-dabao")) }
