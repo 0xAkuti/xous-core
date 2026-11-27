@@ -389,6 +389,23 @@ impl Keystore {
         Ok(key)
     }
 
+    /// The calling process's app identity, as the loader verified it (Bao).
+    pub fn bao_whoami(&self) -> Result<keystore_api::bao::Identity, xous::Error> {
+        let mut page = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)?;
+        let sent = xous::send_message(
+            self.conn,
+            xous::Message::new_lend_mut(
+                Opcode::BaoWhoAmI.to_usize().unwrap(),
+                page,
+                None,
+                xous::MemorySize::new(4096),
+            ),
+        );
+        let id = sent.map(|_| keystore_api::bao::Identity::read(unsafe { page.as_slice_mut() }));
+        xous::unmap_memory(page).ok();
+        id?.ok_or(xous::Error::InternalError)
+    }
+
     #[cfg(feature = "app-keys")]
     pub fn read_app_key(&self, index: usize) -> Result<[u8; 32], xous::Error> {
         let app_key = AppKey::ReadRequest { guard: APPKEY_GUARD, index };

@@ -66,6 +66,9 @@ hkdf = "0.12.4"
 
 xous-swapper = { path = "../xous-swapper", optional = true } # contains spinor
 
+# Bao app manifests (docs/app-identity.md in the Bao repo), checked with the software
+# ed25519 below (curve25519-dalek-bao1x has no crypto-engine backend).
+bao-manifest = { path = "../../libs/bao-manifest", optional = true }
 ed25519-dalek = { package = "ed25519-dalek-compat", path = "../../bao1x-boot/ed25519-dalek-compat", default-features = false, features = [
     "digest",
     "zeroize",
@@ -137,6 +140,8 @@ board-baosor = [
 ] # Precursor form factor
 loader-baosor = []
 board-dabao = [
+    "bao-manifest",
+    "ed25519-dalek",
     "utralib/bao1x",
     "keystore-api/gen2",
     "bao1x-hal",

@@ -29,6 +29,15 @@ pub fn keystore(sid: SID) -> ! {
     #[cfg(feature = "swap")]
     let xns = xous_names::XousNames::new().unwrap();
 
+    // App identities (Bao docs/app-identity.md): the loader's PID/code-hash table, checked
+    // here against the developers' signed manifests.
+    #[cfg(feature = "board-dabao")]
+    let bao_apps = super::bao::load_identities();
+    #[cfg(feature = "board-dabao")]
+    for (pid, id) in bao_apps.iter() {
+        log::info!("app PID {}: {} v{} status {}", pid, id.app_id(), id.app_version, id.status);
+    }
+
     let mut msg_opt = None;
 
     // allow preemption once the keystore has claimed locks on all its critical resources
@@ -244,6 +253,24 @@ pub fn keystore(sid: SID) -> ! {
                     }
                 }
             }
+            #[cfg(feature = "board-dabao")]
+            Opcode::BaoWhoAmI => {
+                let sender = msg.sender.pid().map(|p| p.get());
+                if let Some(mem) = msg.body.memory_message_mut() {
+                    let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
+                    if page.len() >= keystore_api::bao::IDENTITY_LEN {
+                        let unknown = keystore_api::bao::Identity::unknown();
+                        let id = bao_apps
+                            .iter()
+                            .find(|(pid, _)| Some(*pid) == sender)
+                            .map(|(_, id)| id)
+                            .unwrap_or(&unknown);
+                        id.write(page);
+                    }
+                }
+            }
+            #[cfg(not(feature = "board-dabao"))]
+            Opcode::BaoWhoAmI => {}
             Opcode::InvalidCall => {
                 log::error!("Invalid call in keystore: {:?}", opcode);
             }
@@ -251,11 +278,15 @@ pub fn keystore(sid: SID) -> ! {
     }
 }
 
-/// Detached apps may only read public state. Everything else (wrap/unwrap oracles, the
+/// Detached apps may only read public state and use the Bao key service, which answers each
+/// caller for itself. Everything else (wrap/unwrap oracles, the
 /// ephemeral key, app keys, flags, bootwait, counters) is for the system processes, see
 /// `bao1x_hal::board::is_system_pid`.
 #[cfg(feature = "board-dabao")]
 fn caller_allowed(sender: Option<xous::PID>, opcode: &Opcode) -> bool {
     bao1x_hal::board::is_system_pid(sender.map(|p| p.get() as u32))
-        || matches!(opcode, Opcode::IsDeveloper | Opcode::GetFlags | Opcode::GetOneWayCounter)
+        || matches!(
+            opcode,
+            Opcode::IsDeveloper | Opcode::GetFlags | Opcode::GetOneWayCounter | Opcode::BaoWhoAmI
+        )
 }
