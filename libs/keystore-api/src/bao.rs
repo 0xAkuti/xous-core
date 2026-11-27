@@ -72,6 +72,89 @@ impl Identity {
     }
 }
 
+/// App-key indices reserved for the key service itself; `AppKeyOp` refuses them.
+pub const RESERVED_APP_KEYS: core::ops::RangeInclusive<usize> = 1472..=1535;
+/// App-key index of the device master secret (inside `RESERVED_APP_KEYS`).
+pub const MASTER_APP_KEY: usize = 1500;
+
+/// Result codes of key operations (first word of the page).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum KeyResult {
+    Ok = 0,
+    /// The caller has no verified identity.
+    NoIdentity = 1,
+    /// The caller's manifest lacks the `keys` permission.
+    NoPermission = 2,
+    /// Bad purpose or input (e.g. a low-order peer point).
+    BadInput = 3,
+    /// The key service has no master secret.
+    NotReady = 4,
+    /// The key service did not answer this request (no result written).
+    NoAnswer = 0xffff_ffff,
+}
+
+impl KeyResult {
+    fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::Ok,
+            1 => Self::NoIdentity,
+            2 => Self::NoPermission,
+            3 => Self::BadInput,
+            4 => Self::NotReady,
+            _ => Self::NoAnswer,
+        }
+    }
+}
+
+/// Longest purpose label. Purposes separate an app's keys (e.g. "age", "totp").
+pub const MAX_PURPOSE: usize = 32;
+
+/// True for 1-32 bytes of `[a-z0-9._-]`.
+pub fn valid_purpose(p: &[u8]) -> bool {
+    !p.is_empty()
+        && p.len() <= MAX_PURPOSE
+        && p.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'_' || c == b'-')
+}
+
+/// Page layout of a key operation: result u32 | purpose_len u32 | purpose[32] | input[32] |
+/// output[32]. The client fills purpose and input and sets result to `NoAnswer`.
+pub struct KeyOp;
+
+impl KeyOp {
+    pub const LEN: usize = 104;
+
+    pub fn request(page: &mut [u8], purpose: &[u8], input: &[u8; 32]) {
+        page[..Self::LEN].fill(0);
+        page[0..4].copy_from_slice(&(KeyResult::NoAnswer as u32).to_le_bytes());
+        let n = purpose.len().min(MAX_PURPOSE);
+        page[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+        page[8..8 + n].copy_from_slice(&purpose[..n]);
+        page[40..72].copy_from_slice(input);
+    }
+
+    /// (purpose, input) as the server sees them; `None` if the purpose is invalid.
+    pub fn parse(page: &[u8]) -> Option<(&[u8], [u8; 32])> {
+        if page.len() < Self::LEN {
+            return None;
+        }
+        let n = u32::from_le_bytes(page[4..8].try_into().unwrap()) as usize;
+        if n > MAX_PURPOSE || !valid_purpose(&page[8..8 + n]) {
+            return None;
+        }
+        Some((&page[8..8 + n], page[40..72].try_into().unwrap()))
+    }
+
+    pub fn answer(page: &mut [u8], result: KeyResult, output: &[u8; 32]) {
+        page[0..4].copy_from_slice(&(result as u32).to_le_bytes());
+        page[72..104].copy_from_slice(output);
+    }
+
+    pub fn result(page: &[u8]) -> (KeyResult, [u8; 32]) {
+        (KeyResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap())), page[72..104].try_into().unwrap())
+    }
+}
+
 /// Parses the loader's `BAO_APPS` table: per detached app in image order, hex of
 /// `pid code_hash[64]`. Returns `None` if the value is malformed.
 pub fn parse_table(hex: &str) -> Option<Vec<(u8, [u8; 64])>> {
@@ -129,6 +212,22 @@ mod tests {
         assert!(parse_table(&hex[..hex.len() - 2]).is_none());
         assert!(parse_table(&"z".repeat(130)).is_none());
         assert_eq!(parse_table("").unwrap(), vec![]);
+    }
+
+    #[test]
+    fn key_op_page() {
+        let mut page = [0xeeu8; 4096];
+        KeyOp::request(&mut page, b"age", &[7; 32]);
+        assert_eq!(KeyOp::result(&page).0, KeyResult::NoAnswer);
+        let (p, input) = KeyOp::parse(&page).unwrap();
+        assert_eq!((p, input), (&b"age"[..], [7; 32]));
+        KeyOp::answer(&mut page, KeyResult::Ok, &[9; 32]);
+        assert_eq!(KeyOp::result(&page), (KeyResult::Ok, [9; 32]));
+        KeyOp::request(&mut page, b"Bad Purpose", &[0; 32]);
+        assert!(KeyOp::parse(&page).is_none());
+        KeyOp::request(&mut page, b"", &[0; 32]);
+        assert!(KeyOp::parse(&page).is_none());
+        assert!(RESERVED_APP_KEYS.contains(&MASTER_APP_KEY));
     }
 
     #[test]

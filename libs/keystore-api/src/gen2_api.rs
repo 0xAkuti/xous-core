@@ -45,6 +45,11 @@ pub enum Opcode {
     /// The caller's app identity as the loader verified it. Lent-mutable page, layout in
     /// `bao::Identity`.
     BaoWhoAmI = 8192,
+    /// X25519 public key of the caller's key for a purpose. Lent-mutable page, `bao::KeyOp`.
+    BaoX25519Public = 8193,
+    /// X25519 agreement between the caller's key for a purpose and a peer public key; returns
+    /// the shared secret, never the private key. Lent-mutable page, `bao::KeyOp`.
+    BaoX25519Agree = 8194,
 
     /// Used to map unknown opcodes
     InvalidCall = 65535,
