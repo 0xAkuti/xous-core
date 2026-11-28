@@ -6,7 +6,7 @@ mod hw;
 mod main_hosted;
 mod mappings;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
-mod bao_hid;
+mod tiffin_hid;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod router;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
@@ -292,11 +292,11 @@ pub(crate) fn main_hw() -> ! {
 
     #[cfg(feature = "board-dabao")]
     let mut app_perms = bao1x_hal::board::AppPermissions::new();
-    // Bao USB router, on the vendor HID interface (docs/usb-router.md)
+    // Tiffin USB router, on the vendor HID interface (docs/usb-router.md)
     #[cfg(feature = "board-dabao")]
     let mut router = router::Router::new();
     #[cfg(feature = "board-dabao")]
-    let mut frame_decoder = bao_frames::Decoder::new();
+    let mut frame_decoder = tiffin_frames::Decoder::new();
     /// Queues one reply frame for the host. A host that isn't reading loses the frame once
     /// the queue is full (two frames). Frames are never logged.
     #[cfg(feature = "board-dabao")]
@@ -327,8 +327,8 @@ pub(crate) fn main_hw() -> ! {
         // Frames are the exception: they need `usb-frames`, and the router checks each one.
         #[cfg(feature = "board-dabao")]
         let needed = match opcode {
-            Opcode::FrameListen | Opcode::FrameReply => bao_manifest::perm::USB_FRAMES,
-            _ => bao_manifest::perm::HOST_CONSOLE,
+            Opcode::FrameListen | Opcode::FrameReply => tiffin_manifest::perm::USB_FRAMES,
+            _ => tiffin_manifest::perm::HOST_CONSOLE,
         };
         #[cfg(feature = "board-dabao")]
         if !app_perms.allows(msg.sender.pid().map(|p| p.get() as u32), needed) {

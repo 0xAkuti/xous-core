@@ -1,0 +1,7 @@
+[package]
+name = "tiffin-frames"
+version = "0.1.0"
+edition = "2021"
+description = "Tiffin USB router: binary frames on the second serial port, and the app page layout"
+
+[dependencies]

@@ -462,7 +462,7 @@ impl KeyStore {
         }
     }
 
-    /// The Bao device master secret (Bao docs/app-identity.md), in app-key slot
+    /// The Tiffin device master secret (Tiffin docs/app-identity.md), in app-key slot
     /// `MASTER_APP_KEY`, generated from the TRNG on first use and kept from then on.
     ///
     /// Its protection is the MMU (this process claims the whole data-slot region), the DMA
@@ -471,9 +471,9 @@ impl KeyStore {
     /// (tried on the board: `WriteError`), so a Fw0-only ACL needs a boot1 provisioning step.
     #[cfg(feature = "board-dabao")]
     /// The app store owner's ed25519 public key (app-key slot `OWNER_APP_KEY`), if enrolled.
-    pub fn bao_owner_key(&self) -> Option<[u8; 32]> {
+    pub fn tiffin_owner_key(&self) -> Option<[u8; 32]> {
         use bao1x_api::{PartitionAccess, RwPerms, SlotIndex};
-        let index = keystore_api::bao::OWNER_APP_KEY + bao1x_api::common::APPLICATION.get_base();
+        let index = keystore_api::tiffin::OWNER_APP_KEY + bao1x_api::common::APPLICATION.get_base();
         let slot = SlotIndex::Data(index, PartitionAccess::Open, RwPerms::ReadWrite);
         let v = self.slot_mgr.read(&slot).ok()?;
         if v.iter().all(|&b| b == 0) || v.iter().all(|&b| b == 0xff) {
@@ -482,17 +482,17 @@ impl KeyStore {
         v.try_into().ok()
     }
 
-    pub fn set_bao_owner_key(&self, rram: &mut Reram, key: &[u8; 32]) -> bool {
+    pub fn set_tiffin_owner_key(&self, rram: &mut Reram, key: &[u8; 32]) -> bool {
         use bao1x_api::{PartitionAccess, RwPerms, SlotIndex};
-        let index = keystore_api::bao::OWNER_APP_KEY + bao1x_api::common::APPLICATION.get_base();
+        let index = keystore_api::tiffin::OWNER_APP_KEY + bao1x_api::common::APPLICATION.get_base();
         let slot = SlotIndex::Data(index, PartitionAccess::Open, RwPerms::ReadWrite);
-        self.slot_mgr.write(rram, &slot, key).is_ok() && self.bao_owner_key().as_ref() == Some(key)
+        self.slot_mgr.write(rram, &slot, key).is_ok() && self.tiffin_owner_key().as_ref() == Some(key)
     }
 
-    pub fn bao_master_secret(&self, rram: &mut Reram) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    pub fn tiffin_master_secret(&self, rram: &mut Reram) -> Option<zeroize::Zeroizing<[u8; 32]>> {
         use bao1x_api::{PartitionAccess, RwPerms, SlotIndex};
 
-        let index = keystore_api::bao::MASTER_APP_KEY + bao1x_api::common::APPLICATION.get_base();
+        let index = keystore_api::tiffin::MASTER_APP_KEY + bao1x_api::common::APPLICATION.get_base();
         let slot = SlotIndex::Data(index, PartitionAccess::Open, RwPerms::ReadWrite);
         let blank = |v: &[u8]| v.iter().all(|&b| b == 0) || v.iter().all(|&b| b == 0xff);
         match self.slot_mgr.read(&slot) {
@@ -508,7 +508,7 @@ impl KeyStore {
             }
         }
 
-        log::info!("generating the Bao master secret");
+        log::info!("generating the Tiffin master secret");
         let xns = xous_names::XousNames::new().unwrap();
         let mut trng = bao1x_hal_service::trng::Trng::new(&xns).ok()?;
         let mut m = zeroize::Zeroizing::new([0u8; 32]);
@@ -535,7 +535,7 @@ impl KeyStore {
         use bao1x_api::common::APPLICATION;
         // the key service's own slots (master secret) are never handed out
         #[cfg(feature = "board-dabao")]
-        if keystore_api::bao::RESERVED_APP_KEYS.contains(&index) {
+        if keystore_api::tiffin::RESERVED_APP_KEYS.contains(&index) {
             return Err(xous::Error::AccessDenied);
         }
         let real_index = index + bao1x_api::common::APPLICATION.get_base();
@@ -562,7 +562,7 @@ impl KeyStore {
         use bao1x_api::common::APPLICATION;
         // the key service's own slots (master secret) are never handed out
         #[cfg(feature = "board-dabao")]
-        if keystore_api::bao::RESERVED_APP_KEYS.contains(&index) {
+        if keystore_api::tiffin::RESERVED_APP_KEYS.contains(&index) {
             return Err(xous::Error::AccessDenied);
         }
         let real_index = index + bao1x_api::common::APPLICATION.get_base();

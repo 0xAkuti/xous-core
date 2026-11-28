@@ -1,7 +1,0 @@
-[package]
-name = "bao-age-api"
-version = "0.1.0"
-edition = "2021"
-description = "Frame protocol of the Bao age app"
-
-[dependencies]

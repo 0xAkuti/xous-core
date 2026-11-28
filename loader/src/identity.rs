@@ -1,9 +1,9 @@
-//! Bao app identities, loader part (Bao `docs/app-identity.md`). Security-critical.
+//! Tiffin app identities, loader part (Tiffin `docs/app-identity.md`). Security-critical.
 //!
 //! Before any process runs, the loader records which PID each detached app gets and the code
 //! hash of exactly the bytes it maps for that app, and hands this table to the keystore (PID 3)
 //! in its environment, which lives in the keystore's own first stack page. The keystore then
-//! checks the apps' `BaoA` manifests (developer signatures) against these hashes.
+//! checks the apps' `TfnA` manifests (developer signatures) against these hashes.
 //!
 //! Signature checking is left to the keystore on purpose: in the loader (machine mode, 20 KiB
 //! stack, 4 KiB heap, shared hash engine) ed25519 verification stopped the boot.
@@ -17,7 +17,7 @@ use crate::minielf::MiniElf;
 /// Process that receives the table.
 pub const KEYSTORE_PID: u8 = 3;
 /// Name of the environment variable holding the table.
-pub const ENV_NAME: &str = "BAO_APPS";
+pub const ENV_NAME: &str = "TIFFIN_APPS";
 /// Most detached apps the table describes. More apps stop the boot (`build`).
 pub const MAX_APPS: usize = 8;
 
@@ -53,7 +53,7 @@ pub fn build(cfg: &BootConfig, app_args: &KernelArguments, first_app_pid: u8) ->
         if tag.name != u32::from_le_bytes(*b"IniF") {
             continue;
         }
-        assert!(t.count < MAX_APPS, "BaoA: more detached apps than the identity table holds");
+        assert!(t.count < MAX_APPS, "TfnA: more detached apps than the identity table holds");
         let elf = MiniElf::new(&tag);
         let pid = first_app_pid as usize + t.count;
         assert!(pid <= u8::MAX as usize, "too many processes");
@@ -72,12 +72,12 @@ pub fn build(cfg: &BootConfig, app_args: &KernelArguments, first_app_pid: u8) ->
 /// sections back to back).
 fn code_hash_of(cfg: &BootConfig, elf: &MiniElf) -> [u8; 64] {
     let sections = elf.sections.iter().map(|s| (s.virt, s.size_and_flags()));
-    let len = bao_manifest::data_len(sections.clone());
+    let len = tiffin_manifest::data_len(sections.clone());
     let base = cfg.base_addr as usize + elf.load_offset as usize;
     // Safety: the apps image was signature-checked and lies in RRAM; the region is what the
     // loader itself maps into the process.
     let data = unsafe { core::slice::from_raw_parts(base as *const u8, len) };
-    bao_manifest::code_hash::<sha2_bao1x::Sha512>(elf.entry_point, sections, data)
+    tiffin_manifest::code_hash::<sha2_bao1x::Sha512>(elf.entry_point, sections, data)
 }
 
 /// Phase 2 calls this for every `IniF` it loads: if `pid` is an app's PID, the tag must be that
@@ -85,12 +85,12 @@ fn code_hash_of(cfg: &BootConfig, elf: &MiniElf) -> [u8; 64] {
 pub fn check_pid(t: &Table, pid: u8, elf: &MiniElf) {
     if let Some(e) = t.entries().iter().find(|e| e.pid == pid) {
         if e.load_offset != elf.load_offset || e.entry_point != elf.entry_point {
-            panic!("BaoA: PID {} is not the app the identity table names", pid);
+            panic!("TfnA: PID {} is not the app the identity table names", pid);
         }
     }
 }
 
-/// The table as the `BAO_APPS` value: per app in image order, hex of `pid code_hash[64]`.
+/// The table as the `TIFFIN_APPS` value: per app in image order, hex of `pid code_hash[64]`.
 pub fn to_env(t: &Table) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(t.count * 2 * 65);

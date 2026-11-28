@@ -363,10 +363,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bao-age-api"
-version = "0.1.0"
-
-[[package]]
 name = "bao-console"
 version = "0.1.0"
 dependencies = [
@@ -400,53 +396,6 @@ dependencies = [
  "xous-api-ticktimer",
  "xous-swapper",
  "xous-usb-hid",
-]
-
-[[package]]
-name = "bao-evil"
-version = "0.1.0"
-dependencies = [
- "bao1x-api 0.1.4",
- "keystore",
- "keystore-api",
- "log",
- "usb-bao1x",
- "utralib 0.1.27",
- "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
- "xous-api-log",
- "xous-api-names",
-]
-
-[[package]]
-name = "bao-frames"
-version = "0.1.0"
-
-[[package]]
-name = "bao-manifest"
-version = "0.1.0"
-dependencies = [
- "digest 0.10.7",
- "sha2 0.10.8",
-]
-
-[[package]]
-name = "bao-probe"
-version = "0.1.0"
-dependencies = [
- "bao-age-api",
- "bao1x-api 0.1.4",
- "bao1x-hal",
- "curve25519-dalek-bao1x",
- "keystore",
- "keystore-api",
- "log",
- "usb-bao1x",
- "utralib 0.1.27",
- "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
- "xous-api-log",
- "xous-api-names",
- "xous-api-susres 0.9.69",
- "xous-api-ticktimer",
 ]
 
 [[package]]
@@ -613,7 +562,6 @@ name = "bao1x-hal-service"
 version = "0.1.0"
 dependencies = [
  "arbitrary-int",
- "bao-manifest",
  "bao1x-api 0.1.4",
  "bao1x-hal",
  "bio-lib",
@@ -630,6 +578,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
  "rkyv 0.8.8",
+ "tiffin-manifest",
  "utralib 0.1.27",
  "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
  "xous-api-log",
@@ -3969,7 +3918,6 @@ dependencies = [
  "aes 0.8.4",
  "aes-gcm-siv",
  "aes-kw",
- "bao-manifest",
  "bao1x-api 0.1.4",
  "bao1x-emu",
  "bao1x-hal",
@@ -3992,6 +3940,7 @@ dependencies = [
  "rkyv 0.8.8",
  "sha2 0.10.8",
  "subtle",
+ "tiffin-manifest",
  "utralib 0.1.27",
  "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
  "xous-api-log",
@@ -4169,7 +4118,6 @@ dependencies = [
  "aes-gcm-siv",
  "armv7",
  "atsama5d27",
- "bao-manifest",
  "bao1x-api 0.1.4",
  "bao1x-hal",
  "com_rs 0.1.0 (git+https://github.com/betrusted-io/com_rs?branch=main)",
@@ -4193,6 +4141,7 @@ dependencies = [
  "sha2-bao1x",
  "sha2-loader",
  "simple-fatfs",
+ "tiffin-manifest",
  "utralib 0.1.27",
  "ux-api",
  "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -7010,6 +6959,57 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiffin-age-api"
+version = "0.1.0"
+
+[[package]]
+name = "tiffin-evil"
+version = "0.1.0"
+dependencies = [
+ "bao1x-api 0.1.4",
+ "keystore",
+ "keystore-api",
+ "log",
+ "usb-bao1x",
+ "utralib 0.1.27",
+ "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
+ "xous-api-log",
+ "xous-api-names",
+]
+
+[[package]]
+name = "tiffin-frames"
+version = "0.1.0"
+
+[[package]]
+name = "tiffin-manifest"
+version = "0.1.0"
+dependencies = [
+ "digest 0.10.7",
+ "sha2 0.10.8",
+]
+
+[[package]]
+name = "tiffin-probe"
+version = "0.1.0"
+dependencies = [
+ "bao1x-api 0.1.4",
+ "bao1x-hal",
+ "curve25519-dalek-bao1x",
+ "keystore",
+ "keystore-api",
+ "log",
+ "tiffin-age-api",
+ "usb-bao1x",
+ "utralib 0.1.27",
+ "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
+ "xous-api-log",
+ "xous-api-names",
+ "xous-api-susres 0.9.69",
+ "xous-api-ticktimer",
+]
+
+[[package]]
 name = "time"
 version = "0.3.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7404,8 +7404,6 @@ dependencies = [
 name = "usb-bao1x"
 version = "0.1.0"
 dependencies = [
- "bao-frames",
- "bao-manifest",
  "bao1x-api 0.1.4",
  "bao1x-emu",
  "bao1x-hal",
@@ -7419,6 +7417,8 @@ dependencies = [
  "packed_struct",
  "rkyv 0.8.8",
  "sha2 0.10.8",
+ "tiffin-frames",
+ "tiffin-manifest",
  "usb-device",
  "usbd-serial 0.1.1 (git+https://github.com/betrusted-io/usbd-serial.git?branch=v0.1.1-betrusted)",
  "utralib 0.1.27",
@@ -8639,7 +8639,6 @@ name = "xous-tools"
 version = "0.1.3"
 dependencies = [
  "aes-gcm-siv",
- "bao-manifest",
  "bao1x-api 0.1.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "base64 0.20.0",
  "bitflags 1.3.2",
@@ -8660,6 +8659,7 @@ dependencies = [
  "sha2 0.10.8",
  "slh-dsa",
  "svd2utra 0.1.25",
+ "tiffin-manifest",
  "xmas-elf",
  "xous-semver",
 ]

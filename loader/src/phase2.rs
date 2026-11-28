@@ -71,8 +71,8 @@ pub fn phase_2(cfg: &mut BootConfig, env_variables: EnvVariables, mut _fb: Optio
         }
 
         #[cfg(feature = "board-dabao")]
-        if pid as u8 == crate::identity::KEYSTORE_PID && !cfg.bao_apps.is_empty() {
-            pid_env.add_var(crate::identity::ENV_NAME, &crate::identity::to_env(&cfg.bao_apps));
+        if pid as u8 == crate::identity::KEYSTORE_PID && !cfg.tiffin_apps.is_empty() {
+            pid_env.add_var(crate::identity::ENV_NAME, &crate::identity::to_env(&cfg.tiffin_apps));
         }
 
         let env = env_header.to_bytes(&pid_env);
@@ -87,7 +87,7 @@ pub fn phase_2(cfg: &mut BootConfig, env_variables: EnvVariables, mut _fb: Optio
         } else if tag.name == u32::from_le_bytes(*b"IniF") {
             let inif = MiniElf::new(&tag);
             #[cfg(feature = "board-dabao")]
-            crate::identity::check_pid(&cfg.bao_apps, pid as u8, &inif);
+            crate::identity::check_pid(&cfg.tiffin_apps, pid as u8, &inif);
             println!("\n\nMapping IniF program into memory");
             let allocated = inif.load(cfg, process_offset, pid, &env, IniType::IniF);
             println!("IniF Allocated {:x}", allocated);

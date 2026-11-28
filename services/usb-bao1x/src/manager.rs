@@ -1,4 +1,4 @@
-//! Bao app manager: loads and unloads apps while the device runs (Bao `docs/hot-install.md`).
+//! Tiffin app manager: loads and unloads apps while the device runs (Tiffin `docs/hot-install.md`).
 //! Security-critical. Lives in usb-bao1x because only services may create processes and the
 //! router already receives the host's frames.
 //!
@@ -11,8 +11,8 @@
 //! | 0x12 commit | the developer-signed manifest (240) | pid u8, identity (32) |
 //! | 0x13 unload | pid u8 | — |
 //!
-//! The image is the loader's form of the app (`"BAOI"`, entry, sections, data; host:
-//! `bao-sign-app image`). On commit the manager hashes it exactly as the boot loader hashes an
+//! The image is the loader's form of the app (`"TFNI"`, entry, sections, data; host:
+//! `tiffin-sign-app image`). On commit the manager hashes it exactly as the boot loader hashes an
 //! app in the bundle, lays the sections out in one block, and starts the process at a
 //! trampoline that waits for a message. Only after the key service has accepted the manifest
 //! for that PID (signature, the hash computed here, no system permissions, identity not
@@ -22,7 +22,7 @@
 //! Who may load: anyone who can open the frames interface (the host tool asks the owner).
 //! Runtime apps can only get `keys`, `usb-frames`, `user-presence`.
 
-use keystore_api::bao::{STORE_CHUNK, STORE_LIST_ENTRY, StoreResult, store_op};
+use keystore_api::tiffin::{STORE_CHUNK, STORE_LIST_ENTRY, StoreResult, store_op};
 
 use crate::router::Router;
 
@@ -51,7 +51,7 @@ pub const ST_BAD_IMAGE: u8 = 3;
 pub const ST_REFUSED: u8 = 4;
 pub const ST_NO_MEMORY: u8 = 5;
 pub const ST_NOT_RUNTIME: u8 = 6;
-/// The key service's store answer follows as u32le (keystore_api::bao::StoreResult).
+/// The key service's store answer follows as u32le (keystore_api::tiffin::StoreResult).
 pub const ST_STORE: u8 = 7;
 
 const MAX_IMAGE: usize = 256 * 1024;
@@ -76,7 +76,7 @@ impl Upload {
 /// (entry point, sections, data) of a runtime image.
 fn parse_image(img: &[u8]) -> Option<(u32, Vec<(u32, u32)>, &[u8])> {
     let word = |i: usize| img.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
-    if img.get(..4)? != b"BAOI" {
+    if img.get(..4)? != b"TFNI" {
         return None;
     }
     let (entry, n) = (word(4)?, word(8)? as usize);
@@ -85,7 +85,7 @@ fn parse_image(img: &[u8]) -> Option<(u32, Vec<(u32, u32)>, &[u8])> {
     }
     let sections: Vec<(u32, u32)> = (0..n).map(|k| Some((word(12 + 8 * k)?, word(16 + 8 * k)?))).collect::<Option<_>>()?;
     let data = img.get(12 + 8 * n..)?;
-    if bao_manifest::data_len(sections.iter().copied()) != data.len() {
+    if tiffin_manifest::data_len(sections.iter().copied()) != data.len() {
         return None;
     }
     // strictly increasing, non-overlapping, below MAX_VIRT (as the boot loader requires)
@@ -183,9 +183,9 @@ impl Router {
     /// Starts an app from its runtime image: the uploaded one, or one from the app store.
     pub(crate) fn start_app(&mut self, image: &[u8], manifest: &[u8]) -> Result<(u8, [u8; 32]), u8> {
         let Some((entry, sections, data)) = parse_image(image) else { return Err(ST_BAD_IMAGE) };
-        let hash = bao_manifest::code_hash::<sha2::Sha512>(entry, sections.iter().copied(), data);
+        let hash = tiffin_manifest::code_hash::<sha2::Sha512>(entry, sections.iter().copied(), data);
         // cheap checks first; the key service checks again, with the signature
-        let m = bao_manifest::Manifest::parse(manifest).map_err(|_| ST_BAD_IMAGE)?;
+        let m = tiffin_manifest::Manifest::parse(manifest).map_err(|_| ST_BAD_IMAGE)?;
         if m.code_hash != hash {
             log::warn!("manager: manifest is for other code");
             return Err(ST_BAD_IMAGE);
@@ -212,7 +212,7 @@ impl Router {
             let mut off = 0;
             for &(virt, sf) in &sections {
                 let len = (sf & 0x00ff_ffff) as usize;
-                if sf & bao_manifest::SECTION_NOCOPY == 0 {
+                if sf & tiffin_manifest::SECTION_NOCOPY == 0 {
                     let at = virt as usize - lo;
                     flat[at..at + len].copy_from_slice(&data[off..off + len]);
                     off += len;
@@ -340,7 +340,7 @@ impl Router {
         use core::fmt::Write;
         let mut text = String::new();
         for (slot, len, manifest) in self.stored() {
-            if let Ok(m) = bao_manifest::Manifest::parse(&manifest) {
+            if let Ok(m) = tiffin_manifest::Manifest::parse(&manifest) {
                 let hex = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
                 writeln!(
                     text,
@@ -358,7 +358,7 @@ impl Router {
         [&[ST_OK][..], text.as_bytes()].concat()
     }
 
-    /// At boot: starts every app in the store, through the same checks as `bao load`.
+    /// At boot: starts every app in the store, through the same checks as `tiffin load`.
     pub fn boot_store(&mut self) {
         for (slot, len, manifest) in self.stored() {
             let mut image = Vec::new();

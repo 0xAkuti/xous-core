@@ -1,4 +1,4 @@
-//! Bao USB router (Bao `docs/usb-router.md`). Security-critical.
+//! Tiffin USB router (Tiffin `docs/usb-router.md`). Security-critical.
 //!
 //! Carries frames between the host and detached apps over the second CDC serial port (the
 //! first is the console). The host addresses an app by its verified app id (optionally pinned to an
@@ -13,8 +13,8 @@
 use std::collections::VecDeque;
 use std::fmt::Write;
 
-use bao_frames::{Decoded, Request, err_reply, ok_reply, page, reason};
-use keystore_api::bao::{Identity, STATUS_BAD_MANIFEST, STATUS_NO_MANIFEST, STATUS_VERIFIED};
+use tiffin_frames::{Decoded, Request, err_reply, ok_reply, page, reason};
+use keystore_api::tiffin::{Identity, STATUS_BAD_MANIFEST, STATUS_NO_MANIFEST, STATUS_VERIFIED};
 use num_traits::ToPrimitive;
 
 /// Frames queued per app while it is busy.
@@ -70,13 +70,13 @@ impl Router {
             let sent = xous::send_message(
                 conn,
                 xous::Message::new_lend_mut(
-                    keystore_api::Opcode::BaoListApps.to_usize().unwrap(),
+                    keystore_api::Opcode::TiffinListApps.to_usize().unwrap(),
                     mem,
                     None,
                     xous::MemorySize::new(4096),
                 ),
             );
-            let table = keystore_api::bao::read_app_table_ex(unsafe { mem.as_slice() });
+            let table = keystore_api::tiffin::read_app_table_ex(unsafe { mem.as_slice() });
             xous::unmap_memory(mem).ok();
             match (sent, table) {
                 (Ok(_), Some(t)) => {
@@ -116,8 +116,8 @@ impl Router {
         pid: u8,
         hash: &[u8; 64],
         manifest: &[u8],
-    ) -> Result<[u8; 32], keystore_api::bao::RegisterResult> {
-        use keystore_api::bao::{RegisterOp, RegisterResult};
+    ) -> Result<[u8; 32], keystore_api::tiffin::RegisterResult> {
+        use keystore_api::tiffin::{RegisterOp, RegisterResult};
         let conn = self.keystore_conn().ok_or(RegisterResult::NoAnswer)?;
         let mut mem = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)
             .map_err(|_| RegisterResult::NoAnswer)?;
@@ -125,7 +125,7 @@ impl Router {
         let sent = xous::send_message(
             conn,
             xous::Message::new_lend_mut(
-                keystore_api::Opcode::BaoRegisterApp.to_usize().unwrap(),
+                keystore_api::Opcode::TiffinRegisterApp.to_usize().unwrap(),
                 mem,
                 None,
                 xous::MemorySize::new(4096),
@@ -140,13 +140,13 @@ impl Router {
         }
     }
 
-    /// One `BaoStore` request (docs/app-store.md): `fill` writes the input; returns the page.
+    /// One `TiffinStore` request (docs/app-store.md): `fill` writes the input; returns the page.
     pub(crate) fn keystore_store(
         &mut self,
         op: u8,
         fill: impl FnOnce(&mut [u8]),
-    ) -> Result<Vec<u8>, keystore_api::bao::StoreResult> {
-        use keystore_api::bao::{StoreResult, store_request, store_result};
+    ) -> Result<Vec<u8>, keystore_api::tiffin::StoreResult> {
+        use keystore_api::tiffin::{StoreResult, store_request, store_result};
         let conn = self.keystore_conn().ok_or(StoreResult::NoAnswer)?;
         let mut mem = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)
             .map_err(|_| StoreResult::NoAnswer)?;
@@ -156,7 +156,7 @@ impl Router {
         let sent = xous::send_message(
             conn,
             xous::Message::new_lend_mut(
-                keystore_api::Opcode::BaoStore.to_usize().unwrap(),
+                keystore_api::Opcode::TiffinStore.to_usize().unwrap(),
                 mem,
                 None,
                 xous::MemorySize::new(4096),
@@ -176,7 +176,7 @@ impl Router {
             xous::send_message(
                 conn,
                 xous::Message::new_blocking_scalar(
-                    keystore_api::Opcode::BaoUnregisterApp.to_usize().unwrap(),
+                    keystore_api::Opcode::TiffinUnregisterApp.to_usize().unwrap(),
                     pid as usize,
                     0,
                     0,
@@ -191,7 +191,7 @@ impl Router {
     fn frame_app(&mut self, pid: u8) -> bool {
         self.load_apps().map_or(false, |apps| {
             apps.iter().any(|(p, id, _)| {
-                *p == pid && id.verified() && id.permissions & bao_manifest::perm::USB_FRAMES != 0
+                *p == pid && id.verified() && id.permissions & tiffin_manifest::perm::USB_FRAMES != 0
             })
         })
     }
@@ -250,7 +250,7 @@ impl Router {
     pub fn host_frame(&mut self, d: Decoded) -> Option<Vec<u8>> {
         let req = match d {
             Decoded::Bad { seq, reason } => return Some(err_reply(seq, reason)),
-            Decoded::Frame(f) => match bao_frames::request(f) {
+            Decoded::Frame(f) => match tiffin_frames::request(f) {
                 Ok(r) => r,
                 Err((seq, why)) => return Some(err_reply(seq, why)),
             },
@@ -260,7 +260,7 @@ impl Router {
         if seq_in_use {
             return Some(err_reply(req.seq, reason::BUSY));
         }
-        if req.app_id == bao_frames::ROUTER {
+        if req.app_id == tiffin_frames::ROUTER {
             return Some(self.router_request(&req));
         }
         let Some(apps) = self.load_apps() else { return Some(err_reply(req.seq, reason::NOT_READY)) };
@@ -268,7 +268,7 @@ impl Router {
             .iter()
             .filter(|(_, id, _)| {
                 id.verified()
-                    && id.permissions & bao_manifest::perm::USB_FRAMES != 0
+                    && id.permissions & tiffin_manifest::perm::USB_FRAMES != 0
                     && id.app_id() == req.app_id
                     && req.identity_prefix.as_ref().map_or(true, |p| hex(&id.identity).starts_with(p.as_str()))
             })
@@ -325,7 +325,7 @@ impl Router {
             .ok();
         }
         // 16 apps fit easily; never let the encoder's limit assert in this service
-        text.truncate(bao_frames::MAX_PAYLOAD);
+        text.truncate(tiffin_frames::MAX_PAYLOAD);
         ok_reply(req.seq, text.as_bytes())
     }
 }

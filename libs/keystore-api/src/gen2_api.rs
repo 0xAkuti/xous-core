@@ -41,35 +41,35 @@ pub enum Opcode {
     Bootwait = 4096,
     IsDeveloper = 4097,
 
-    // ----- Bao key service (Bao docs/app-identity.md). Open to apps; answers per caller -----
+    // ----- Tiffin key service (Tiffin docs/app-identity.md). Open to apps; answers per caller -----
     /// The caller's app identity as the loader verified it. Lent-mutable page, layout in
-    /// `bao::Identity`.
-    BaoWhoAmI = 8192,
-    /// X25519 public key of the caller's key for a purpose. Lent-mutable page, `bao::KeyOp`.
-    BaoX25519Public = 8193,
+    /// `tiffin::Identity`.
+    TiffinWhoAmI = 8192,
+    /// X25519 public key of the caller's key for a purpose. Lent-mutable page, `tiffin::KeyOp`.
+    TiffinX25519Public = 8193,
     /// X25519 agreement between the caller's key for a purpose and a peer public key; returns
-    /// the shared secret, never the private key. Lent-mutable page, `bao::KeyOp`.
-    BaoX25519Agree = 8194,
+    /// the shared secret, never the private key. Lent-mutable page, `tiffin::KeyOp`.
+    TiffinX25519Agree = 8194,
     /// The verified permissions of a PID (public). Blocking scalar: arg1 = pid; reply
     /// arg1 = identity status, arg2 = permission bits, arg3 = 1 if the app was loaded at
     /// runtime (don't cache: its PID can be reused). (Duplicated in bao1x-hal `board/dabao.rs`.)
-    BaoPermissionsOf = 8195,
-    /// Every detached app's identity (public). Lent-mutable page, `bao::write_app_table`.
-    BaoListApps = 8196,
+    TiffinPermissionsOf = 8195,
+    /// Every detached app's identity (public). Lent-mutable page, `tiffin::write_app_table`.
+    TiffinListApps = 8196,
     /// Encrypt a secret of the caller's under its identity and a purpose. Lent-mutable page,
-    /// `bao::SealOp`; needs `keys`.
-    BaoSeal = 8197,
-    /// Decrypt a blob from `BaoSeal`; only the same identity and purpose can. `bao::SealOp`.
-    BaoUnseal = 8198,
+    /// `tiffin::SealOp`; needs `keys`.
+    TiffinSeal = 8197,
+    /// Decrypt a blob from `TiffinSeal`; only the same identity and purpose can. `tiffin::SealOp`.
+    TiffinUnseal = 8198,
     /// Services only (the app manager): give a process started at runtime the identity in a
-    /// developer-signed manifest. Lent-mutable page, `bao::RegisterOp`.
-    BaoRegisterApp = 8199,
+    /// developer-signed manifest. Lent-mutable page, `tiffin::RegisterOp`.
+    TiffinRegisterApp = 8199,
     /// Services only: forget a runtime process's identity. Blocking scalar: arg1 = pid;
     /// reply arg1 = 0 (removed) or 1 (no such runtime app).
-    BaoUnregisterApp = 8200,
-    /// Services only: the Bao app store (docs/app-store.md). Lent-mutable page, sub-op in byte 4
-    /// (`bao::store_op`).
-    BaoStore = 8201,
+    TiffinUnregisterApp = 8200,
+    /// Services only: the Tiffin app store (docs/app-store.md). Lent-mutable page, sub-op in byte 4
+    /// (`tiffin::store_op`).
+    TiffinStore = 8201,
 
     /// Used to map unknown opcodes
     InvalidCall = 65535,

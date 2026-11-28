@@ -114,7 +114,7 @@ fn susres_service() {
         if matches!(
             FromPrimitive::from_usize(msg.body.id()),
             Some(Opcode::RebootRequest | Opcode::RebootCpuConfirm | Opcode::RebootSocConfirm)
-        ) && !app_perms.allows(msg.sender.pid().map(|p| p.get() as u32), bao_manifest::perm::RESET)
+        ) && !app_perms.allows(msg.sender.pid().map(|p| p.get() as u32), tiffin_manifest::perm::RESET)
         {
             log::warn!("refused reboot op {} from PID {:?}", msg.body.id(), msg.sender.pid());
             continue;

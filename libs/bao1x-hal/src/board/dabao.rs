@@ -130,7 +130,7 @@ pub const SPINOR_LEN: u32 = 16384 * 1024;
 pub const BOOKEND_START: &str = "_|TT|_";
 pub const BOOKEND_END: &str = "_|TE|_";
 
-// Process trust on dabao (Bao docs/app-identity.md, "Permissions").
+// Process trust on dabao (Tiffin docs/app-identity.md, "Permissions").
 //
 // Services of the signed kernel image are trusted as part of that image. The loader starts them
 // in the order `xtask` lists them (xous-ticktimer, keystore, xous-log, xous-names, usb-bao1x,
@@ -146,11 +146,11 @@ pub const LAST_SERVICE_PID: u32 = 7;
 /// True for the kernel image's services.
 pub fn is_service_pid(pid: Option<u32>) -> bool { matches!(pid, Some(p) if p >= 2 && p <= LAST_SERVICE_PID) }
 
-/// Keystore server name and the `BaoPermissionsOf` opcode (keystore-api `gen2_api.rs`; the
+/// Keystore server name and the `TiffinPermissionsOf` opcode (keystore-api `gen2_api.rs`; the
 /// keystore asserts they match). Blocking scalar: arg1 = pid; reply arg1 = identity status
 /// (1 = verified), arg2 = permission bits.
 pub const KEYSTORE_SERVER_NAME: &str = "_Keystore server_";
-pub const BAO_PERMISSIONS_OF_OPCODE: usize = 8195;
+pub const TIFFIN_PERMISSIONS_OF_OPCODE: usize = 8195;
 
 /// Permission checks for servers, by sender PID. Services always pass; an app passes if its
 /// verified manifest grants the permission. Answers for boot apps are cached for the boot
@@ -192,7 +192,7 @@ impl AppPermissions {
         };
         match xous::send_message(
             conn,
-            xous::Message::new_blocking_scalar(BAO_PERMISSIONS_OF_OPCODE, pid as usize, 0, 0, 0),
+            xous::Message::new_blocking_scalar(TIFFIN_PERMISSIONS_OF_OPCODE, pid as usize, 0, 0, 0),
         ) {
             Ok(xous::Result::Scalar5(_, status, perms, runtime, _)) => {
                 let perms = if status == 1 { perms as u32 } else { 0 };

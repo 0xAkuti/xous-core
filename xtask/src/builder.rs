@@ -1403,17 +1403,17 @@ impl Builder {
                 return Err("kernel image sign failed".into());
             }
 
-            // dabao: the kernel region ends where the Bao app store begins
+            // dabao: the kernel region ends where the Tiffin app store begins
             if self.board == "board-dabao" {
                 let len = std::fs::metadata(&xous_img_path)?.len() as usize;
-                let room = bao1x_api::offsets::dabao::BAO_STORE_START - bao1x_api::offsets::KERNEL_START;
+                let room = bao1x_api::offsets::dabao::TIFFIN_STORE_START - bao1x_api::offsets::KERNEL_START;
                 if len > room {
                     return Err(format!(
-                        "kernel image is {len} bytes, but only {room} fit below the Bao app store"
+                        "kernel image is {len} bytes, but only {room} fit below the Tiffin app store"
                     )
                     .into());
                 }
-                println!("Kernel image {len} bytes; {} left below the Bao app store", room - len);
+                println!("Kernel image {len} bytes; {} left below the Tiffin app store", room - len);
             }
             println!();
             println!("Signed loader at {}", loader_bin.display());
@@ -1565,7 +1565,7 @@ impl Builder {
         let detached_offset =
             format!("{}", bao1x_api::offsets::dabao::APP_RRAM_START - bao1x_api::offsets::KERNEL_START);
         args.push(&detached_offset);
-        let manifests = self.sign_bao_apps(inif, output_file.parent().unwrap())?;
+        let manifests = self.sign_tiffin_apps(inif, output_file.parent().unwrap())?;
         for m in manifests.iter() {
             args.push("--manifest");
             args.push(m);
@@ -1614,19 +1614,19 @@ impl Builder {
         Ok(project_root().join(output_file))
     }
 
-    /// Signs every detached app that has an `apps-dabao/<name>/bao.app` description with the
-    /// developer key in `$BAO_DEV_KEY`, and returns `name=manifest` arguments for
-    /// `xous-create-detached-app`. Apps without a description get no identity. See Bao
+    /// Signs every detached app that has an `apps-dabao/<name>/tiffin.app` description with the
+    /// developer key in `$TIFFIN_DEV_KEY`, and returns `name=manifest` arguments for
+    /// `xous-create-detached-app`. Apps without a description get no identity. See Tiffin
     /// `docs/app-identity.md`.
-    fn sign_bao_apps(&self, inif: &[String], out_dir: &std::path::Path) -> Result<Vec<String>, DynError> {
+    fn sign_tiffin_apps(&self, inif: &[String], out_dir: &std::path::Path) -> Result<Vec<String>, DynError> {
         let mut out = Vec::new();
         for elf in inif {
             let elf = if elf.contains('@') { elf.split('@').next().unwrap() } else { elf };
             let name = std::path::Path::new(elf).file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-            let desc_path = project_root().join("apps-dabao").join(name).join("bao.app");
+            let desc_path = project_root().join("apps-dabao").join(name).join("tiffin.app");
             let Ok(desc) = std::fs::read_to_string(&desc_path) else { continue };
-            let Ok(key) = std::env::var("BAO_DEV_KEY") else {
-                println!("warning: {} exists but BAO_DEV_KEY is not set; {} gets no identity", desc_path.display(), name);
+            let Ok(key) = std::env::var("TIFFIN_DEV_KEY") else {
+                println!("warning: {} exists but TIFFIN_DEV_KEY is not set; {} gets no identity", desc_path.display(), name);
                 continue;
             };
             let field = |k: &str| -> Result<String, DynError> {
@@ -1636,10 +1636,10 @@ impl Builder {
                     .map(|(_, v)| v.trim().to_string())
                     .ok_or_else(|| format!("{}: missing `{}`", desc_path.display(), k).into())
             };
-            let manifest = out_dir.join(format!("{}.baoapp", name));
+            let manifest = out_dir.join(format!("{}.tiffinapp", name));
             let status = cargo(&self.cargo_configs)
                 .current_dir(project_root())
-                .args(["run", "--package", "xous-tools", "--features", "bao1x", "--bin", "bao-sign-app", "--"])
+                .args(["run", "--package", "xous-tools", "--features", "bao1x", "--bin", "tiffin-sign-app", "--"])
                 .args(["sign", &key, elf, &field("id")?, &field("version")?, &field("permissions")?])
                 .arg(&manifest)
                 .status()?;

@@ -68,18 +68,18 @@ pub enum Opcode {
     /// not wait for the host to receive the data.
     SerialSendDataBlocking = 520,
 
-    /// Bao USB router (dabao): wait for the next frame from the host. Lend-mutable page,
-    /// `bao_frames::page`; needs `usb-frames` in the app's verified manifest.
+    /// Tiffin USB router (dabao): wait for the next frame from the host. Lend-mutable page,
+    /// `tiffin_frames::page`; needs `usb-frames` in the app's verified manifest.
     FrameListen = 1280,
-    /// Bao USB router: answer the frame last received. Lend, `bao_frames::page`.
+    /// Tiffin USB router: answer the frame last received. Lend, `tiffin_frames::page`.
     FrameReply = 1281,
-    /// Bao app manager: start the apps in the app store (sent to itself once after boot).
+    /// Tiffin app manager: start the apps in the app store (sent to itself once after boot).
     StoreBoot = 1282,
 
     /// Interrupt-context USB stack messages
     IrqFidoRx = 768,
     IrqSerialRx = 769,
-    /// Bao USB router: bytes arrived on the frames port
+    /// Tiffin USB router: bytes arrived on the frames port
     IrqFramesRx = 770,
 
     #[cfg(feature = "mass-storage")]

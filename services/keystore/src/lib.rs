@@ -389,30 +389,30 @@ impl Keystore {
         Ok(key)
     }
 
-    /// The calling process's app identity, as the loader verified it (Bao).
-    pub fn bao_whoami(&self) -> Result<keystore_api::bao::Identity, xous::Error> {
+    /// The calling process's app identity, as the loader verified it (Tiffin).
+    pub fn tiffin_whoami(&self) -> Result<keystore_api::tiffin::Identity, xous::Error> {
         let mut page = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)?;
         let sent = xous::send_message(
             self.conn,
             xous::Message::new_lend_mut(
-                Opcode::BaoWhoAmI.to_usize().unwrap(),
+                Opcode::TiffinWhoAmI.to_usize().unwrap(),
                 page,
                 None,
                 xous::MemorySize::new(4096),
             ),
         );
-        let id = sent.map(|_| keystore_api::bao::Identity::read(unsafe { page.as_slice_mut() }));
+        let id = sent.map(|_| keystore_api::tiffin::Identity::read(unsafe { page.as_slice_mut() }));
         xous::unmap_memory(page).ok();
         id?.ok_or(xous::Error::InternalError)
     }
 
-    fn bao_key_op(
+    fn tiffin_key_op(
         &self,
         op: Opcode,
         purpose: &str,
         input: &[u8; 32],
-    ) -> Result<[u8; 32], keystore_api::bao::KeyResult> {
-        use keystore_api::bao::{KeyOp, KeyResult};
+    ) -> Result<[u8; 32], keystore_api::tiffin::KeyResult> {
+        use keystore_api::tiffin::{KeyOp, KeyResult};
         let mut page = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)
             .map_err(|_| KeyResult::NoAnswer)?;
         KeyOp::request(unsafe { page.as_slice_mut() }, purpose.as_bytes(), input);
@@ -429,26 +429,26 @@ impl Keystore {
         }
     }
 
-    /// Every detached app's identity, in image order (Bao key service; public).
-    pub fn bao_list_apps(&self) -> Result<Vec<(u8, keystore_api::bao::Identity)>, xous::Error> {
+    /// Every detached app's identity, in image order (Tiffin key service; public).
+    pub fn tiffin_list_apps(&self) -> Result<Vec<(u8, keystore_api::tiffin::Identity)>, xous::Error> {
         let page = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)?;
         let sent = xous::send_message(
             self.conn,
             xous::Message::new_lend_mut(
-                Opcode::BaoListApps.to_usize().unwrap(),
+                Opcode::TiffinListApps.to_usize().unwrap(),
                 page,
                 None,
                 xous::MemorySize::new(4096),
             ),
         );
-        let table = keystore_api::bao::read_app_table(unsafe { page.as_slice() });
+        let table = keystore_api::tiffin::read_app_table(unsafe { page.as_slice() });
         xous::unmap_memory(page).ok();
         sent?;
         table.ok_or(xous::Error::InternalError)
     }
 
-    fn bao_seal_op(&self, op: Opcode, purpose: &str, data: &[u8]) -> Result<Vec<u8>, keystore_api::bao::KeyResult> {
-        use keystore_api::bao::{KeyResult, SealOp};
+    fn tiffin_seal_op(&self, op: Opcode, purpose: &str, data: &[u8]) -> Result<Vec<u8>, keystore_api::tiffin::KeyResult> {
+        use keystore_api::tiffin::{KeyResult, SealOp};
         let mut page = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)
             .map_err(|_| KeyResult::NoAnswer)?;
         SealOp::request(unsafe { page.as_slice_mut() }, purpose.as_bytes(), data);
@@ -468,29 +468,29 @@ impl Keystore {
         }
     }
 
-    /// Seals up to 256 bytes of this app's data for `purpose` (Bao key service). Only the same
+    /// Seals up to 256 bytes of this app's data for `purpose` (Tiffin key service). Only the same
     /// app identity can unseal the blob, on this device.
-    pub fn bao_seal(&self, purpose: &str, secret: &[u8]) -> Result<Vec<u8>, keystore_api::bao::KeyResult> {
-        self.bao_seal_op(Opcode::BaoSeal, purpose, secret)
+    pub fn tiffin_seal(&self, purpose: &str, secret: &[u8]) -> Result<Vec<u8>, keystore_api::tiffin::KeyResult> {
+        self.tiffin_seal_op(Opcode::TiffinSeal, purpose, secret)
     }
 
-    /// Unseals a blob from `bao_seal` (same app, same purpose).
-    pub fn bao_unseal(&self, purpose: &str, blob: &[u8]) -> Result<Vec<u8>, keystore_api::bao::KeyResult> {
-        self.bao_seal_op(Opcode::BaoUnseal, purpose, blob)
+    /// Unseals a blob from `tiffin_seal` (same app, same purpose).
+    pub fn tiffin_unseal(&self, purpose: &str, blob: &[u8]) -> Result<Vec<u8>, keystore_api::tiffin::KeyResult> {
+        self.tiffin_seal_op(Opcode::TiffinUnseal, purpose, blob)
     }
 
-    /// Public half of this app's X25519 key for `purpose` (Bao key service).
-    pub fn bao_x25519_public(&self, purpose: &str) -> Result<[u8; 32], keystore_api::bao::KeyResult> {
-        self.bao_key_op(Opcode::BaoX25519Public, purpose, &[0; 32])
+    /// Public half of this app's X25519 key for `purpose` (Tiffin key service).
+    pub fn tiffin_x25519_public(&self, purpose: &str) -> Result<[u8; 32], keystore_api::tiffin::KeyResult> {
+        self.tiffin_key_op(Opcode::TiffinX25519Public, purpose, &[0; 32])
     }
 
-    /// X25519 shared secret between this app's key for `purpose` and `peer` (Bao key service).
-    pub fn bao_x25519_agree(
+    /// X25519 shared secret between this app's key for `purpose` and `peer` (Tiffin key service).
+    pub fn tiffin_x25519_agree(
         &self,
         purpose: &str,
         peer: &[u8; 32],
-    ) -> Result<[u8; 32], keystore_api::bao::KeyResult> {
-        self.bao_key_op(Opcode::BaoX25519Agree, purpose, peer)
+    ) -> Result<[u8; 32], keystore_api::tiffin::KeyResult> {
+        self.tiffin_key_op(Opcode::TiffinX25519Agree, purpose, peer)
     }
 
     #[cfg(feature = "app-keys")]

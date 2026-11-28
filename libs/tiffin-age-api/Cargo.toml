@@ -1,0 +1,7 @@
+[package]
+name = "tiffin-age-api"
+version = "0.1.0"
+edition = "2021"
+description = "Frame protocol of the Tiffin age app"
+
+[dependencies]

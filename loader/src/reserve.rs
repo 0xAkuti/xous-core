@@ -30,14 +30,14 @@ const RESERVED: &[(&str, usize, usize, XousPid)] = &[
     ("COREUSER", utralib::HW_COREUSER_BASE, PAGE_SIZE, RESERVED_OWNER),
     // Pages of the USB controller window that usb-bao1x does not map.
     ("USB controller (unused head)", utralib::HW_UDC_MEM, 0x2000, RESERVED_OWNER),
-    // Header page of the apps image, with the apps' Bao manifests: the keystore reads it to
+    // Header page of the apps image, with the apps' Tiffin manifests: the keystore reads it to
     // check app identities (identity.rs), so no app may claim it first.
     ("apps image header", APPS_HEADER, PAGE_SIZE, crate::identity::KEYSTORE_PID),
-    // the Bao app store: written and read only by the keystore
+    // the Tiffin app store: written and read only by the keystore
     (
         "app store",
-        bao1x_api::offsets::dabao::BAO_STORE_START,
-        bao1x_api::offsets::dabao::BAO_STORE_LEN,
+        bao1x_api::offsets::dabao::TIFFIN_STORE_START,
+        bao1x_api::offsets::dabao::TIFFIN_STORE_LEN,
         crate::identity::KEYSTORE_PID,
     ),
 ];

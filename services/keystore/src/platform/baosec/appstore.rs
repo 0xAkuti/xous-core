@@ -1,6 +1,6 @@
-//! Bao app store, keystore part (Bao `docs/app-store.md`). Security-critical.
+//! Tiffin app store, keystore part (Tiffin `docs/app-store.md`). Security-critical.
 //!
-//! Three RRAM slots at `BAO_STORE_START` (reserved for this process by the loader) hold apps the
+//! Three RRAM slots at `TIFFIN_STORE_START` (reserved for this process by the loader) hold apps the
 //! owner approved to start at every boot. Every change is signed by the owner's ed25519 key over
 //! a single-use challenge from here. Before anything is written the signature is checked; while
 //! the image is written its hashes are computed here, and the slot becomes valid (its header is
@@ -8,16 +8,16 @@
 //! verifies against its code hash. System permissions and older versions than the stored one
 //! are refused.
 
-use bao_manifest::Manifest;
-use bao1x_api::offsets::dabao::{BAO_STORE_LEN, BAO_STORE_SLOT_LEN, BAO_STORE_SLOTS, BAO_STORE_START};
+use tiffin_manifest::Manifest;
+use bao1x_api::offsets::dabao::{TIFFIN_STORE_LEN, TIFFIN_STORE_SLOT_LEN, TIFFIN_STORE_SLOTS, TIFFIN_STORE_START};
 use bao1x_hal::rram::Reram;
-use keystore_api::bao::{
+use keystore_api::tiffin::{
     OWNER_OP_PERSIST, OWNER_OP_REMOVE, STORE_CHUNK, STORE_HEADER_LEN, STORE_IMAGE_OFFSET, STORE_LIST_ENTRY,
     STORE_MAGIC, StoreResult, owner_message, store_answer, store_op,
 };
 use sha2::{Digest, Sha512};
 
-const MAX_IMAGE: usize = BAO_STORE_SLOT_LEN - STORE_IMAGE_OFFSET;
+const MAX_IMAGE: usize = TIFFIN_STORE_SLOT_LEN - STORE_IMAGE_OFFSET;
 
 struct Session {
     slot: usize,
@@ -44,20 +44,20 @@ impl AppStore {
     /// Maps the store and hands the range to the RRAM driver for writes.
     pub fn new(rram: &mut Reram) -> Option<Self> {
         let mem = xous::map_memory(
-            xous::MemoryAddress::new(BAO_STORE_START),
+            xous::MemoryAddress::new(TIFFIN_STORE_START),
             None,
-            BAO_STORE_LEN,
+            TIFFIN_STORE_LEN,
             xous::MemoryFlags::R | xous::MemoryFlags::W,
         )
-        .map_err(|e| log::error!("app store: can't map {:08x}: {:?}", BAO_STORE_START, e))
+        .map_err(|e| log::error!("app store: can't map {:08x}: {:?}", TIFFIN_STORE_START, e))
         .ok()?;
-        rram.add_range(rram_offset(BAO_STORE_START), mem);
+        rram.add_range(rram_offset(TIFFIN_STORE_START), mem);
         Some(AppStore { mem, challenge: None, session: None })
     }
 
     fn bytes(&self) -> &[u8] { unsafe { self.mem.as_slice() } }
 
-    fn slot(&self, i: usize) -> &[u8] { &self.bytes()[i * BAO_STORE_SLOT_LEN..(i + 1) * BAO_STORE_SLOT_LEN] }
+    fn slot(&self, i: usize) -> &[u8] { &self.bytes()[i * TIFFIN_STORE_SLOT_LEN..(i + 1) * TIFFIN_STORE_SLOT_LEN] }
 
     /// (image length, manifest) of a valid slot.
     fn entry(&self, i: usize) -> Option<(usize, Manifest)> {
@@ -73,7 +73,7 @@ impl AppStore {
     }
 
     fn invalidate(&self, rram: &mut Reram, i: usize) -> bool {
-        rram.write_slice(rram_offset(BAO_STORE_START + i * BAO_STORE_SLOT_LEN), &[0u8; 32]).is_ok()
+        rram.write_slice(rram_offset(TIFFIN_STORE_START + i * TIFFIN_STORE_SLOT_LEN), &[0u8; 32]).is_ok()
     }
 
     pub fn handle(
@@ -118,8 +118,8 @@ impl AppStore {
             store_op::COMMIT => self.commit(rram),
             store_op::REMOVE => self.remove(page, rram, owner),
             store_op::LIST => {
-                page[8..12].copy_from_slice(&(BAO_STORE_SLOTS as u32).to_le_bytes());
-                for i in 0..BAO_STORE_SLOTS {
+                page[8..12].copy_from_slice(&(TIFFIN_STORE_SLOTS as u32).to_le_bytes());
+                for i in 0..TIFFIN_STORE_SLOTS {
                     let e = 12 + i * STORE_LIST_ENTRY;
                     page[e..e + STORE_LIST_ENTRY].fill(0);
                     if let Some((len, _)) = self.entry(i) {
@@ -133,7 +133,7 @@ impl AppStore {
             store_op::READ => {
                 let i = page[8] as usize;
                 let off = u32::from_le_bytes(page[12..16].try_into().unwrap()) as usize;
-                match (i < BAO_STORE_SLOTS).then(|| self.entry(i)).flatten() {
+                match (i < TIFFIN_STORE_SLOTS).then(|| self.entry(i)).flatten() {
                     Some((len, _)) if off <= len => {
                         let n = (len - off).min(STORE_CHUNK);
                         let src = STORE_IMAGE_OFFSET + off;
@@ -177,12 +177,12 @@ impl AppStore {
         }
         let ident = m.identity::<Sha512>();
         let same: Vec<usize> =
-            (0..BAO_STORE_SLOTS).filter(|&i| self.entry(i).map_or(false, |(_, e)| e.identity::<Sha512>() == ident)).collect();
+            (0..TIFFIN_STORE_SLOTS).filter(|&i| self.entry(i).map_or(false, |(_, e)| e.identity::<Sha512>() == ident)).collect();
         if same.iter().any(|&i| self.entry(i).map_or(false, |(_, e)| e.app_version > m.app_version)) {
             return StoreResult::Rollback;
         }
         // a free slot (the old version is removed at commit), else the old version's slot
-        let slot = match (0..BAO_STORE_SLOTS).find(|&i| self.entry(i).is_none()) {
+        let slot = match (0..TIFFIN_STORE_SLOTS).find(|&i| self.entry(i).is_none()) {
             Some(i) => i,
             None => match same.first() {
                 Some(&i) => {
@@ -197,7 +197,7 @@ impl AppStore {
         let mut outer = Sha512::new();
         outer.update(manifest);
         let mut code = Sha512::new();
-        code.update(bao_manifest::CODE_DOMAIN);
+        code.update(tiffin_manifest::CODE_DOMAIN);
         self.session = Some(Session { slot, len, written: 0, manifest, signed_hash, outer, code, first4: [0; 4] });
         StoreResult::Ok
     }
@@ -211,7 +211,7 @@ impl AppStore {
             return StoreResult::Sequence;
         }
         let data = &page[16..16 + n];
-        let dst = BAO_STORE_START + s.slot * BAO_STORE_SLOT_LEN + STORE_IMAGE_OFFSET + off;
+        let dst = TIFFIN_STORE_START + s.slot * TIFFIN_STORE_SLOT_LEN + STORE_IMAGE_OFFSET + off;
         if rram.write_slice(rram_offset(dst), data).is_err() {
             self.session = None;
             return StoreResult::WriteError;
@@ -233,7 +233,7 @@ impl AppStore {
 
     fn commit(&mut self, rram: &mut Reram) -> StoreResult {
         let Some(s) = self.session.take() else { return StoreResult::Sequence };
-        if s.written != s.len || &s.first4 != b"BAOI" {
+        if s.written != s.len || &s.first4 != b"TFNI" {
             return StoreResult::Sequence;
         }
         let outer: [u8; 64] = s.outer.finalize().into();
@@ -243,7 +243,7 @@ impl AppStore {
         }
         let code: [u8; 64] = s.code.finalize().into();
         let Ok(m) = Manifest::parse(&s.manifest) else { return StoreResult::BadInput };
-        if let Err(why) = super::bao::check(&m, &code) {
+        if let Err(why) = super::tiffin::check(&m, &code) {
             log::warn!("app store: manifest rejected ({})", why);
             return StoreResult::Refused;
         }
@@ -253,7 +253,7 @@ impl AppStore {
         header[8..12].copy_from_slice(&(s.len as u32).to_le_bytes());
         header[12..76].copy_from_slice(&outer);
         header[76..316].copy_from_slice(&s.manifest);
-        if rram.write_slice(rram_offset(BAO_STORE_START + s.slot * BAO_STORE_SLOT_LEN), &header).is_err() {
+        if rram.write_slice(rram_offset(TIFFIN_STORE_START + s.slot * TIFFIN_STORE_SLOT_LEN), &header).is_err() {
             return StoreResult::WriteError;
         }
         if self.entry(s.slot).is_none() {
@@ -261,7 +261,7 @@ impl AppStore {
         }
         // the new entry is in place: drop older entries of the same app
         let ident = m.identity::<Sha512>();
-        for i in (0..BAO_STORE_SLOTS).filter(|&i| i != s.slot) {
+        for i in (0..TIFFIN_STORE_SLOTS).filter(|&i| i != s.slot) {
             if self.entry(i).map_or(false, |(_, e)| e.identity::<Sha512>() == ident) {
                 self.invalidate(rram, i);
             }
@@ -277,7 +277,7 @@ impl AppStore {
             return r;
         }
         let mut found = false;
-        for i in 0..BAO_STORE_SLOTS {
+        for i in 0..TIFFIN_STORE_SLOTS {
             if self.entry(i).map_or(false, |(_, e)| e.identity::<Sha512>() == ident) {
                 found |= self.invalidate(rram, i);
             }

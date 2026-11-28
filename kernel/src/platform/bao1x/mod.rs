@@ -79,7 +79,7 @@ pub enum PlatformCallAbi {
     DebugFreeMem = 1,
     DebugProcesses = 2,
     DebugInterrupts = 3,
-    /// Bao app manager (dabao): end a process started after boot. a2 = PID. Services only.
+    /// Tiffin app manager (dabao): end a process started after boot. a2 = PID. Services only.
     /// Duplicated in usb-bao1x `manager.rs`.
     KillProcess = 0x100,
 }

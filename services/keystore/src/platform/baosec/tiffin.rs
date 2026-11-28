@@ -1,0 +1,280 @@
+//! Tiffin app identities, keystore part (Tiffin `docs/app-identity.md`). Security-critical.
+//!
+//! The loader gives this process, in its environment (`TIFFIN_APPS`), the PID and code hash of
+//! every detached app, computed over the bytes it mapped. Here the apps' `TfnA` manifests are
+//! read from the signed apps image in RRAM (its header page is reserved for this process by
+//! the loader) and accepted only if the manifest's code hash equals the loader's and the
+//! developer's signature verifies. Any doubt leaves an app without an identity.
+
+use tiffin_manifest::Manifest;
+use keystore_api::tiffin::{Identity, STATUS_BAD_MANIFEST, STATUS_NO_MANIFEST, STATUS_VERIFIED};
+
+/// First page of the apps image after its signature block: the argument tags.
+const APPS_HEADER: usize = bao1x_api::offsets::dabao::APP_RRAM_START + bao1x_api::signatures::SIGBLOCK_LEN;
+const PAGE: usize = 4096;
+
+/// (pid, identity) for every detached app. Empty if anything about the inputs is off.
+pub fn load_identities() -> Vec<(u8, Identity)> {
+    let Ok(hex) = std::env::var("TIFFIN_APPS") else {
+        log::warn!("no TIFFIN_APPS from the loader; apps have no identity");
+        return Vec::new();
+    };
+    let Some(table) = keystore_api::tiffin::parse_table(&hex) else {
+        log::error!("TIFFIN_APPS is malformed; apps have no identity");
+        return Vec::new();
+    };
+    let mut ids: Vec<(u8, Identity)> = table
+        .iter()
+        .map(|(pid, hash)| (*pid, Identity::new(STATUS_NO_MANIFEST, 0, 0, [0; 32], *hash, [0; 32], b"")))
+        .collect();
+
+    let page = match xous::map_memory(xous::MemoryAddress::new(APPS_HEADER), None, PAGE, xous::MemoryFlags::R)
+    {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!("can't map the apps image header ({:?}); apps have no identity", e);
+            return ids;
+        }
+    };
+    let header: &[u8] = unsafe { page.as_slice() };
+    let tags = parse_tags(header);
+    let inifs = tags.iter().filter(|(name, _)| name == b"IniF").count();
+    if inifs != ids.len() {
+        // the loader and this page must describe the same apps
+        log::error!("apps image has {} apps but the loader listed {}; apps have no identity", inifs, ids.len());
+        xous::unmap_memory(page).ok();
+        return ids.into_iter().map(|(pid, _)| (pid, Identity::unknown())).collect();
+    }
+
+    for (name, data) in tags.iter() {
+        if *name != tiffin_manifest::TAG {
+            continue;
+        }
+        let (index, m) = match Manifest::parse_tag(data) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("unreadable app manifest ({:?}), ignored", e);
+                continue;
+            }
+        };
+        let Some((pid, id)) = ids.get_mut(index as usize) else {
+            log::warn!("manifest for app {} but there are only {} apps, ignored", index, inifs);
+            continue;
+        };
+        if id.status != STATUS_NO_MANIFEST {
+            log::warn!("second manifest for PID {}; it gets no identity", pid);
+            id.status = STATUS_BAD_MANIFEST;
+            continue;
+        }
+        *id = match check(&m, &id.code_hash) {
+            Ok(()) => Identity::new(
+                STATUS_VERIFIED,
+                m.app_version,
+                m.permissions,
+                m.identity::<sha2::Sha512>(),
+                id.code_hash,
+                m.dev_pubkey,
+                m.app_id(),
+            ),
+            Err(why) => {
+                log::warn!("PID {}: manifest rejected ({}); no identity", pid, why);
+                Identity::new(STATUS_BAD_MANIFEST, 0, 0, [0; 32], id.code_hash, [0; 32], b"")
+            }
+        };
+    }
+    xous::unmap_memory(page).ok();
+    ids
+}
+
+/// `TiffinRegisterApp` (services only): the app manager started process `pid` from code whose
+/// hash it computed; give it the identity in the developer-signed manifest. Refuses boot PIDs,
+/// system permissions (only the signed bundle may grant those) and an identity that is already
+/// running. A runtime entry for the same PID (a reused slot) is replaced.
+pub fn register(apps: &mut Vec<(u8, Identity)>, runtime: &mut Vec<u8>, page: &mut [u8]) {
+    use keystore_api::tiffin::{RegisterOp, RegisterResult};
+    let Some((pid, hash, mbytes)) = RegisterOp::parse(page) else {
+        return RegisterOp::answer(page, RegisterResult::BadInput, None);
+    };
+    let boot = apps.iter().any(|(p, _)| *p == pid) && !runtime.contains(&pid);
+    if boot || pid as u32 <= bao1x_hal::board::LAST_SERVICE_PID {
+        log::warn!("register: PID {} is not a runtime process", pid);
+        return RegisterOp::answer(page, RegisterResult::Refused, None);
+    }
+    let Ok(m) = Manifest::parse(mbytes) else { return RegisterOp::answer(page, RegisterResult::BadManifest, None) };
+    if let Err(why) = check(&m, &hash) {
+        log::warn!("register: PID {} manifest rejected ({})", pid, why);
+        return RegisterOp::answer(page, RegisterResult::BadManifest, None);
+    }
+    if m.permissions & 0xFF00 != 0 {
+        log::warn!("register: {} asks for system permissions {:#x}; refused", core::str::from_utf8(m.app_id()).unwrap_or("?"), m.permissions);
+        return RegisterOp::answer(page, RegisterResult::Refused, None);
+    }
+    let id = Identity::new(STATUS_VERIFIED, m.app_version, m.permissions, m.identity::<sha2::Sha512>(), hash, m.dev_pubkey, m.app_id());
+    if apps.iter().any(|(p, other)| *p != pid && other.verified() && other.identity == id.identity) {
+        log::warn!("register: {} is already running", id.app_id());
+        return RegisterOp::answer(page, RegisterResult::Refused, None);
+    }
+    apps.retain(|(p, _)| *p != pid);
+    apps.push((pid, id.clone()));
+    if !runtime.contains(&pid) {
+        runtime.push(pid);
+    }
+    log::info!("register: PID {} is {} v{} (runtime)", pid, id.app_id(), id.app_version);
+    RegisterOp::answer(page, RegisterResult::Ok, Some(&id));
+}
+
+/// `TiffinUnregisterApp`: forgets a runtime process's identity. Returns false if `pid` isn't one.
+pub fn unregister(apps: &mut Vec<(u8, Identity)>, runtime: &mut Vec<u8>, pid: u8) -> bool {
+    if !runtime.contains(&pid) {
+        return false;
+    }
+    runtime.retain(|p| *p != pid);
+    apps.retain(|(p, _)| *p != pid);
+    log::info!("unregister: PID {}", pid);
+    true
+}
+
+/// The manifest must describe the code the loader mapped and be signed by the key it names.
+pub(crate) fn check(m: &Manifest, loader_hash: &[u8; 64]) -> Result<(), &'static str> {
+    if &m.code_hash != loader_hash {
+        return Err("code hash does not match the loaded app");
+    }
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&m.dev_pubkey).map_err(|_| "bad developer key")?;
+    let sig = ed25519_dalek::Signature::from_bytes(&m.signature);
+    let (msg, n) = m.signed_message();
+    vk.verify_strict(&msg[..n], &sig).map_err(|_| "bad signature")
+}
+
+/// Argument tags in the header page: (name, data). Stops at the end of the page, at a zero
+/// name, or after the XArg tag's advertised total length.
+fn parse_tags(page: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    let mut off = 0;
+    let mut end = page.len();
+    while off + 8 <= end {
+        let name: [u8; 4] = page[off..off + 4].try_into().unwrap();
+        let words = u16::from_le_bytes([page[off + 6], page[off + 7]]) as usize;
+        let data_end = off + 8 + words * 4;
+        if name == [0; 4] || data_end > end {
+            break;
+        }
+        let data = &page[off + 8..data_end];
+        if &name == b"XArg" && data.len() >= 4 {
+            // first word: total length of all tags, in words
+            end = end.min(u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize * 4);
+        }
+        out.push((name, data));
+        off = data_end;
+    }
+    out
+}
+
+/// Per-app keys (Tiffin docs/app-identity.md, "Key derivation"). Keys are derived on demand from
+/// the device master secret and the caller's identity; they are never stored or returned.
+pub struct KeyService {
+    master: Option<zeroize::Zeroizing<[u8; 32]>>,
+    dev_mode: bool,
+}
+
+impl KeyService {
+    pub fn new(master: Option<zeroize::Zeroizing<[u8; 32]>>, dev_mode: bool) -> Self {
+        if master.is_none() {
+            log::error!("no Tiffin master secret: key operations will fail");
+        }
+        KeyService { master, dev_mode }
+    }
+
+    /// Retries setting up the master secret if that failed earlier (e.g. at boot).
+    pub fn ensure_master(&mut self, get: impl FnOnce() -> Option<zeroize::Zeroizing<[u8; 32]>>) {
+        if self.master.is_none() {
+            self.master = get();
+        }
+    }
+
+    /// `HKDF-SHA256(ikm = master, salt = "tiffin.keys.v1" || dev_mode, info = identity || kind ||
+    /// purpose)`. `kind` separates key types, so an X25519 key never doubles as another.
+    fn derive(&self, identity: &[u8; 32], kind: &[u8], purpose: &[u8]) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        let master = self.master.as_ref()?;
+        let salt = [&b"tiffin.keys.v1\0"[..], &[self.dev_mode as u8]].concat();
+        let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), &master[..]);
+        let mut out = zeroize::Zeroizing::new([0u8; 32]);
+        let len = [kind.len() as u8, purpose.len() as u8];
+        hk.expand_multi_info(&[identity, &len, kind, purpose], &mut out[..]).ok()?;
+        Some(out)
+    }
+
+    /// Handles a `KeyOp` page for `caller` (None: not a detached app). `agree` selects
+    /// `TiffinX25519Agree` over `TiffinX25519Public`.
+    pub fn x25519(&self, caller: Option<&Identity>, page: &mut [u8], agree: bool) {
+        use keystore_api::tiffin::{KeyOp, KeyResult};
+        let reply = |page: &mut [u8], r: KeyResult, out: &[u8; 32]| KeyOp::answer(page, r, out);
+        let Some(id) = caller.filter(|id| id.verified()) else {
+            return reply(page, KeyResult::NoIdentity, &[0; 32]);
+        };
+        if id.permissions & tiffin_manifest::perm::KEYS == 0 {
+            return reply(page, KeyResult::NoPermission, &[0; 32]);
+        }
+        let Some((purpose, input)) = KeyOp::parse(page) else {
+            return reply(page, KeyResult::BadInput, &[0; 32]);
+        };
+        let Some(sk) = self.derive(&id.identity, b"x25519", purpose) else {
+            return reply(page, KeyResult::NotReady, &[0; 32]);
+        };
+        let out = if agree {
+            let shared = tiffin_curve::montgomery::MontgomeryPoint(input).mul_clamped(*sk).to_bytes();
+            // a low-order peer point gives an all-zero secret (RFC 7748 section 6.1)
+            if shared.iter().all(|&b| b == 0) {
+                return reply(page, KeyResult::BadInput, &[0; 32]);
+            }
+            shared
+        } else {
+            tiffin_curve::montgomery::MontgomeryPoint::mul_base_clamped(*sk).to_bytes()
+        };
+        reply(page, KeyResult::Ok, &out)
+    }
+
+    /// Handles a `SealOp` page for `caller`: seals (`unseal` false) or unseals the app's
+    /// secret under `derive(identity, "seal", purpose)` with AES-256-GCM-SIV (nonce-misuse
+    /// resistant, so a weak random nonce can't reveal the key stream). Blob: `1 || nonce[12] ||
+    /// ciphertext || tag[16]`. `nonce` fills a fresh nonce (the TRNG).
+    pub fn seal(&self, caller: Option<&Identity>, page: &mut [u8], unseal: bool, nonce: impl FnOnce(&mut [u8; 12])) {
+        use aes_gcm_siv::aead::KeyInit;
+        use aes_gcm_siv::{AeadInPlace, Aes256GcmSiv, Nonce, Tag};
+        use keystore_api::tiffin::{KeyResult, MAX_SEAL_PLAINTEXT, SEAL_OVERHEAD, SealOp};
+        let fail = |page: &mut [u8], r: KeyResult| SealOp::answer(page, r, &[]);
+        let Some(id) = caller.filter(|id| id.verified()) else { return fail(page, KeyResult::NoIdentity) };
+        if id.permissions & tiffin_manifest::perm::KEYS == 0 {
+            return fail(page, KeyResult::NoPermission);
+        }
+        let Some((purpose, data)) = SealOp::parse(page) else { return fail(page, KeyResult::BadInput) };
+        let (purpose, data) = (purpose.to_vec(), zeroize::Zeroizing::new(data.to_vec()));
+        let Some(key) = self.derive(&id.identity, b"seal", &purpose) else { return fail(page, KeyResult::NotReady) };
+        let cipher = Aes256GcmSiv::new((&*key).into());
+        let aad = [&b"tiffin.seal.v1\0"[..], &[purpose.len() as u8], &purpose].concat();
+        if !unseal {
+            if data.len() > MAX_SEAL_PLAINTEXT {
+                return fail(page, KeyResult::BadInput);
+            }
+            let mut n = [0u8; 12];
+            nonce(&mut n);
+            let mut buf = zeroize::Zeroizing::new(data.to_vec());
+            let Ok(tag) = cipher.encrypt_in_place_detached(Nonce::from_slice(&n), &aad, &mut buf[..]) else {
+                return fail(page, KeyResult::BadInput);
+            };
+            let blob = [&[1u8][..], &n, &buf, tag.as_slice()].concat();
+            SealOp::answer(page, KeyResult::Ok, &blob);
+        } else {
+            if data.len() < SEAL_OVERHEAD || data[0] != 1 {
+                return fail(page, KeyResult::BadInput);
+            }
+            let (n, rest) = data[1..].split_at(12);
+            let (ct, tag) = rest.split_at(rest.len() - 16);
+            let mut buf = zeroize::Zeroizing::new(ct.to_vec());
+            match cipher.decrypt_in_place_detached(Nonce::from_slice(n), &aad, &mut buf[..], Tag::from_slice(tag)) {
+                Ok(()) => SealOp::answer(page, KeyResult::Ok, &buf),
+                // another app's blob, another purpose, or tampered
+                Err(_) => fail(page, KeyResult::BadInput),
+            }
+        }
+    }
+}

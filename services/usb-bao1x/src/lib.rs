@@ -13,7 +13,7 @@ pub use xous_usb_hid::device::fido::RawFidoReport;
 pub use xous_usb_hid::device::keyboard::KeyboardLedsReport;
 pub use xous_usb_hid::page::Keyboard as UsbKeyCode;
 
-/// A frame from the host (Bao USB router).
+/// A frame from the host (Tiffin USB router).
 pub struct Frame {
     pub seq: u32,
     pub payload: Vec<u8>,
@@ -431,11 +431,11 @@ impl UsbHid {
 
     pub fn cid(&self) -> xous::CID { self.conn }
 
-    /// Bao USB router: waits for the next frame the host sends to this app. Needs
+    /// Tiffin USB router: waits for the next frame the host sends to this app. Needs
     /// `usb-frames` in the app's verified manifest. Answer it with [`Self::frame_reply`]
     /// before listening again.
     pub fn frame_listen(&self) -> Result<Frame, FrameError> {
-        use bao_frames::page;
+        use tiffin_frames::page;
         let mut mem = xous::map_memory(None, None, page::LEN, xous::MemoryFlags::R | xous::MemoryFlags::W)
             .map_err(|_| FrameError::Refused)?;
         let p = unsafe { mem.as_slice_mut::<u8>() };
@@ -458,15 +458,15 @@ impl UsbHid {
             _ => Err(FrameError::Refused),
         };
         // frames can carry secrets from the host
-        p[..page::PAYLOAD + bao_frames::MAX_PAYLOAD].fill(0);
+        p[..page::PAYLOAD + tiffin_frames::MAX_PAYLOAD].fill(0);
         xous::unmap_memory(mem).ok();
         r
     }
 
-    /// Bao USB router: answers frame `seq`. `ok = false` sends the host `err app`.
+    /// Tiffin USB router: answers frame `seq`. `ok = false` sends the host `err app`.
     pub fn frame_reply(&self, seq: u32, ok: bool, payload: &[u8]) -> Result<(), xous::Error> {
-        use bao_frames::page;
-        if payload.len() > bao_frames::MAX_PAYLOAD {
+        use tiffin_frames::page;
+        if payload.len() > tiffin_frames::MAX_PAYLOAD {
             return Err(xous::Error::OutOfMemory);
         }
         let mut mem = xous::map_memory(None, None, page::LEN, xous::MemoryFlags::R | xous::MemoryFlags::W)?;

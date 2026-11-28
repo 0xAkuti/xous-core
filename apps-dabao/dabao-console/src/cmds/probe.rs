@@ -4,14 +4,14 @@ use String;
 
 use crate::{CommonEnv, ShellCmdApi};
 
-// Protocol of the bao-probe app (apps-dabao/bao-probe/src/main.rs); keep in sync.
-const SERVER_NAME: &str = "bao-probe";
+// Protocol of the tiffin-probe app (apps-dabao/tiffin-probe/src/main.rs); keep in sync.
+const SERVER_NAME: &str = "tiffin-probe";
 const BUF_LEN: usize = 16 * 1024;
 const MAX_HITS: usize = 16;
 const HIT_WORDS: usize = 9;
 const TEXT_OFFSET: usize = 1024;
 
-/// Triggers the bao-probe isolation tests and prints their report.
+/// Triggers the tiffin-probe isolation tests and prints their report.
 ///
 /// For `probe bio`, `pl230`, `sce` and `all` the console plants a random 32-byte canary in its own
 /// heap and passes the probe only its first word (bio) or its virtual address (pl230, sce). If the
@@ -55,7 +55,7 @@ impl<'a> ShellCmdApi<'a> for Probe {
         };
         let conn = match env.xns.request_connection(SERVER_NAME) {
             Ok(c) => c,
-            Err(_) => return Ok(Some(String::from("bao-probe is not running in this image"))),
+            Err(_) => return Ok(Some(String::from("tiffin-probe is not running in this image"))),
         };
 
         // the canary lives in a heap allocation of this process only
@@ -76,7 +76,7 @@ impl<'a> ShellCmdApi<'a> for Probe {
         // where the canary lives in this process; an address, not the secret
         let va = if wants_canary { canary.as_ptr() as u32 } else { 0 };
         buf[12..16].copy_from_slice(&va.to_le_bytes());
-        // `probe unseal <hex>`: a blob for the probe to try (bao-probe SEAL_IN)
+        // `probe unseal <hex>`: a blob for the probe to try (tiffin-probe SEAL_IN)
         let blob: Vec<u8> = args
             .split(' ')
             .nth(1)
@@ -104,7 +104,7 @@ impl<'a> ShellCmdApi<'a> for Probe {
                     match leaked {
                         Some(i) => write!(
                             ret,
-                            "VERDICT: bao-probe returned the console's full 32-byte secret, read at physical {:08x}. Cross-process read works.",
+                            "VERDICT: tiffin-probe returned the console's full 32-byte secret, read at physical {:08x}. Cross-process read works.",
                             word(4 + i * HIT_WORDS)
                         )
                         .ok(),

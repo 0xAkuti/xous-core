@@ -44,17 +44,17 @@ pub struct Bao1xUsb<'a> {
     // storage for hid_packets to expatriate from the interrupt handler
     pub hid_packet: VecDeque<[u8; 64]>,
     pub serial_port: SerialPort<'a, CorigineWrapper, [u8; 1024], [u8; 1024]>,
-    /// Bao USB router (Bao `docs/usb-router.md`), over the vendor HID interface
-    /// (`bao_hid`): frame bytes received in the interrupt handler, preallocated
+    /// Tiffin USB router (Tiffin `docs/usb-router.md`), over the vendor HID interface
+    /// (`tiffin_hid`): frame bytes received in the interrupt handler, preallocated
     /// (`FRAMES_RX_CAP`) so the handler never allocates. Drained by `frames_take`.
     #[cfg(feature = "board-dabao")]
     pub frames_rx: VecDeque<u8>,
     /// Reports waiting to go to the host, sent as fast as the host takes them
     /// (`frames_pump`). Preallocated (`FRAMES_TX_CAP`).
     #[cfg(feature = "board-dabao")]
-    pub frames_tx: VecDeque<[u8; crate::bao_hid::REPORT_LEN]>,
+    pub frames_tx: VecDeque<[u8; crate::tiffin_hid::REPORT_LEN]>,
     #[cfg(feature = "board-dabao")]
-    pub bao_hid: crate::bao_hid::RawBao<'a, CorigineWrapper>,
+    pub tiffin_hid: crate::tiffin_hid::RawTiffin<'a, CorigineWrapper>,
     // holds one HS packet - must be statically allocated in IRQ handler. Valid length is
     // passed as part of the interrupt recovery message.
     pub serial_rx: [u8; SERIAL_MAX_PACKET_SIZE],
@@ -75,11 +75,11 @@ impl<'a> Bao1xUsb<'a> {
         usb_alloc: &'a UsbBusAllocator<CorigineWrapper>,
         serial_number: &'a String,
     ) -> Self {
-        // dabao: the Bao frames interface takes the keyboard's endpoints. Allocated first, it is
+        // dabao: the Tiffin frames interface takes the keyboard's endpoints. Allocated first, it is
         // interface 0 (as bridge/99-dabao.rules expects); FIDO is 1, the console serial port 2
         // (docs/usb-router.md)
         #[cfg(feature = "board-dabao")]
-        let bao_hid = crate::bao_hid::RawBao::new(usb_alloc);
+        let tiffin_hid = crate::tiffin_hid::RawTiffin::new(usb_alloc);
         #[cfg(feature = "board-dabao")]
         let class = UsbHidClassBuilder::new().add_device(RawFidoConfig::default()).build(usb_alloc);
         #[cfg(not(feature = "board-dabao"))]
@@ -139,7 +139,7 @@ impl<'a> Bao1xUsb<'a> {
             #[cfg(feature = "board-dabao")]
             frames_tx: VecDeque::with_capacity(FRAMES_TX_CAP),
             #[cfg(feature = "board-dabao")]
-            bao_hid,
+            tiffin_hid,
             serial_rx: [0u8; SERIAL_MAX_PACKET_SIZE],
             double_lock: AtomicBool::new(false),
             led_state: KeyboardLedsReport::default(),
@@ -273,12 +273,12 @@ impl<'a> Bao1xUsb<'a> {
     /// the handler is kicked with a software interrupt.
     #[cfg(feature = "board-dabao")]
     pub fn frames_send(&mut self, frame: &[u8]) -> bool {
-        let n = frame.len().div_ceil(crate::bao_hid::REPORT_DATA);
+        let n = frame.len().div_ceil(crate::tiffin_hid::REPORT_DATA);
         let queued = self.irq_masked(|u| {
             if u.frames_tx.len() + n > FRAMES_TX_CAP {
                 return false;
             }
-            crate::bao_hid::to_reports(frame, &mut u.frames_tx);
+            crate::tiffin_hid::to_reports(frame, &mut u.frames_tx);
             true
         });
         if queued {
@@ -315,7 +315,7 @@ impl<'a> Bao1xUsb<'a> {
 pub enum UsbIrqReq {
     FidoTx,
     KbdTx,
-    /// Bao USB router: send queued frame reports
+    /// Tiffin USB router: send queued frame reports
     #[cfg(feature = "board-dabao")]
     FramesTx,
 }
@@ -323,12 +323,12 @@ pub enum UsbIrqReq {
 pub const CORIGINE_IRQ_MASK: u32 = 0x1;
 /// Frame bytes buffered between the interrupt handler and the main loop: two full frames.
 #[cfg(feature = "board-dabao")]
-pub const FRAMES_RX_CAP: usize = 2 * bao_frames::MAX_FRAME;
+pub const FRAMES_RX_CAP: usize = 2 * tiffin_frames::MAX_FRAME;
 /// Reports queued for the host: two full frames.
 #[cfg(feature = "board-dabao")]
-pub const FRAMES_TX_CAP: usize = 2 * bao_frames::MAX_FRAME.div_ceil(crate::bao_hid::REPORT_DATA);
+pub const FRAMES_TX_CAP: usize = 2 * tiffin_frames::MAX_FRAME.div_ceil(crate::tiffin_hid::REPORT_DATA);
 
-/// The HID interfaces: on dabao the Bao frames interface replaces the boot keyboard.
+/// The HID interfaces: on dabao the Tiffin frames interface replaces the boot keyboard.
 #[cfg(feature = "board-dabao")]
 pub type HidDevices<'a> = frunk_core::hlist::HCons<RawFido<'a, CorigineWrapper>, frunk_core::hlist::HNil>;
 #[cfg(not(feature = "board-dabao"))]
@@ -343,7 +343,7 @@ pub type HidDevices<'a> = frunk_core::hlist::HCons<
 #[cfg(feature = "board-dabao")]
 fn frames_pump(usb: &mut Bao1xUsb) {
     while let Some(r) = usb.frames_tx.front() {
-        match usb.bao_hid.write_report(r) {
+        match usb.tiffin_hid.write_report(r) {
             Ok(()) => {
                 usb.frames_tx.pop_front();
             }
@@ -427,7 +427,7 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                 let class = usb.class.borrow_mut();
                 let serial = usb.serial_port.borrow_mut();
                 #[cfg(feature = "board-dabao")]
-                let polled = device.poll(&mut [class, serial as &mut dyn UsbClass<_>, &mut usb.bao_hid]);
+                let polled = device.poll(&mut [class, serial as &mut dyn UsbClass<_>, &mut usb.tiffin_hid]);
                 #[cfg(not(feature = "board-dabao"))]
                 let polled = device.poll(&mut [class, serial as &mut dyn UsbClass<_>]);
                 if polled {
@@ -440,11 +440,11 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                     }
                     #[cfg(feature = "board-dabao")]
                     {
-                        let mut r = [0u8; crate::bao_hid::REPORT_LEN];
-                        if let Ok(_) = usb.bao_hid.read_report(&mut r) {
+                        let mut r = [0u8; crate::tiffin_hid::REPORT_LEN];
+                        if let Ok(_) = usb.tiffin_hid.read_report(&mut r) {
                             // never grow: a host that floods the interface loses bytes, and
                             // the frame CRC catches the damage
-                            let data = crate::bao_hid::report_data(&r);
+                            let data = crate::tiffin_hid::report_data(&r);
                             let room = FRAMES_RX_CAP - usb.frames_rx.len();
                             usb.frames_rx.extend(data[..data.len().min(room)].iter().copied());
                             xous::try_send_message(
@@ -537,7 +537,7 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                 frames_pump(usb);
                 usb.irq_serviced.store(true, Ordering::SeqCst);
             }
-            // dabao has no keyboard interface (the Bao frames interface took its endpoints)
+            // dabao has no keyboard interface (the Tiffin frames interface took its endpoints)
             #[cfg(feature = "board-dabao")]
             Some(UsbIrqReq::KbdTx) => {
                 usb.kbd_tx_queue.borrow_mut().clear();

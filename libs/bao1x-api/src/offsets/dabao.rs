@@ -26,15 +26,15 @@ pub const APP_RRAM_OFFSET: usize = 0x30_0000;
 pub const APP_RRAM_START: usize = 0x6000_0000 + APP_RRAM_OFFSET - crate::signatures::SIGBLOCK_LEN;
 pub const APP_RRAM_LEN: usize = 0xD_A000 + crate::signatures::SIGBLOCK_LEN;
 
-/// Bao app store (Bao `docs/app-store.md`): apps the owner approved to stay across reboots, one
+/// Tiffin app store (Tiffin `docs/app-store.md`): apps the owner approved to stay across reboots, one
 /// per slot (4 KiB header, then the runtime image). At the end of the kernel region, below the
 /// apps image; the kernel image must end before it (xtask checks), and the loader reserves it
 /// for the keystore (PID 3).
-pub const BAO_STORE_SLOTS: usize = 3;
-pub const BAO_STORE_SLOT_LEN: usize = 0x3_F000;
-pub const BAO_STORE_LEN: usize = BAO_STORE_SLOTS * BAO_STORE_SLOT_LEN;
-pub const BAO_STORE_START: usize = (APP_RRAM_START & !0xFFF) - BAO_STORE_LEN;
-const _: () = assert!(BAO_STORE_START % 0x1000 == 0 && BAO_STORE_START + BAO_STORE_LEN <= APP_RRAM_START);
+pub const TIFFIN_STORE_SLOTS: usize = 3;
+pub const TIFFIN_STORE_SLOT_LEN: usize = 0x3_F000;
+pub const TIFFIN_STORE_LEN: usize = TIFFIN_STORE_SLOTS * TIFFIN_STORE_SLOT_LEN;
+pub const TIFFIN_STORE_START: usize = (APP_RRAM_START & !0xFFF) - TIFFIN_STORE_LEN;
+const _: () = assert!(TIFFIN_STORE_START % 0x1000 == 0 && TIFFIN_STORE_START + TIFFIN_STORE_LEN <= APP_RRAM_START);
 
 // Regulator voltage target at boot
 pub const CPU_VDD_LDO_BOOT_MV: u32 = 810;

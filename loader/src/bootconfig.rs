@@ -89,9 +89,9 @@ pub struct BootConfig {
     #[cfg(feature = "swap")]
     pub swap_root: &'static mut [usize],
 
-    /// Verified Bao app identities, by PID (`identity.rs`)
+    /// Verified Tiffin app identities, by PID (`identity.rs`)
     #[cfg(feature = "board-dabao")]
-    pub bao_apps: crate::identity::Table,
+    pub tiffin_apps: crate::identity::Table,
 }
 
 impl Default for BootConfig {
@@ -122,7 +122,7 @@ impl Default for BootConfig {
             #[cfg(feature = "swap")]
             swap_root: Default::default(),
             #[cfg(feature = "board-dabao")]
-            bao_apps: crate::identity::Table::new(),
+            tiffin_apps: crate::identity::Table::new(),
         }
     }
 }

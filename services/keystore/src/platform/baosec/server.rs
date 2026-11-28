@@ -29,22 +29,22 @@ pub fn keystore(sid: SID) -> ! {
     #[cfg(feature = "swap")]
     let xns = xous_names::XousNames::new().unwrap();
 
-    // App identities (Bao docs/app-identity.md): the loader's PID/code-hash table, checked
+    // App identities (Tiffin docs/app-identity.md): the loader's PID/code-hash table, checked
     // here against the developers' signed manifests.
     #[cfg(feature = "board-dabao")]
     assert_eq!(SERVER_NAME_KEYS, bao1x_hal::board::KEYSTORE_SERVER_NAME);
     #[cfg(feature = "board-dabao")]
-    let mut bao_apps = super::bao::load_identities();
+    let mut tiffin_apps = super::tiffin::load_identities();
     // PIDs the app manager registered at runtime (docs/hot-install.md)
     #[cfg(feature = "board-dabao")]
-    let mut bao_runtime: Vec<u8> = Vec::new();
+    let mut tiffin_runtime: Vec<u8> = Vec::new();
     // apps the owner approved to start at boot (docs/app-store.md)
     #[cfg(feature = "board-dabao")]
     let mut app_store = super::appstore::AppStore::new(&mut rram);
     #[cfg(feature = "board-dabao")]
-    let mut bao_keys = super::bao::KeyService::new(store.bao_master_secret(&mut rram), store.is_developer());
+    let mut tiffin_keys = super::tiffin::KeyService::new(store.tiffin_master_secret(&mut rram), store.is_developer());
     #[cfg(feature = "board-dabao")]
-    for (pid, id) in bao_apps.iter() {
+    for (pid, id) in tiffin_apps.iter() {
         log::info!("app PID {}: {} v{} status {}", pid, id.app_id(), id.app_version, id.status);
     }
 
@@ -58,7 +58,7 @@ pub fn keystore(sid: SID) -> ! {
         let opcode = num_traits::FromPrimitive::from_usize(msg.body.id()).unwrap_or(Opcode::InvalidCall);
         log::debug!("{:?}", opcode);
         #[cfg(feature = "board-dabao")]
-        if !caller_allowed(msg.sender.pid(), &opcode, &bao_apps) {
+        if !caller_allowed(msg.sender.pid(), &opcode, &tiffin_apps) {
             log::warn!("refused {:?} from PID {:?}", opcode, msg.sender.pid());
             #[cfg(feature = "app-keys")]
             if let (Opcode::AppKeyOp, Some(mem)) = (&opcode, msg.body.memory_message_mut()) {
@@ -264,13 +264,13 @@ pub fn keystore(sid: SID) -> ! {
                 }
             }
             #[cfg(feature = "board-dabao")]
-            Opcode::BaoWhoAmI => {
+            Opcode::TiffinWhoAmI => {
                 let sender = msg.sender.pid().map(|p| p.get());
                 if let Some(mem) = msg.body.memory_message_mut() {
                     let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
-                    if page.len() >= keystore_api::bao::IDENTITY_LEN {
-                        let unknown = keystore_api::bao::Identity::unknown();
-                        let id = bao_apps
+                    if page.len() >= keystore_api::tiffin::IDENTITY_LEN {
+                        let unknown = keystore_api::tiffin::Identity::unknown();
+                        let id = tiffin_apps
                             .iter()
                             .find(|(pid, _)| Some(*pid) == sender)
                             .map(|(_, id)| id)
@@ -280,57 +280,57 @@ pub fn keystore(sid: SID) -> ! {
                 }
             }
             #[cfg(feature = "board-dabao")]
-            Opcode::BaoX25519Public | Opcode::BaoX25519Agree => {
-                let agree = matches!(opcode, Opcode::BaoX25519Agree);
+            Opcode::TiffinX25519Public | Opcode::TiffinX25519Agree => {
+                let agree = matches!(opcode, Opcode::TiffinX25519Agree);
                 let sender = msg.sender.pid().map(|p| p.get());
-                let caller = bao_apps.iter().find(|(pid, _)| Some(*pid) == sender).map(|(_, id)| id);
-                bao_keys.ensure_master(|| store.bao_master_secret(&mut rram));
+                let caller = tiffin_apps.iter().find(|(pid, _)| Some(*pid) == sender).map(|(_, id)| id);
+                tiffin_keys.ensure_master(|| store.tiffin_master_secret(&mut rram));
                 if let Some(mem) = msg.body.memory_message_mut() {
                     let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
-                    if page.len() >= keystore_api::bao::KeyOp::LEN {
-                        bao_keys.x25519(caller, page, agree);
+                    if page.len() >= keystore_api::tiffin::KeyOp::LEN {
+                        tiffin_keys.x25519(caller, page, agree);
                     }
                 }
             }
             // services only (caller_allowed): the app manager in usb-bao1x
             #[cfg(feature = "board-dabao")]
-            Opcode::BaoRegisterApp => {
+            Opcode::TiffinRegisterApp => {
                 if let Some(mem) = msg.body.memory_message_mut() {
                     let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
-                    if page.len() >= keystore_api::bao::RegisterOp::LEN {
-                        super::bao::register(&mut bao_apps, &mut bao_runtime, page);
+                    if page.len() >= keystore_api::tiffin::RegisterOp::LEN {
+                        super::tiffin::register(&mut tiffin_apps, &mut tiffin_runtime, page);
                     }
                 }
             }
             #[cfg(feature = "board-dabao")]
-            Opcode::BaoStore => {
+            Opcode::TiffinStore => {
                 if let (Some(mem), Some(app_store)) = (msg.body.memory_message_mut(), app_store.as_mut()) {
                     let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
                     if page.len() >= 4096 {
-                        let owner = store.bao_owner_key();
-                        app_store.handle(page, &mut rram, owner, |rram, k| store.set_bao_owner_key(rram, k));
+                        let owner = store.tiffin_owner_key();
+                        app_store.handle(page, &mut rram, owner, |rram, k| store.set_tiffin_owner_key(rram, k));
                     }
                 }
             }
             #[cfg(feature = "board-dabao")]
-            Opcode::BaoUnregisterApp => {
+            Opcode::TiffinUnregisterApp => {
                 if let Some(scalar) = msg.body.scalar_message_mut() {
                     let pid = scalar.arg1;
                     let removed = pid <= u8::MAX as usize
-                        && super::bao::unregister(&mut bao_apps, &mut bao_runtime, pid as u8);
+                        && super::tiffin::unregister(&mut tiffin_apps, &mut tiffin_runtime, pid as u8);
                     scalar.arg1 = if removed { 0 } else { 1 };
                 }
             }
             #[cfg(feature = "board-dabao")]
-            Opcode::BaoSeal | Opcode::BaoUnseal => {
-                let unseal = matches!(opcode, Opcode::BaoUnseal);
+            Opcode::TiffinSeal | Opcode::TiffinUnseal => {
+                let unseal = matches!(opcode, Opcode::TiffinUnseal);
                 let sender = msg.sender.pid().map(|p| p.get());
-                let caller = bao_apps.iter().find(|(pid, _)| Some(*pid) == sender).map(|(_, id)| id);
-                bao_keys.ensure_master(|| store.bao_master_secret(&mut rram));
+                let caller = tiffin_apps.iter().find(|(pid, _)| Some(*pid) == sender).map(|(_, id)| id);
+                tiffin_keys.ensure_master(|| store.tiffin_master_secret(&mut rram));
                 if let Some(mem) = msg.body.memory_message_mut() {
                     let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
-                    if page.len() >= keystore_api::bao::SealOp::LEN {
-                        bao_keys.seal(caller, page, unseal, |n| {
+                    if page.len() >= keystore_api::tiffin::SealOp::LEN {
+                        tiffin_keys.seal(caller, page, unseal, |n| {
                             let xns = xous_names::XousNames::new().unwrap();
                             let mut trng = bao1x_hal_service::trng::Trng::new(&xns).unwrap();
                             rand::RngCore::fill_bytes(&mut trng, n);
@@ -339,37 +339,37 @@ pub fn keystore(sid: SID) -> ! {
                 }
             }
             #[cfg(feature = "board-dabao")]
-            Opcode::BaoPermissionsOf => {
+            Opcode::TiffinPermissionsOf => {
                 if let Some(scalar) = msg.body.scalar_message_mut() {
                     let pid = scalar.arg1;
-                    let (status, perms) = bao_apps
+                    let (status, perms) = tiffin_apps
                         .iter()
                         .find(|(p, _)| *p as usize == pid)
                         .map(|(_, id)| (id.status as usize, id.permissions as usize))
-                        .unwrap_or((keystore_api::bao::STATUS_UNKNOWN as usize, 0));
+                        .unwrap_or((keystore_api::tiffin::STATUS_UNKNOWN as usize, 0));
                     scalar.arg1 = status;
-                    scalar.arg2 = if status == keystore_api::bao::STATUS_VERIFIED as usize { perms } else { 0 };
-                    scalar.arg3 = bao_runtime.contains(&(pid as u8)) as usize;
+                    scalar.arg2 = if status == keystore_api::tiffin::STATUS_VERIFIED as usize { perms } else { 0 };
+                    scalar.arg3 = tiffin_runtime.contains(&(pid as u8)) as usize;
                 }
             }
             #[cfg(feature = "board-dabao")]
-            Opcode::BaoListApps => {
+            Opcode::TiffinListApps => {
                 if let Some(mem) = msg.body.memory_message_mut() {
                     let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
-                    keystore_api::bao::write_app_table(page, &bao_apps, &bao_runtime);
+                    keystore_api::tiffin::write_app_table(page, &tiffin_apps, &tiffin_runtime);
                 }
             }
             #[cfg(not(feature = "board-dabao"))]
-            Opcode::BaoWhoAmI
-            | Opcode::BaoX25519Public
-            | Opcode::BaoX25519Agree
-            | Opcode::BaoPermissionsOf
-            | Opcode::BaoListApps
-            | Opcode::BaoSeal
-            | Opcode::BaoUnseal
-            | Opcode::BaoRegisterApp
-            | Opcode::BaoUnregisterApp
-            | Opcode::BaoStore => {}
+            Opcode::TiffinWhoAmI
+            | Opcode::TiffinX25519Public
+            | Opcode::TiffinX25519Agree
+            | Opcode::TiffinPermissionsOf
+            | Opcode::TiffinListApps
+            | Opcode::TiffinSeal
+            | Opcode::TiffinUnseal
+            | Opcode::TiffinRegisterApp
+            | Opcode::TiffinUnregisterApp
+            | Opcode::TiffinStore => {}
             Opcode::InvalidCall => {
                 log::error!("Invalid call in keystore: {:?}", opcode);
             }
@@ -379,14 +379,14 @@ pub fn keystore(sid: SID) -> ! {
 
 /// Services of the kernel image may use everything. Detached apps may read public state
 /// (including other apps' permissions, which the signed bundle already publishes) and use the
-/// Bao key service, which answers each caller for itself; everything else (wrap/unwrap oracles,
+/// Tiffin key service, which answers each caller for itself; everything else (wrap/unwrap oracles,
 /// the ephemeral key, raw app keys, flags, bootwait, counters) needs the `keystore-admin`
 /// permission in the app's verified manifest.
 #[cfg(feature = "board-dabao")]
 fn caller_allowed(
     sender: Option<xous::PID>,
     opcode: &Opcode,
-    apps: &[(u8, keystore_api::bao::Identity)],
+    apps: &[(u8, keystore_api::tiffin::Identity)],
 ) -> bool {
     let pid = sender.map(|p| p.get());
     if bao1x_hal::board::is_service_pid(pid.map(|p| p as u32)) {
@@ -397,25 +397,25 @@ fn caller_allowed(
         Opcode::IsDeveloper
             | Opcode::GetFlags
             | Opcode::GetOneWayCounter
-            | Opcode::BaoWhoAmI
-            | Opcode::BaoX25519Public
-            | Opcode::BaoX25519Agree
-            | Opcode::BaoPermissionsOf
-            | Opcode::BaoListApps
-            | Opcode::BaoSeal
-            | Opcode::BaoUnseal
+            | Opcode::TiffinWhoAmI
+            | Opcode::TiffinX25519Public
+            | Opcode::TiffinX25519Agree
+            | Opcode::TiffinPermissionsOf
+            | Opcode::TiffinListApps
+            | Opcode::TiffinSeal
+            | Opcode::TiffinUnseal
     ) {
         return true;
     }
     // giving processes identities is for the app manager (a service) only, never an app
-    if matches!(opcode, Opcode::BaoRegisterApp | Opcode::BaoUnregisterApp | Opcode::BaoStore) {
+    if matches!(opcode, Opcode::TiffinRegisterApp | Opcode::TiffinUnregisterApp | Opcode::TiffinStore) {
         return false;
     }
     apps.iter().any(|(p, id)| {
-        Some(*p) == pid && id.verified() && id.permissions & bao_manifest::perm::KEYSTORE_ADMIN != 0
+        Some(*p) == pid && id.verified() && id.permissions & tiffin_manifest::perm::KEYSTORE_ADMIN != 0
     })
 }
 
 // bao1x-hal duplicates these so services can ask without depending on keystore-api
 #[cfg(feature = "board-dabao")]
-const _: () = assert!(Opcode::BaoPermissionsOf as usize == bao1x_hal::board::BAO_PERMISSIONS_OF_OPCODE);
+const _: () = assert!(Opcode::TiffinPermissionsOf as usize == bao1x_hal::board::TIFFIN_PERMISSIONS_OF_OPCODE);

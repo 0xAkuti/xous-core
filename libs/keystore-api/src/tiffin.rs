@@ -1,0 +1,559 @@
+//! Tiffin key service wire formats (Tiffin `docs/app-identity.md`). Fixed byte layouts in a lent
+//! page, so neither side needs a serializer.
+
+/// Identity status, as set by the loader.
+pub const STATUS_UNKNOWN: u8 = 0; // the caller is not a detached app
+pub const STATUS_VERIFIED: u8 = 1;
+pub const STATUS_NO_MANIFEST: u8 = 2;
+pub const STATUS_BAD_MANIFEST: u8 = 3;
+
+pub const ID_LEN: usize = 32;
+pub const MAX_APP_ID: usize = 64;
+/// Bytes used in the `TiffinWhoAmI` page.
+pub const IDENTITY_LEN: usize = 204;
+
+/// One process's app identity.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Identity {
+    pub status: u8,
+    pub app_version: u32,
+    pub permissions: u32,
+    pub identity: [u8; ID_LEN],
+    pub code_hash: [u8; 64],
+    /// The developer key that signed the manifest (all zero without a verified manifest).
+    pub dev_pubkey: [u8; 32],
+    app_id_len: u8,
+    app_id: [u8; MAX_APP_ID],
+}
+
+impl Identity {
+    pub const fn unknown() -> Self {
+        Identity {
+            status: STATUS_UNKNOWN,
+            app_version: 0,
+            permissions: 0,
+            identity: [0; ID_LEN],
+            code_hash: [0; 64],
+            dev_pubkey: [0; 32],
+            app_id_len: 0,
+            app_id: [0; MAX_APP_ID],
+        }
+    }
+
+    pub fn app_id(&self) -> &str {
+        core::str::from_utf8(&self.app_id[..self.app_id_len as usize]).unwrap_or("?")
+    }
+
+    pub fn verified(&self) -> bool { self.status == STATUS_VERIFIED }
+
+    /// Layout: status, app_id_len, 2 zero bytes, app_version, permissions, identity[32],
+    /// code_hash[64], app_id[64], dev_pubkey[32].
+    pub fn write(&self, b: &mut [u8]) {
+        b[..IDENTITY_LEN].fill(0);
+        b[0] = self.status;
+        b[1] = self.app_id_len;
+        b[4..8].copy_from_slice(&self.app_version.to_le_bytes());
+        b[8..12].copy_from_slice(&self.permissions.to_le_bytes());
+        b[12..44].copy_from_slice(&self.identity);
+        b[44..108].copy_from_slice(&self.code_hash);
+        b[108..172].copy_from_slice(&self.app_id);
+        b[172..204].copy_from_slice(&self.dev_pubkey);
+    }
+
+    pub fn read(b: &[u8]) -> Option<Self> {
+        if b.len() < IDENTITY_LEN || b[1] as usize > MAX_APP_ID {
+            return None;
+        }
+        let mut id = Identity::unknown();
+        id.status = b[0];
+        id.app_id_len = b[1];
+        id.app_version = u32::from_le_bytes(b[4..8].try_into().unwrap());
+        id.permissions = u32::from_le_bytes(b[8..12].try_into().unwrap());
+        id.identity.copy_from_slice(&b[12..44]);
+        id.code_hash.copy_from_slice(&b[44..108]);
+        id.app_id.copy_from_slice(&b[108..172]);
+        id.dev_pubkey.copy_from_slice(&b[172..204]);
+        Some(id)
+    }
+}
+
+/// App-key indices reserved for the key service itself; `AppKeyOp` refuses them.
+pub const RESERVED_APP_KEYS: core::ops::RangeInclusive<usize> = 1472..=1535;
+/// App-key index of the device master secret (inside `RESERVED_APP_KEYS`).
+pub const MASTER_APP_KEY: usize = 1500;
+
+/// Result codes of key operations (first word of the page).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum KeyResult {
+    Ok = 0,
+    /// The caller has no verified identity.
+    NoIdentity = 1,
+    /// The caller's manifest lacks the `keys` permission.
+    NoPermission = 2,
+    /// Bad purpose or input (e.g. a low-order peer point).
+    BadInput = 3,
+    /// The key service has no master secret.
+    NotReady = 4,
+    /// The key service did not answer this request (no result written).
+    NoAnswer = 0xffff_ffff,
+}
+
+impl KeyResult {
+    fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::Ok,
+            1 => Self::NoIdentity,
+            2 => Self::NoPermission,
+            3 => Self::BadInput,
+            4 => Self::NotReady,
+            _ => Self::NoAnswer,
+        }
+    }
+}
+
+/// Longest purpose label. Purposes separate an app's keys (e.g. "age", "totp").
+pub const MAX_PURPOSE: usize = 32;
+
+/// True for 1-32 bytes of `[a-z0-9._-]`.
+pub fn valid_purpose(p: &[u8]) -> bool {
+    !p.is_empty()
+        && p.len() <= MAX_PURPOSE
+        && p.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'_' || c == b'-')
+}
+
+/// Page layout of a key operation: result u32 | purpose_len u32 | purpose[32] | input[32] |
+/// output[32]. The client fills purpose and input and sets result to `NoAnswer`.
+pub struct KeyOp;
+
+impl KeyOp {
+    pub const LEN: usize = 104;
+
+    pub fn request(page: &mut [u8], purpose: &[u8], input: &[u8; 32]) {
+        page[..Self::LEN].fill(0);
+        page[0..4].copy_from_slice(&(KeyResult::NoAnswer as u32).to_le_bytes());
+        let n = purpose.len().min(MAX_PURPOSE);
+        page[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+        page[8..8 + n].copy_from_slice(&purpose[..n]);
+        page[40..72].copy_from_slice(input);
+    }
+
+    /// (purpose, input) as the server sees them; `None` if the purpose is invalid.
+    pub fn parse(page: &[u8]) -> Option<(&[u8], [u8; 32])> {
+        if page.len() < Self::LEN {
+            return None;
+        }
+        let n = u32::from_le_bytes(page[4..8].try_into().unwrap()) as usize;
+        if n > MAX_PURPOSE || !valid_purpose(&page[8..8 + n]) {
+            return None;
+        }
+        Some((&page[8..8 + n], page[40..72].try_into().unwrap()))
+    }
+
+    pub fn answer(page: &mut [u8], result: KeyResult, output: &[u8; 32]) {
+        page[0..4].copy_from_slice(&(result as u32).to_le_bytes());
+        page[72..104].copy_from_slice(output);
+    }
+
+    pub fn result(page: &[u8]) -> (KeyResult, [u8; 32]) {
+        (KeyResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap())), page[72..104].try_into().unwrap())
+    }
+}
+
+/// Largest secret `TiffinSeal` takes.
+pub const MAX_SEAL_PLAINTEXT: usize = 256;
+/// A sealed blob: version byte 1, nonce (12), ciphertext, tag (16).
+pub const SEAL_OVERHEAD: usize = 1 + 12 + 16;
+
+/// `TiffinSeal` / `TiffinUnseal` page (Tiffin docs/app-identity.md): an app's secrets, encrypted
+/// under a key the key service derives for the app's identity and a purpose. Little-endian:
+///
+/// | Offset | Size | Field |
+/// | --- | --- | --- |
+/// | 0 | 4 | result (`KeyResult`) |
+/// | 4 | 4 | purpose length |
+/// | 8 | 32 | purpose |
+/// | 40 | 4 | data length |
+/// | 44 | up to 285 | data: plaintext in / sealed blob out (seal), or the reverse (unseal) |
+pub struct SealOp;
+
+impl SealOp {
+    pub const DATA: usize = 44;
+    pub const LEN: usize = Self::DATA + MAX_SEAL_PLAINTEXT + SEAL_OVERHEAD;
+
+    pub fn request(page: &mut [u8], purpose: &[u8], data: &[u8]) {
+        page[..Self::LEN].fill(0);
+        page[0..4].copy_from_slice(&(KeyResult::NoAnswer as u32).to_le_bytes());
+        let n = purpose.len().min(MAX_PURPOSE);
+        page[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+        page[8..8 + n].copy_from_slice(&purpose[..n]);
+        let d = data.len().min(Self::LEN - Self::DATA);
+        page[40..44].copy_from_slice(&(d as u32).to_le_bytes());
+        page[Self::DATA..Self::DATA + d].copy_from_slice(&data[..d]);
+    }
+
+    /// (purpose, data) as the server sees them; `None` if malformed.
+    pub fn parse(page: &[u8]) -> Option<(&[u8], &[u8])> {
+        if page.len() < Self::LEN {
+            return None;
+        }
+        let n = u32::from_le_bytes(page[4..8].try_into().unwrap()) as usize;
+        let d = u32::from_le_bytes(page[40..44].try_into().unwrap()) as usize;
+        if n > MAX_PURPOSE || !valid_purpose(&page[8..8 + n]) || d > Self::LEN - Self::DATA {
+            return None;
+        }
+        Some((&page[8..8 + n], &page[Self::DATA..Self::DATA + d]))
+    }
+
+    pub fn answer(page: &mut [u8], result: KeyResult, data: &[u8]) {
+        page[0..4].copy_from_slice(&(result as u32).to_le_bytes());
+        let d = data.len().min(Self::LEN - Self::DATA);
+        page[40..44].copy_from_slice(&(d as u32).to_le_bytes());
+        page[Self::DATA..Self::LEN].fill(0);
+        page[Self::DATA..Self::DATA + d].copy_from_slice(&data[..d]);
+    }
+
+    pub fn result(page: &[u8]) -> (KeyResult, &[u8]) {
+        let r = KeyResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap()));
+        let d = (u32::from_le_bytes(page[40..44].try_into().unwrap()) as usize).min(Self::LEN - Self::DATA);
+        (r, &page[Self::DATA..Self::DATA + d])
+    }
+}
+
+/// Parses the loader's `TIFFIN_APPS` table: per detached app in image order, hex of
+/// `pid code_hash[64]`. Returns `None` if the value is malformed.
+pub fn parse_table(hex: &str) -> Option<Vec<(u8, [u8; 64])>> {
+    let h = hex.as_bytes();
+    if h.len() % 130 != 0 {
+        return None;
+    }
+    let nib = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for rec in h.chunks_exact(130) {
+        let mut bin = [0u8; 65];
+        for (i, pair) in rec.chunks_exact(2).enumerate() {
+            bin[i] = nib(pair[0])? << 4 | nib(pair[1])?;
+        }
+        let mut hash = [0u8; 64];
+        hash.copy_from_slice(&bin[1..]);
+        out.push((bin[0], hash));
+    }
+    Some(out)
+}
+
+impl Identity {
+    /// An identity record for a verified manifest.
+    pub fn new(
+        status: u8,
+        app_version: u32,
+        permissions: u32,
+        identity: [u8; ID_LEN],
+        code_hash: [u8; 64],
+        dev_pubkey: [u8; 32],
+        app_id: &[u8],
+    ) -> Self {
+        let mut id = Identity::unknown();
+        id.status = status;
+        id.app_version = app_version;
+        id.permissions = permissions;
+        id.identity = identity;
+        id.code_hash = code_hash;
+        id.dev_pubkey = dev_pubkey;
+        let n = app_id.len().min(MAX_APP_ID);
+        id.app_id_len = n as u8;
+        id.app_id[..n].copy_from_slice(&app_id[..n]);
+        id
+    }
+}
+
+/// `TiffinListApps` page: u32le count, then per app `pid u8`, `runtime u8` (1: loaded at runtime
+/// by the app manager, docs/hot-install.md), 2 zero bytes, and its `Identity` layout. Boot apps
+/// first, in image order. Public: the bundle and the manager's log hold the same facts.
+pub const APP_ENTRY_LEN: usize = 4 + IDENTITY_LEN;
+pub const MAX_LISTED_APPS: usize = 16;
+
+pub fn write_app_table(page: &mut [u8], apps: &[(u8, Identity)], runtime: &[u8]) {
+    let n = apps.len().min(MAX_LISTED_APPS).min((page.len() - 4) / APP_ENTRY_LEN);
+    page[..4].copy_from_slice(&(n as u32).to_le_bytes());
+    for (i, (pid, id)) in apps.iter().take(n).enumerate() {
+        let e = &mut page[4 + i * APP_ENTRY_LEN..4 + (i + 1) * APP_ENTRY_LEN];
+        e[..4].copy_from_slice(&[*pid, runtime.contains(pid) as u8, 0, 0]);
+        id.write(&mut e[4..]);
+    }
+}
+
+/// The app table with each entry's runtime flag.
+pub fn read_app_table_ex(page: &[u8]) -> Option<Vec<(u8, Identity, bool)>> {
+    let n = u32::from_le_bytes(page.get(..4)?.try_into().ok()?) as usize;
+    if n > MAX_LISTED_APPS || 4 + n * APP_ENTRY_LEN > page.len() {
+        return None;
+    }
+    (0..n)
+        .map(|i| {
+            let e = &page[4 + i * APP_ENTRY_LEN..4 + (i + 1) * APP_ENTRY_LEN];
+            Identity::read(&e[4..]).map(|id| (e[0], id, e[1] == 1))
+        })
+        .collect()
+}
+
+/// Results of `TiffinRegisterApp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RegisterResult {
+    Ok = 0,
+    /// Bad signature, code hash mismatch, malformed manifest.
+    BadManifest = 1,
+    /// Not allowed: a boot PID, system permissions, or the identity is already running.
+    Refused = 2,
+    BadInput = 3,
+    NoAnswer = 0xffff_ffff,
+}
+
+impl RegisterResult {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::Ok,
+            1 => Self::BadManifest,
+            2 => Self::Refused,
+            3 => Self::BadInput,
+            _ => Self::NoAnswer,
+        }
+    }
+}
+
+/// `TiffinRegisterApp` page (services only: the app manager, docs/hot-install.md). Little-endian:
+/// result u32 | pid u32 | code hash [64] (computed by the manager over what it mapped) |
+/// manifest [240] | out: `Identity` layout.
+pub struct RegisterOp;
+
+impl RegisterOp {
+    pub const CODE_HASH: usize = 8;
+    pub const MANIFEST: usize = 72;
+    pub const IDENTITY: usize = 312;
+    pub const LEN: usize = Self::IDENTITY + IDENTITY_LEN;
+
+    pub fn request(page: &mut [u8], pid: u8, code_hash: &[u8; 64], manifest: &[u8]) {
+        page[..Self::LEN].fill(0);
+        page[0..4].copy_from_slice(&(RegisterResult::NoAnswer as u32).to_le_bytes());
+        page[4..8].copy_from_slice(&(pid as u32).to_le_bytes());
+        page[Self::CODE_HASH..Self::MANIFEST].copy_from_slice(code_hash);
+        let n = manifest.len().min(240);
+        page[Self::MANIFEST..Self::MANIFEST + n].copy_from_slice(&manifest[..n]);
+    }
+
+    /// (pid, code hash, manifest bytes).
+    pub fn parse(page: &[u8]) -> Option<(u8, [u8; 64], &[u8])> {
+        if page.len() < Self::LEN {
+            return None;
+        }
+        let pid = u32::from_le_bytes(page[4..8].try_into().unwrap());
+        let pid = u8::try_from(pid).ok()?;
+        Some((pid, page[Self::CODE_HASH..Self::MANIFEST].try_into().unwrap(), &page[Self::MANIFEST..Self::IDENTITY]))
+    }
+
+    pub fn answer(page: &mut [u8], r: RegisterResult, id: Option<&Identity>) {
+        page[0..4].copy_from_slice(&(r as u32).to_le_bytes());
+        match id {
+            Some(id) => id.write(&mut page[Self::IDENTITY..]),
+            None => page[Self::IDENTITY..Self::LEN].fill(0),
+        }
+    }
+
+    pub fn result(page: &[u8]) -> (RegisterResult, Option<Identity>) {
+        let r = RegisterResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap()));
+        (r, if r == RegisterResult::Ok { Identity::read(&page[Self::IDENTITY..]) } else { None })
+    }
+}
+
+pub fn read_app_table(page: &[u8]) -> Option<Vec<(u8, Identity)>> {
+    let n = u32::from_le_bytes(page.get(..4)?.try_into().ok()?) as usize;
+    if n > MAX_LISTED_APPS || 4 + n * APP_ENTRY_LEN > page.len() {
+        return None;
+    }
+    (0..n)
+        .map(|i| {
+            let e = &page[4 + i * APP_ENTRY_LEN..4 + (i + 1) * APP_ENTRY_LEN];
+            Identity::read(&e[4..]).map(|id| (e[0], id))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_loader_table() {
+        let mut hex = String::new();
+        for (pid, b) in [(8u8, 0x11u8), (9, 0x22)] {
+            hex += &format!("{:02x}", pid);
+            hex += &format!("{:02x}", b).repeat(64);
+        }
+        let t = parse_table(&hex).unwrap();
+        assert_eq!(t, vec![(8, [0x11; 64]), (9, [0x22; 64])]);
+        assert!(parse_table(&hex[..hex.len() - 2]).is_none());
+        assert!(parse_table(&"z".repeat(130)).is_none());
+        assert_eq!(parse_table("").unwrap(), vec![]);
+    }
+
+    #[test]
+    fn key_op_page() {
+        let mut page = [0xeeu8; 4096];
+        KeyOp::request(&mut page, b"age", &[7; 32]);
+        assert_eq!(KeyOp::result(&page).0, KeyResult::NoAnswer);
+        let (p, input) = KeyOp::parse(&page).unwrap();
+        assert_eq!((p, input), (&b"age"[..], [7; 32]));
+        KeyOp::answer(&mut page, KeyResult::Ok, &[9; 32]);
+        assert_eq!(KeyOp::result(&page), (KeyResult::Ok, [9; 32]));
+        KeyOp::request(&mut page, b"Bad Purpose", &[0; 32]);
+        assert!(KeyOp::parse(&page).is_none());
+        KeyOp::request(&mut page, b"", &[0; 32]);
+        assert!(KeyOp::parse(&page).is_none());
+        assert!(RESERVED_APP_KEYS.contains(&MASTER_APP_KEY));
+    }
+
+    #[test]
+    fn identity_page_round_trip() {
+        let id = Identity::new(STATUS_VERIFIED, 1, 1, [0xaa; 32], [0xbb; 64], [0xcc; 32], b"io.github.0xakuti.tiffin.probe");
+        let mut page = [0u8; 4096];
+        id.write(&mut page);
+        let back = Identity::read(&page).unwrap();
+        assert!(back == id && back.app_id() == "io.github.0xakuti.tiffin.probe" && back.verified());
+        assert_eq!(back.dev_pubkey, [0xcc; 32]);
+    }
+
+    #[test]
+    fn seal_op_page() {
+        let mut page = [0u8; 4096];
+        SealOp::request(&mut page, b"totp", b"secret");
+        assert_eq!(SealOp::parse(&page), Some((&b"totp"[..], &b"secret"[..])));
+        SealOp::answer(&mut page, KeyResult::Ok, &[7; 40]);
+        assert_eq!(SealOp::result(&page), (KeyResult::Ok, &[7u8; 40][..]));
+        SealOp::request(&mut page, b"Bad", b"x");
+        assert!(SealOp::parse(&page).is_none());
+    }
+
+    #[test]
+    fn register_op_page() {
+        let mut page = [0u8; 4096];
+        RegisterOp::request(&mut page, 12, &[5; 64], &[6; 240]);
+        let (pid, h, m) = RegisterOp::parse(&page).unwrap();
+        assert_eq!((pid, h, m), (12, [5; 64], &[6u8; 240][..]));
+        let id = Identity::new(STATUS_VERIFIED, 1, 3, [1; 32], [5; 64], [2; 32], b"io.github.0xakuti.tiffin.evil");
+        RegisterOp::answer(&mut page, RegisterResult::Ok, Some(&id));
+        assert_eq!(RegisterOp::result(&page), (RegisterResult::Ok, Some(id)));
+        RegisterOp::answer(&mut page, RegisterResult::Refused, None);
+        assert_eq!(RegisterOp::result(&page).0, RegisterResult::Refused);
+    }
+
+    #[test]
+    fn app_table_round_trip() {
+        let a = Identity::new(STATUS_VERIFIED, 2, 3, [1; 32], [2; 64], [3; 32], b"io.github.0xakuti.tiffin.age");
+        let b = Identity::new(STATUS_NO_MANIFEST, 0, 0, [0; 32], [4; 64], [0; 32], b"");
+        let mut page = [0u8; 4096];
+        write_app_table(&mut page, &[(8, a.clone()), (9, b.clone())], &[9]);
+        assert_eq!(read_app_table(&page).unwrap(), vec![(8, a.clone()), (9, b.clone())]);
+        assert_eq!(read_app_table_ex(&page).unwrap(), vec![(8, a, false), (9, b, true)]);
+        page[..4].copy_from_slice(&100u32.to_le_bytes());
+        assert!(read_app_table(&page).is_none());
+    }
+}
+
+// ---- Tiffin app store (Tiffin docs/app-store.md) ----
+
+/// App-key index of the owner's ed25519 public key (inside `RESERVED_APP_KEYS`).
+pub const OWNER_APP_KEY: usize = 1501;
+/// Largest image chunk per `TiffinStore` write or read.
+pub const STORE_CHUNK: usize = 3072;
+/// Slot header in RRAM: "TFNS", format u32, image length u32, SHA-512(manifest || image),
+/// manifest. The image follows at `STORE_IMAGE_OFFSET`.
+pub const STORE_MAGIC: &[u8; 4] = b"TFNS";
+pub const STORE_HEADER_LEN: usize = 4 + 4 + 4 + 64 + 240;
+pub const STORE_IMAGE_OFFSET: usize = 4096;
+
+/// What the owner signs (ed25519) for a store change: domain, op, the device's single-use
+/// challenge, and a hash of what the op is about.
+pub const OWNER_DOMAIN: &[u8] = b"tiffin.owner.v1\0";
+pub const OWNER_OP_PERSIST: u8 = 1; // hash = SHA-512(manifest || image)
+pub const OWNER_OP_REMOVE: u8 = 2; // hash = SHA-512(identity)
+
+pub fn owner_message(op: u8, challenge: &[u8; 32], hash: &[u8; 64]) -> [u8; 13 + 1 + 32 + 64] {
+    let mut m = [0u8; 13 + 1 + 32 + 64];
+    m[..13].copy_from_slice(OWNER_DOMAIN);
+    m[13] = op;
+    m[14..46].copy_from_slice(challenge);
+    m[46..].copy_from_slice(hash);
+    m
+}
+
+/// `TiffinStore` sub-operations (byte 4 of the page). Services only (the app manager).
+pub mod store_op {
+    /// out: challenge[32] at 8 (single use; the next one replaces it)
+    pub const CHALLENGE: u8 = 1;
+    /// out: enrolled u8 at 8, owner public key [32] at 12
+    pub const OWNER: u8 = 2;
+    /// in: public key [32] at 8. Only while no owner is enrolled.
+    pub const ENROLL: u8 = 3;
+    /// in: manifest [240] at 8, image length u32 at 248, SHA-512(manifest || image) [64] at 252,
+    /// owner signature [64] at 316. out: slot u8 at 8
+    pub const BEGIN: u8 = 4;
+    /// in: offset u32 at 8, length u32 at 12, data at 16 (at most STORE_CHUNK)
+    pub const WRITE: u8 = 5;
+    pub const COMMIT: u8 = 6;
+    /// in: identity [32] at 8, owner signature [64] at 40
+    pub const REMOVE: u8 = 7;
+    /// out: count u32 at 8, then per slot (248 bytes from 12): valid u8, 3 zero, image length
+    /// u32, manifest [240]
+    pub const LIST: u8 = 8;
+    /// in: slot u8 at 8, offset u32 at 12. out: length u32 at 16, data at 20
+    pub const READ: u8 = 9;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum StoreResult {
+    Ok = 0,
+    BadSignature = 1,
+    NotEnrolled = 2,
+    AlreadyEnrolled = 3,
+    /// System permissions, or a manifest that doesn't verify.
+    Refused = 4,
+    /// An older version than the one stored.
+    Rollback = 5,
+    NoSlot = 6,
+    BadInput = 7,
+    /// No write session, or out of order.
+    Sequence = 8,
+    /// The image written is not the one the owner signed.
+    HashMismatch = 9,
+    WriteError = 10,
+    NotFound = 11,
+    NoAnswer = 0xffff_ffff,
+}
+
+impl StoreResult {
+    pub fn from_u32(v: u32) -> Self {
+        use StoreResult::*;
+        [Ok, BadSignature, NotEnrolled, AlreadyEnrolled, Refused, Rollback, NoSlot, BadInput, Sequence, HashMismatch, WriteError, NotFound]
+            .into_iter()
+            .find(|r| *r as u32 == v)
+            .unwrap_or(NoAnswer)
+    }
+}
+
+pub const STORE_LIST_ENTRY: usize = 248;
+
+pub fn store_result(page: &[u8]) -> StoreResult { StoreResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap())) }
+
+pub fn store_request(page: &mut [u8], op: u8) {
+    let n = page.len().min(4096);
+    page[..n].fill(0);
+    page[0..4].copy_from_slice(&(StoreResult::NoAnswer as u32).to_le_bytes());
+    page[4] = op;
+}
+
+pub fn store_answer(page: &mut [u8], r: StoreResult) { page[0..4].copy_from_slice(&(r as u32).to_le_bytes()); }

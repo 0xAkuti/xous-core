@@ -2233,7 +2233,7 @@ impl SystemServices {
         Ok(parent_pid)
     }
 
-    /// Ends `target` on behalf of `caller` (Bao app manager, `docs/hot-install.md`): the same
+    /// Ends `target` on behalf of `caller` (Tiffin app manager, `docs/hot-install.md`): the same
     /// cleanup as `terminate_process`, then back to the caller's address space. Only processes
     /// started after boot; never the caller itself.
     #[cfg(feature = "bao1x")]
