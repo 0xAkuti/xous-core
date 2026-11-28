@@ -270,18 +270,102 @@ impl Identity {
     }
 }
 
-/// `BaoListApps` page: u32le count, then per detached app (image order) `pid u8`, 3 zero
-/// bytes, and its `Identity` layout. Public: the signed bundle holds the same facts.
+/// `BaoListApps` page: u32le count, then per app `pid u8`, `runtime u8` (1: loaded at runtime
+/// by the app manager, docs/hot-install.md), 2 zero bytes, and its `Identity` layout. Boot apps
+/// first, in image order. Public: the bundle and the manager's log hold the same facts.
 pub const APP_ENTRY_LEN: usize = 4 + IDENTITY_LEN;
 pub const MAX_LISTED_APPS: usize = 16;
 
-pub fn write_app_table(page: &mut [u8], apps: &[(u8, Identity)]) {
+pub fn write_app_table(page: &mut [u8], apps: &[(u8, Identity)], runtime: &[u8]) {
     let n = apps.len().min(MAX_LISTED_APPS).min((page.len() - 4) / APP_ENTRY_LEN);
     page[..4].copy_from_slice(&(n as u32).to_le_bytes());
     for (i, (pid, id)) in apps.iter().take(n).enumerate() {
         let e = &mut page[4 + i * APP_ENTRY_LEN..4 + (i + 1) * APP_ENTRY_LEN];
-        e[..4].copy_from_slice(&[*pid, 0, 0, 0]);
+        e[..4].copy_from_slice(&[*pid, runtime.contains(pid) as u8, 0, 0]);
         id.write(&mut e[4..]);
+    }
+}
+
+/// The app table with each entry's runtime flag.
+pub fn read_app_table_ex(page: &[u8]) -> Option<Vec<(u8, Identity, bool)>> {
+    let n = u32::from_le_bytes(page.get(..4)?.try_into().ok()?) as usize;
+    if n > MAX_LISTED_APPS || 4 + n * APP_ENTRY_LEN > page.len() {
+        return None;
+    }
+    (0..n)
+        .map(|i| {
+            let e = &page[4 + i * APP_ENTRY_LEN..4 + (i + 1) * APP_ENTRY_LEN];
+            Identity::read(&e[4..]).map(|id| (e[0], id, e[1] == 1))
+        })
+        .collect()
+}
+
+/// Results of `BaoRegisterApp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RegisterResult {
+    Ok = 0,
+    /// Bad signature, code hash mismatch, malformed manifest.
+    BadManifest = 1,
+    /// Not allowed: a boot PID, system permissions, or the identity is already running.
+    Refused = 2,
+    BadInput = 3,
+    NoAnswer = 0xffff_ffff,
+}
+
+impl RegisterResult {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::Ok,
+            1 => Self::BadManifest,
+            2 => Self::Refused,
+            3 => Self::BadInput,
+            _ => Self::NoAnswer,
+        }
+    }
+}
+
+/// `BaoRegisterApp` page (services only: the app manager, docs/hot-install.md). Little-endian:
+/// result u32 | pid u32 | code hash [64] (computed by the manager over what it mapped) |
+/// manifest [240] | out: `Identity` layout.
+pub struct RegisterOp;
+
+impl RegisterOp {
+    pub const CODE_HASH: usize = 8;
+    pub const MANIFEST: usize = 72;
+    pub const IDENTITY: usize = 312;
+    pub const LEN: usize = Self::IDENTITY + IDENTITY_LEN;
+
+    pub fn request(page: &mut [u8], pid: u8, code_hash: &[u8; 64], manifest: &[u8]) {
+        page[..Self::LEN].fill(0);
+        page[0..4].copy_from_slice(&(RegisterResult::NoAnswer as u32).to_le_bytes());
+        page[4..8].copy_from_slice(&(pid as u32).to_le_bytes());
+        page[Self::CODE_HASH..Self::MANIFEST].copy_from_slice(code_hash);
+        let n = manifest.len().min(240);
+        page[Self::MANIFEST..Self::MANIFEST + n].copy_from_slice(&manifest[..n]);
+    }
+
+    /// (pid, code hash, manifest bytes).
+    pub fn parse(page: &[u8]) -> Option<(u8, [u8; 64], &[u8])> {
+        if page.len() < Self::LEN {
+            return None;
+        }
+        let pid = u32::from_le_bytes(page[4..8].try_into().unwrap());
+        let pid = u8::try_from(pid).ok()?;
+        Some((pid, page[Self::CODE_HASH..Self::MANIFEST].try_into().unwrap(), &page[Self::MANIFEST..Self::IDENTITY]))
+    }
+
+    pub fn answer(page: &mut [u8], r: RegisterResult, id: Option<&Identity>) {
+        page[0..4].copy_from_slice(&(r as u32).to_le_bytes());
+        match id {
+            Some(id) => id.write(&mut page[Self::IDENTITY..]),
+            None => page[Self::IDENTITY..Self::LEN].fill(0),
+        }
+    }
+
+    pub fn result(page: &[u8]) -> (RegisterResult, Option<Identity>) {
+        let r = RegisterResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap()));
+        (r, if r == RegisterResult::Ok { Identity::read(&page[Self::IDENTITY..]) } else { None })
     }
 }
 
@@ -354,12 +438,26 @@ mod tests {
     }
 
     #[test]
+    fn register_op_page() {
+        let mut page = [0u8; 4096];
+        RegisterOp::request(&mut page, 12, &[5; 64], &[6; 240]);
+        let (pid, h, m) = RegisterOp::parse(&page).unwrap();
+        assert_eq!((pid, h, m), (12, [5; 64], &[6u8; 240][..]));
+        let id = Identity::new(STATUS_VERIFIED, 1, 3, [1; 32], [5; 64], [2; 32], b"org.bao.evil");
+        RegisterOp::answer(&mut page, RegisterResult::Ok, Some(&id));
+        assert_eq!(RegisterOp::result(&page), (RegisterResult::Ok, Some(id)));
+        RegisterOp::answer(&mut page, RegisterResult::Refused, None);
+        assert_eq!(RegisterOp::result(&page).0, RegisterResult::Refused);
+    }
+
+    #[test]
     fn app_table_round_trip() {
         let a = Identity::new(STATUS_VERIFIED, 2, 3, [1; 32], [2; 64], [3; 32], b"org.bao.age");
         let b = Identity::new(STATUS_NO_MANIFEST, 0, 0, [0; 32], [4; 64], [0; 32], b"");
         let mut page = [0u8; 4096];
-        write_app_table(&mut page, &[(8, a.clone()), (9, b.clone())]);
-        assert_eq!(read_app_table(&page).unwrap(), vec![(8, a), (9, b)]);
+        write_app_table(&mut page, &[(8, a.clone()), (9, b.clone())], &[9]);
+        assert_eq!(read_app_table(&page).unwrap(), vec![(8, a.clone()), (9, b.clone())]);
+        assert_eq!(read_app_table_ex(&page).unwrap(), vec![(8, a, false), (9, b, true)]);
         page[..4].copy_from_slice(&100u32.to_le_bytes());
         assert!(read_app_table(&page).is_none());
     }

@@ -51,7 +51,8 @@ pub enum Opcode {
     /// the shared secret, never the private key. Lent-mutable page, `bao::KeyOp`.
     BaoX25519Agree = 8194,
     /// The verified permissions of a PID (public). Blocking scalar: arg1 = pid; reply
-    /// arg1 = identity status, arg2 = permission bits. (Duplicated in bao1x-hal `board/dabao.rs`.)
+    /// arg1 = identity status, arg2 = permission bits, arg3 = 1 if the app was loaded at
+    /// runtime (don't cache: its PID can be reused). (Duplicated in bao1x-hal `board/dabao.rs`.)
     BaoPermissionsOf = 8195,
     /// Every detached app's identity (public). Lent-mutable page, `bao::write_app_table`.
     BaoListApps = 8196,
@@ -60,6 +61,12 @@ pub enum Opcode {
     BaoSeal = 8197,
     /// Decrypt a blob from `BaoSeal`; only the same identity and purpose can. `bao::SealOp`.
     BaoUnseal = 8198,
+    /// Services only (the app manager): give a process started at runtime the identity in a
+    /// developer-signed manifest. Lent-mutable page, `bao::RegisterOp`.
+    BaoRegisterApp = 8199,
+    /// Services only: forget a runtime process's identity. Blocking scalar: arg1 = pid;
+    /// reply arg1 = 0 (removed) or 1 (no such runtime app).
+    BaoUnregisterApp = 8200,
 
     /// Used to map unknown opcodes
     InvalidCall = 65535,

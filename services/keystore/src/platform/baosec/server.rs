@@ -34,7 +34,10 @@ pub fn keystore(sid: SID) -> ! {
     #[cfg(feature = "board-dabao")]
     assert_eq!(SERVER_NAME_KEYS, bao1x_hal::board::KEYSTORE_SERVER_NAME);
     #[cfg(feature = "board-dabao")]
-    let bao_apps = super::bao::load_identities();
+    let mut bao_apps = super::bao::load_identities();
+    // PIDs the app manager registered at runtime (docs/hot-install.md)
+    #[cfg(feature = "board-dabao")]
+    let mut bao_runtime: Vec<u8> = Vec::new();
     #[cfg(feature = "board-dabao")]
     let mut bao_keys = super::bao::KeyService::new(store.bao_master_secret(&mut rram), store.is_developer());
     #[cfg(feature = "board-dabao")]
@@ -286,6 +289,25 @@ pub fn keystore(sid: SID) -> ! {
                     }
                 }
             }
+            // services only (caller_allowed): the app manager in usb-bao1x
+            #[cfg(feature = "board-dabao")]
+            Opcode::BaoRegisterApp => {
+                if let Some(mem) = msg.body.memory_message_mut() {
+                    let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
+                    if page.len() >= keystore_api::bao::RegisterOp::LEN {
+                        super::bao::register(&mut bao_apps, &mut bao_runtime, page);
+                    }
+                }
+            }
+            #[cfg(feature = "board-dabao")]
+            Opcode::BaoUnregisterApp => {
+                if let Some(scalar) = msg.body.scalar_message_mut() {
+                    let pid = scalar.arg1;
+                    let removed = pid <= u8::MAX as usize
+                        && super::bao::unregister(&mut bao_apps, &mut bao_runtime, pid as u8);
+                    scalar.arg1 = if removed { 0 } else { 1 };
+                }
+            }
             #[cfg(feature = "board-dabao")]
             Opcode::BaoSeal | Opcode::BaoUnseal => {
                 let unseal = matches!(opcode, Opcode::BaoUnseal);
@@ -314,13 +336,14 @@ pub fn keystore(sid: SID) -> ! {
                         .unwrap_or((keystore_api::bao::STATUS_UNKNOWN as usize, 0));
                     scalar.arg1 = status;
                     scalar.arg2 = if status == keystore_api::bao::STATUS_VERIFIED as usize { perms } else { 0 };
+                    scalar.arg3 = bao_runtime.contains(&(pid as u8)) as usize;
                 }
             }
             #[cfg(feature = "board-dabao")]
             Opcode::BaoListApps => {
                 if let Some(mem) = msg.body.memory_message_mut() {
                     let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
-                    keystore_api::bao::write_app_table(page, &bao_apps);
+                    keystore_api::bao::write_app_table(page, &bao_apps, &bao_runtime);
                 }
             }
             #[cfg(not(feature = "board-dabao"))]
@@ -330,7 +353,9 @@ pub fn keystore(sid: SID) -> ! {
             | Opcode::BaoPermissionsOf
             | Opcode::BaoListApps
             | Opcode::BaoSeal
-            | Opcode::BaoUnseal => {}
+            | Opcode::BaoUnseal
+            | Opcode::BaoRegisterApp
+            | Opcode::BaoUnregisterApp => {}
             Opcode::InvalidCall => {
                 log::error!("Invalid call in keystore: {:?}", opcode);
             }
@@ -367,6 +392,10 @@ fn caller_allowed(
             | Opcode::BaoUnseal
     ) {
         return true;
+    }
+    // giving processes identities is for the app manager (a service) only, never an app
+    if matches!(opcode, Opcode::BaoRegisterApp | Opcode::BaoUnregisterApp) {
+        return false;
     }
     apps.iter().any(|(p, id)| {
         Some(*p) == pid && id.verified() && id.permissions & bao_manifest::perm::KEYSTORE_ADMIN != 0

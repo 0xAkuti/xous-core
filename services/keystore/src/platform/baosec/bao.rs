@@ -86,6 +86,54 @@ pub fn load_identities() -> Vec<(u8, Identity)> {
     ids
 }
 
+/// `BaoRegisterApp` (services only): the app manager started process `pid` from code whose
+/// hash it computed; give it the identity in the developer-signed manifest. Refuses boot PIDs,
+/// system permissions (only the signed bundle may grant those) and an identity that is already
+/// running. A runtime entry for the same PID (a reused slot) is replaced.
+pub fn register(apps: &mut Vec<(u8, Identity)>, runtime: &mut Vec<u8>, page: &mut [u8]) {
+    use keystore_api::bao::{RegisterOp, RegisterResult};
+    let Some((pid, hash, mbytes)) = RegisterOp::parse(page) else {
+        return RegisterOp::answer(page, RegisterResult::BadInput, None);
+    };
+    let boot = apps.iter().any(|(p, _)| *p == pid) && !runtime.contains(&pid);
+    if boot || pid as u32 <= bao1x_hal::board::LAST_SERVICE_PID {
+        log::warn!("register: PID {} is not a runtime process", pid);
+        return RegisterOp::answer(page, RegisterResult::Refused, None);
+    }
+    let Ok(m) = Manifest::parse(mbytes) else { return RegisterOp::answer(page, RegisterResult::BadManifest, None) };
+    if let Err(why) = check(&m, &hash) {
+        log::warn!("register: PID {} manifest rejected ({})", pid, why);
+        return RegisterOp::answer(page, RegisterResult::BadManifest, None);
+    }
+    if m.permissions & 0xFF00 != 0 {
+        log::warn!("register: {} asks for system permissions {:#x}; refused", core::str::from_utf8(m.app_id()).unwrap_or("?"), m.permissions);
+        return RegisterOp::answer(page, RegisterResult::Refused, None);
+    }
+    let id = Identity::new(STATUS_VERIFIED, m.app_version, m.permissions, m.identity::<sha2::Sha512>(), hash, m.dev_pubkey, m.app_id());
+    if apps.iter().any(|(p, other)| *p != pid && other.verified() && other.identity == id.identity) {
+        log::warn!("register: {} is already running", id.app_id());
+        return RegisterOp::answer(page, RegisterResult::Refused, None);
+    }
+    apps.retain(|(p, _)| *p != pid);
+    apps.push((pid, id.clone()));
+    if !runtime.contains(&pid) {
+        runtime.push(pid);
+    }
+    log::info!("register: PID {} is {} v{} (runtime)", pid, id.app_id(), id.app_version);
+    RegisterOp::answer(page, RegisterResult::Ok, Some(&id));
+}
+
+/// `BaoUnregisterApp`: forgets a runtime process's identity. Returns false if `pid` isn't one.
+pub fn unregister(apps: &mut Vec<(u8, Identity)>, runtime: &mut Vec<u8>, pid: u8) -> bool {
+    if !runtime.contains(&pid) {
+        return false;
+    }
+    runtime.retain(|p| *p != pid);
+    apps.retain(|(p, _)| *p != pid);
+    log::info!("unregister: PID {}", pid);
+    true
+}
+
 /// The manifest must describe the code the loader mapped and be signed by the key it names.
 fn check(m: &Manifest, loader_hash: &[u8; 64]) -> Result<(), &'static str> {
     if &m.code_hash != loader_hash {
