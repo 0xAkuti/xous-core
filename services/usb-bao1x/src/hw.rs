@@ -53,6 +53,8 @@ pub struct Bao1xUsb<'a> {
     /// (`frames_pump`). Preallocated (`FRAMES_TX_CAP`).
     #[cfg(feature = "board-dabao")]
     pub frames_tx: VecDeque<[u8; crate::bao_hid::REPORT_LEN]>,
+    #[cfg(feature = "board-dabao")]
+    pub bao_hid: crate::bao_hid::RawBao<'a, CorigineWrapper>,
     // holds one HS packet - must be statically allocated in IRQ handler. Valid length is
     // passed as part of the interrupt recovery message.
     pub serial_rx: [u8; SERIAL_MAX_PACKET_SIZE],
@@ -73,15 +75,13 @@ impl<'a> Bao1xUsb<'a> {
         usb_alloc: &'a UsbBusAllocator<CorigineWrapper>,
         serial_number: &'a String,
     ) -> Self {
-        // dabao: the Bao frames interface takes the keyboard's endpoints. The builder numbers
-        // interfaces from the last device added, so this makes Bao frames interface 0 (as
-        // bridge/99-dabao.rules expects), FIDO 1 and the console serial port 2
+        // dabao: the Bao frames interface takes the keyboard's endpoints. Allocated first, it is
+        // interface 0 (as bridge/99-dabao.rules expects); FIDO is 1, the console serial port 2
         // (docs/usb-router.md)
         #[cfg(feature = "board-dabao")]
-        let class = UsbHidClassBuilder::new()
-            .add_device(RawFidoConfig::default())
-            .add_device(crate::bao_hid::RawBaoConfig::default())
-            .build(usb_alloc);
+        let bao_hid = crate::bao_hid::RawBao::new(usb_alloc);
+        #[cfg(feature = "board-dabao")]
+        let class = UsbHidClassBuilder::new().add_device(RawFidoConfig::default()).build(usb_alloc);
         #[cfg(not(feature = "board-dabao"))]
         let class = UsbHidClassBuilder::new()
             .add_device(NKROBootKeyboardConfig::default())
@@ -138,6 +138,8 @@ impl<'a> Bao1xUsb<'a> {
             frames_rx: VecDeque::with_capacity(FRAMES_RX_CAP),
             #[cfg(feature = "board-dabao")]
             frames_tx: VecDeque::with_capacity(FRAMES_TX_CAP),
+            #[cfg(feature = "board-dabao")]
+            bao_hid,
             serial_rx: [0u8; SERIAL_MAX_PACKET_SIZE],
             double_lock: AtomicBool::new(false),
             led_state: KeyboardLedsReport::default(),
@@ -328,10 +330,7 @@ pub const FRAMES_TX_CAP: usize = 2 * bao_frames::MAX_FRAME.div_ceil(crate::bao_h
 
 /// The HID interfaces: on dabao the Bao frames interface replaces the boot keyboard.
 #[cfg(feature = "board-dabao")]
-pub type HidDevices<'a> = frunk_core::hlist::HCons<
-    crate::bao_hid::RawBao<'a, CorigineWrapper>,
-    frunk_core::hlist::HCons<RawFido<'a, CorigineWrapper>, frunk_core::hlist::HNil>,
->;
+pub type HidDevices<'a> = frunk_core::hlist::HCons<RawFido<'a, CorigineWrapper>, frunk_core::hlist::HNil>;
 #[cfg(not(feature = "board-dabao"))]
 pub type HidDevices<'a> = frunk_core::hlist::HCons<
     RawFido<'a, CorigineWrapper>,
@@ -343,9 +342,8 @@ pub type HidDevices<'a> = frunk_core::hlist::HCons<
 /// interrupt, which sends the rest.
 #[cfg(feature = "board-dabao")]
 fn frames_pump(usb: &mut Bao1xUsb) {
-    let dev = usb.class.device::<crate::bao_hid::RawBao<'_, _>, _>();
     while let Some(r) = usb.frames_tx.front() {
-        match dev.write_report(r) {
+        match usb.bao_hid.write_report(r) {
             Ok(()) => {
                 usb.frames_tx.pop_front();
             }
@@ -428,6 +426,9 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                 let device = usb.device.borrow_mut();
                 let class = usb.class.borrow_mut();
                 let serial = usb.serial_port.borrow_mut();
+                #[cfg(feature = "board-dabao")]
+                let polled = device.poll(&mut [class, serial as &mut dyn UsbClass<_>, &mut usb.bao_hid]);
+                #[cfg(not(feature = "board-dabao"))]
                 let polled = device.poll(&mut [class, serial as &mut dyn UsbClass<_>]);
                 if polled {
                     if let Ok(count) = serial.read(&mut usb.serial_rx) {
@@ -440,7 +441,7 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                     #[cfg(feature = "board-dabao")]
                     {
                         let mut r = [0u8; crate::bao_hid::REPORT_LEN];
-                        if let Ok(_) = class.device::<crate::bao_hid::RawBao<'_, _>, _>().read_report(&mut r) {
+                        if let Ok(_) = usb.bao_hid.read_report(&mut r) {
                             // never grow: a host that floods the interface loses bytes, and
                             // the frame CRC catches the damage
                             let data = crate::bao_hid::report_data(&r);

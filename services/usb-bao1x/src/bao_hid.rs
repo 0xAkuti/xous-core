@@ -7,10 +7,8 @@
 //! reassembled from the stream and checked by their CRC, so a lost report only costs that
 //! frame.
 
-use fugit::ExtU32;
-use usb_device::bus::UsbBus;
-use usb_device::class_prelude::UsbBusAllocator;
-use xous_usb_hid::usb_class::prelude::*;
+use usb_device::class_prelude::*;
+use usb_device::{UsbError, control};
 
 pub const REPORT_LEN: usize = 64;
 pub const REPORT_DATA: usize = REPORT_LEN - 1;
@@ -37,52 +35,123 @@ pub const BAO_REPORT_DESCRIPTOR: &[u8] = &[
     0xC0,             // End Collection
 ];
 
+/// Reports the interface lets the controller hold at once. The driver's IN buffer is a ring of
+/// eight 64-byte slots with no overflow check (`bao1x-hal` `get_app_buf_ptr`), so more than
+/// eight unsent reports would overwrite each other; four leaves room for a missed completion.
+const MAX_IN_FLIGHT: usize = 4;
+
+/// The Bao frames interface: a vendor HID class written directly on `usb-device`, so it sees
+/// its IN completions (`endpoint_in_complete`) and paces reports by them. The xous-usb-hid
+/// classes don't expose completions.
 pub struct RawBao<'a, B: UsbBus> {
-    interface: Interface<'a, B, InBytes64, OutBytes64, ReportSingle>,
+    iface: InterfaceNumber,
+    name: StringIndex,
+    ep_in: EndpointIn<'a, B>,
+    ep_out: EndpointOut<'a, B>,
+    in_flight: usize,
 }
 
+const HID_CLASS: u8 = 0x03;
+const DESC_HID: u8 = 0x21;
+const DESC_REPORT: u8 = 0x22;
+const GET_REPORT: u8 = 0x01;
+const GET_IDLE: u8 = 0x02;
+const GET_PROTOCOL: u8 = 0x03;
+const SET_REPORT: u8 = 0x09;
+const SET_IDLE: u8 = 0x0A;
+const SET_PROTOCOL: u8 = 0x0B;
+
 impl<'a, B: UsbBus> RawBao<'a, B> {
+    /// Allocate before the other classes to get interface 0 (bridge/99-dabao.rules).
+    pub fn new(alloc: &'a UsbBusAllocator<B>) -> Self {
+        RawBao {
+            iface: alloc.interface(),
+            name: alloc.string(),
+            ep_in: alloc.interrupt(REPORT_LEN as u16, 1),
+            ep_out: alloc.interrupt(REPORT_LEN as u16, 1),
+            in_flight: 0,
+        }
+    }
+
+    /// Hands one report to the controller; `WouldBlock` while `MAX_IN_FLIGHT` are unsent.
     pub fn write_report(&mut self, report: &[u8; REPORT_LEN]) -> usb_device::Result<()> {
-        self.interface.write_report(report).map(|_| ())
+        if self.in_flight >= MAX_IN_FLIGHT {
+            return Err(UsbError::WouldBlock);
+        }
+        self.ep_in.write(report)?;
+        self.in_flight += 1;
+        Ok(())
     }
 
     pub fn read_report(&mut self, report: &mut [u8; REPORT_LEN]) -> usb_device::Result<usize> {
-        self.interface.read_report(report)
+        self.ep_out.read(report)
+    }
+
+    fn hid_descriptor(&self) -> [u8; 7] {
+        let n = BAO_REPORT_DESCRIPTOR.len() as u16;
+        // bcdHID 1.11, no country, one report descriptor
+        [0x11, 0x01, 0x00, 0x01, DESC_REPORT, n as u8, (n >> 8) as u8]
+    }
+
+    fn ours(&self, req: &control::Request) -> bool {
+        req.recipient == control::Recipient::Interface && req.index == u8::from(self.iface) as u16
     }
 }
 
-impl<'a, B: UsbBus> DeviceClass<'a> for RawBao<'a, B> {
-    type I = Interface<'a, B, InBytes64, OutBytes64, ReportSingle>;
-
-    fn interface(&mut self) -> &mut Self::I { &mut self.interface }
-
-    fn reset(&mut self) {}
-
-    fn tick(&mut self) -> Result<(), UsbHidError> { Ok(()) }
-}
-
-pub struct RawBaoConfig<'a> {
-    interface: InterfaceConfig<'a, InBytes64, OutBytes64, ReportSingle>,
-}
-
-impl<'a> Default for RawBaoConfig<'a> {
-    fn default() -> Self {
-        let builder = InterfaceBuilder::new(BAO_REPORT_DESCRIPTOR)
-            .expect("bao hid descriptor")
-            .description("Bao frames")
-            .in_endpoint(5.millis())
-            .expect("bao hid in endpoint")
-            .with_out_endpoint(5.millis())
-            .expect("bao hid out endpoint");
-        RawBaoConfig { interface: builder.build() }
+impl<B: UsbBus> UsbClass<B> for RawBao<'_, B> {
+    fn get_configuration_descriptors(&self, w: &mut DescriptorWriter) -> usb_device::Result<()> {
+        w.interface_alt(self.iface, usb_device::device::DEFAULT_ALTERNATE_SETTING, HID_CLASS, 0, 0, Some(self.name))?;
+        w.write(DESC_HID, &self.hid_descriptor())?;
+        w.endpoint(&self.ep_in)?;
+        w.endpoint(&self.ep_out)
     }
-}
 
-impl<'a, B: UsbBus + 'a> UsbAllocatable<'a, B> for RawBaoConfig<'a> {
-    type Allocated = RawBao<'a, B>;
+    fn get_string(&self, index: StringIndex, _lang_id: u16) -> Option<&str> {
+        (index == self.name).then_some("Bao frames")
+    }
 
-    fn allocate(self, usb_alloc: &'a UsbBusAllocator<B>) -> Self::Allocated {
-        RawBao { interface: Interface::new(usb_alloc, self.interface) }
+    fn reset(&mut self) { self.in_flight = 0; }
+
+    fn control_in(&mut self, xfer: ControlIn<B>) {
+        let req = *xfer.request();
+        if !self.ours(&req) {
+            return;
+        }
+        match req.request_type {
+            control::RequestType::Standard if req.request == control::Request::GET_DESCRIPTOR => {
+                match (req.value >> 8) as u8 {
+                    DESC_REPORT => xfer.accept_with_static(BAO_REPORT_DESCRIPTOR).ok(),
+                    DESC_HID => xfer.accept_with(&self.hid_descriptor()).ok(),
+                    _ => None,
+                };
+            }
+            control::RequestType::Class => {
+                match req.request {
+                    GET_REPORT => xfer.accept_with(&[0u8; REPORT_LEN]).ok(),
+                    GET_IDLE => xfer.accept_with(&[0]).ok(),
+                    GET_PROTOCOL => xfer.accept_with(&[1]).ok(),
+                    _ => xfer.reject().ok(),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn control_out(&mut self, xfer: ControlOut<B>) {
+        let req = *xfer.request();
+        if !self.ours(&req) || req.request_type != control::RequestType::Class {
+            return;
+        }
+        match req.request {
+            SET_IDLE | SET_PROTOCOL | SET_REPORT => xfer.accept().ok(),
+            _ => xfer.reject().ok(),
+        };
+    }
+
+    fn endpoint_in_complete(&mut self, addr: EndpointAddress) {
+        if addr == self.ep_in.address() {
+            self.in_flight = self.in_flight.saturating_sub(1);
+        }
     }
 }
 
