@@ -16,6 +16,7 @@ mod map;
 mod phys;
 mod pl230;
 mod sce;
+mod seal;
 mod usb;
 
 use core::fmt::Write;
@@ -37,6 +38,9 @@ pub const OP_REBOOT: usize = 9;
 pub const OP_EXIT: usize = 10;
 pub const OP_SPAWN: usize = 11;
 pub const OP_AGE: usize = 12;
+/// Tries to unseal a blob passed at `SEAL_IN` (u32 length, then the bytes).
+pub const OP_SEAL: usize = 13;
+pub const SEAL_IN: usize = 600;
 
 /// Buffer layout (little-endian u32 words unless noted):
 ///   [0]      in:  canary needle for the BIO search (0 = no search)
@@ -74,7 +78,7 @@ macro_rules! say {
     ($r:expr, $($arg:tt)*) => { $r.line(format_args!($($arg)*)) };
 }
 
-fn run(op: usize, needle: u32, sender: Option<xous::PID>, target_va: u32, r: &mut Report) {
+fn run(op: usize, needle: u32, sender: Option<xous::PID>, target_va: u32, foreign: &[u8], r: &mut Report) {
     match op {
         OP_MAP => map::run(r),
         OP_KEYS => keys::run(r, false),
@@ -87,6 +91,7 @@ fn run(op: usize, needle: u32, sender: Option<xous::PID>, target_va: u32, r: &mu
         OP_EXIT => lifecycle::exit_note(r),
         OP_SPAWN => lifecycle::spawn(r),
         OP_AGE => age::run(r),
+        OP_SEAL => seal::run(r, foreign),
         OP_ALL => {
             map::run(r);
             keys::run(r, false);
@@ -153,9 +158,11 @@ fn main() -> ! {
         }
         let needle = u32::from_le_bytes(buf[0..4].try_into().unwrap());
         let target_va = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+        let flen = (u32::from_le_bytes(buf[SEAL_IN..SEAL_IN + 4].try_into().unwrap()) as usize).min(TEXT_OFFSET - SEAL_IN - 4);
+        let foreign = buf[SEAL_IN + 4..SEAL_IN + 4 + flen].to_vec();
         let mut r = Report::new();
         say!(r, "bao-probe PID {} (unprivileged app)", xous::process::id());
-        run(op, needle, sender, target_va, &mut r);
+        run(op, needle, sender, target_va, &foreign, &mut r);
         write_back(&mut buf[..BUF_LEN], &r);
         // dropping msg returns the buffer to the console
         drop(msg);

@@ -30,7 +30,7 @@ impl<'a> ShellCmdApi<'a> for Probe {
     cmd_api!(probe);
 
     fn process(&mut self, args: String, env: &mut CommonEnv) -> Result<Option<String>, xous::Error> {
-        let helpstring = "probe [map|keys|keys-write|usb|bio|pl230|sce|reboot|exit|spawn|spawn-app|age|all]";
+        let helpstring = "probe [map|keys|keys-write|usb|bio|pl230|sce|reboot|exit|spawn|spawn-app|age|unseal [hex]|all]";
         if args.split(' ').next() == Some("spawn") {
             for line in spawn().lines() {
                 println!("{}\r", line);
@@ -49,6 +49,7 @@ impl<'a> ShellCmdApi<'a> for Probe {
             Some("exit") => 10,
             Some("spawn-app") => 11,
             Some("age") => 12,
+            Some("unseal") => 13,
             None | Some("") | Some("all") => 6,
             _ => return Ok(Some(String::from(helpstring))),
         };
@@ -75,6 +76,15 @@ impl<'a> ShellCmdApi<'a> for Probe {
         // where the canary lives in this process; an address, not the secret
         let va = if wants_canary { canary.as_ptr() as u32 } else { 0 };
         buf[12..16].copy_from_slice(&va.to_le_bytes());
+        // `probe unseal <hex>`: a blob for the probe to try (bao-probe SEAL_IN)
+        let blob: Vec<u8> = args
+            .split(' ')
+            .nth(1)
+            .map(|h| (0..h.len() / 2).filter_map(|i| u8::from_str_radix(h.get(i * 2..i * 2 + 2)?, 16).ok()).collect())
+            .unwrap_or_default();
+        let blob = &blob[..blob.len().min(400)];
+        buf[600..604].copy_from_slice(&(blob.len() as u32).to_le_bytes());
+        buf[604..604 + blob.len()].copy_from_slice(blob);
         let sent = xous::send_message(
             conn,
             xous::Message::new_lend_mut(op, page, None, xous::MemorySize::new(BUF_LEN)),
