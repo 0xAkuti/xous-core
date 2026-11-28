@@ -23,7 +23,9 @@ pub const MAX_APP_ID: usize = 64;
 pub const ID_LEN: usize = 32;
 
 const MSG_DOMAIN: &[u8] = b"bao.app.v1\0";
-const CODE_DOMAIN: &[u8] = b"bao.code.v1\0";
+/// Domain of the code hash. A runtime image (`"BAOI"` then entry, section table, data) after its
+/// magic is exactly what follows this domain, so `code_hash = SHA-512(CODE_DOMAIN || image[4..])`.
+pub const CODE_DOMAIN: &[u8] = b"bao.code.v1\0";
 const ID_DOMAIN: &[u8] = b"bao.id.v1\0";
 /// Longest signed message (`signed_message`).
 pub const MAX_MESSAGE: usize = MSG_DOMAIN.len() + 16 + MAX_APP_ID + 32 + 64;

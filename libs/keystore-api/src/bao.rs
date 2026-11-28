@@ -462,3 +462,98 @@ mod tests {
         assert!(read_app_table(&page).is_none());
     }
 }
+
+// ---- Bao app store (Bao docs/app-store.md) ----
+
+/// App-key index of the owner's ed25519 public key (inside `RESERVED_APP_KEYS`).
+pub const OWNER_APP_KEY: usize = 1501;
+/// Largest image chunk per `BaoStore` write or read.
+pub const STORE_CHUNK: usize = 3072;
+/// Slot header in RRAM: "BAOS", format u32, image length u32, SHA-512(manifest || image),
+/// manifest. The image follows at `STORE_IMAGE_OFFSET`.
+pub const STORE_MAGIC: &[u8; 4] = b"BAOS";
+pub const STORE_HEADER_LEN: usize = 4 + 4 + 4 + 64 + 240;
+pub const STORE_IMAGE_OFFSET: usize = 4096;
+
+/// What the owner signs (ed25519) for a store change: domain, op, the device's single-use
+/// challenge, and a hash of what the op is about.
+pub const OWNER_DOMAIN: &[u8] = b"bao.owner.v1\0";
+pub const OWNER_OP_PERSIST: u8 = 1; // hash = SHA-512(manifest || image)
+pub const OWNER_OP_REMOVE: u8 = 2; // hash = SHA-512(identity)
+
+pub fn owner_message(op: u8, challenge: &[u8; 32], hash: &[u8; 64]) -> [u8; 13 + 1 + 32 + 64] {
+    let mut m = [0u8; 13 + 1 + 32 + 64];
+    m[..13].copy_from_slice(OWNER_DOMAIN);
+    m[13] = op;
+    m[14..46].copy_from_slice(challenge);
+    m[46..].copy_from_slice(hash);
+    m
+}
+
+/// `BaoStore` sub-operations (byte 4 of the page). Services only (the app manager).
+pub mod store_op {
+    /// out: challenge[32] at 8 (single use; the next one replaces it)
+    pub const CHALLENGE: u8 = 1;
+    /// out: enrolled u8 at 8, owner public key [32] at 12
+    pub const OWNER: u8 = 2;
+    /// in: public key [32] at 8. Only while no owner is enrolled.
+    pub const ENROLL: u8 = 3;
+    /// in: manifest [240] at 8, image length u32 at 248, SHA-512(manifest || image) [64] at 252,
+    /// owner signature [64] at 316. out: slot u8 at 8
+    pub const BEGIN: u8 = 4;
+    /// in: offset u32 at 8, length u32 at 12, data at 16 (at most STORE_CHUNK)
+    pub const WRITE: u8 = 5;
+    pub const COMMIT: u8 = 6;
+    /// in: identity [32] at 8, owner signature [64] at 40
+    pub const REMOVE: u8 = 7;
+    /// out: count u32 at 8, then per slot (248 bytes from 12): valid u8, 3 zero, image length
+    /// u32, manifest [240]
+    pub const LIST: u8 = 8;
+    /// in: slot u8 at 8, offset u32 at 12. out: length u32 at 16, data at 20
+    pub const READ: u8 = 9;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum StoreResult {
+    Ok = 0,
+    BadSignature = 1,
+    NotEnrolled = 2,
+    AlreadyEnrolled = 3,
+    /// System permissions, or a manifest that doesn't verify.
+    Refused = 4,
+    /// An older version than the one stored.
+    Rollback = 5,
+    NoSlot = 6,
+    BadInput = 7,
+    /// No write session, or out of order.
+    Sequence = 8,
+    /// The image written is not the one the owner signed.
+    HashMismatch = 9,
+    WriteError = 10,
+    NotFound = 11,
+    NoAnswer = 0xffff_ffff,
+}
+
+impl StoreResult {
+    pub fn from_u32(v: u32) -> Self {
+        use StoreResult::*;
+        [Ok, BadSignature, NotEnrolled, AlreadyEnrolled, Refused, Rollback, NoSlot, BadInput, Sequence, HashMismatch, WriteError, NotFound]
+            .into_iter()
+            .find(|r| *r as u32 == v)
+            .unwrap_or(NoAnswer)
+    }
+}
+
+pub const STORE_LIST_ENTRY: usize = 248;
+
+pub fn store_result(page: &[u8]) -> StoreResult { StoreResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap())) }
+
+pub fn store_request(page: &mut [u8], op: u8) {
+    let n = page.len().min(4096);
+    page[..n].fill(0);
+    page[0..4].copy_from_slice(&(StoreResult::NoAnswer as u32).to_le_bytes());
+    page[4] = op;
+}
+
+pub fn store_answer(page: &mut [u8], r: StoreResult) { page[0..4].copy_from_slice(&(r as u32).to_le_bytes()); }

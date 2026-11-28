@@ -38,6 +38,9 @@ pub fn keystore(sid: SID) -> ! {
     // PIDs the app manager registered at runtime (docs/hot-install.md)
     #[cfg(feature = "board-dabao")]
     let mut bao_runtime: Vec<u8> = Vec::new();
+    // apps the owner approved to start at boot (docs/app-store.md)
+    #[cfg(feature = "board-dabao")]
+    let mut app_store = super::appstore::AppStore::new(&mut rram);
     #[cfg(feature = "board-dabao")]
     let mut bao_keys = super::bao::KeyService::new(store.bao_master_secret(&mut rram), store.is_developer());
     #[cfg(feature = "board-dabao")]
@@ -300,6 +303,16 @@ pub fn keystore(sid: SID) -> ! {
                 }
             }
             #[cfg(feature = "board-dabao")]
+            Opcode::BaoStore => {
+                if let (Some(mem), Some(app_store)) = (msg.body.memory_message_mut(), app_store.as_mut()) {
+                    let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
+                    if page.len() >= 4096 {
+                        let owner = store.bao_owner_key();
+                        app_store.handle(page, &mut rram, owner, |rram, k| store.set_bao_owner_key(rram, k));
+                    }
+                }
+            }
+            #[cfg(feature = "board-dabao")]
             Opcode::BaoUnregisterApp => {
                 if let Some(scalar) = msg.body.scalar_message_mut() {
                     let pid = scalar.arg1;
@@ -355,7 +368,8 @@ pub fn keystore(sid: SID) -> ! {
             | Opcode::BaoSeal
             | Opcode::BaoUnseal
             | Opcode::BaoRegisterApp
-            | Opcode::BaoUnregisterApp => {}
+            | Opcode::BaoUnregisterApp
+            | Opcode::BaoStore => {}
             Opcode::InvalidCall => {
                 log::error!("Invalid call in keystore: {:?}", opcode);
             }
@@ -394,7 +408,7 @@ fn caller_allowed(
         return true;
     }
     // giving processes identities is for the app manager (a service) only, never an app
-    if matches!(opcode, Opcode::BaoRegisterApp | Opcode::BaoUnregisterApp) {
+    if matches!(opcode, Opcode::BaoRegisterApp | Opcode::BaoUnregisterApp | Opcode::BaoStore) {
         return false;
     }
     apps.iter().any(|(p, id)| {

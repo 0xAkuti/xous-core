@@ -67,6 +67,9 @@ pub enum Opcode {
     /// Services only: forget a runtime process's identity. Blocking scalar: arg1 = pid;
     /// reply arg1 = 0 (removed) or 1 (no such runtime app).
     BaoUnregisterApp = 8200,
+    /// Services only: the Bao app store (docs/app-store.md). Lent-mutable page, sub-op in byte 4
+    /// (`bao::store_op`).
+    BaoStore = 8201,
 
     /// Used to map unknown opcodes
     InvalidCall = 65535,

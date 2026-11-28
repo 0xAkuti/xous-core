@@ -135,7 +135,7 @@ pub fn unregister(apps: &mut Vec<(u8, Identity)>, runtime: &mut Vec<u8>, pid: u8
 }
 
 /// The manifest must describe the code the loader mapped and be signed by the key it names.
-fn check(m: &Manifest, loader_hash: &[u8; 64]) -> Result<(), &'static str> {
+pub(crate) fn check(m: &Manifest, loader_hash: &[u8; 64]) -> Result<(), &'static str> {
     if &m.code_hash != loader_hash {
         return Err("code hash does not match the loaded app");
     }

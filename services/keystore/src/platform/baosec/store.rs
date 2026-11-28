@@ -470,6 +470,25 @@ impl KeyStore {
     /// stays `Open`: once boot1 has sealed the RRAM controller, ACL writes from here fail
     /// (tried on the board: `WriteError`), so a Fw0-only ACL needs a boot1 provisioning step.
     #[cfg(feature = "board-dabao")]
+    /// The app store owner's ed25519 public key (app-key slot `OWNER_APP_KEY`), if enrolled.
+    pub fn bao_owner_key(&self) -> Option<[u8; 32]> {
+        use bao1x_api::{PartitionAccess, RwPerms, SlotIndex};
+        let index = keystore_api::bao::OWNER_APP_KEY + bao1x_api::common::APPLICATION.get_base();
+        let slot = SlotIndex::Data(index, PartitionAccess::Open, RwPerms::ReadWrite);
+        let v = self.slot_mgr.read(&slot).ok()?;
+        if v.iter().all(|&b| b == 0) || v.iter().all(|&b| b == 0xff) {
+            return None;
+        }
+        v.try_into().ok()
+    }
+
+    pub fn set_bao_owner_key(&self, rram: &mut Reram, key: &[u8; 32]) -> bool {
+        use bao1x_api::{PartitionAccess, RwPerms, SlotIndex};
+        let index = keystore_api::bao::OWNER_APP_KEY + bao1x_api::common::APPLICATION.get_base();
+        let slot = SlotIndex::Data(index, PartitionAccess::Open, RwPerms::ReadWrite);
+        self.slot_mgr.write(rram, &slot, key).is_ok() && self.bao_owner_key().as_ref() == Some(key)
+    }
+
     pub fn bao_master_secret(&self, rram: &mut Reram) -> Option<zeroize::Zeroizing<[u8; 32]>> {
         use bao1x_api::{PartitionAccess, RwPerms, SlotIndex};
 
