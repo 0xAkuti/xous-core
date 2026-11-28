@@ -308,10 +308,11 @@ pub fn keystore(sid: SID) -> ! {
     }
 }
 
-/// Services of the kernel image may use everything. Detached apps may read public state and use
-/// the Bao key service, which answers each caller for itself; everything else (wrap/unwrap
-/// oracles, the ephemeral key, raw app keys, flags, bootwait, counters, other apps'
-/// permissions) needs the `keystore-admin` permission in the app's verified manifest.
+/// Services of the kernel image may use everything. Detached apps may read public state
+/// (including other apps' permissions, which the signed bundle already publishes) and use the
+/// Bao key service, which answers each caller for itself; everything else (wrap/unwrap oracles,
+/// the ephemeral key, raw app keys, flags, bootwait, counters) needs the `keystore-admin`
+/// permission in the app's verified manifest.
 #[cfg(feature = "board-dabao")]
 fn caller_allowed(
     sender: Option<xous::PID>,
@@ -330,6 +331,7 @@ fn caller_allowed(
             | Opcode::BaoWhoAmI
             | Opcode::BaoX25519Public
             | Opcode::BaoX25519Agree
+            | Opcode::BaoPermissionsOf
     ) {
         return true;
     }

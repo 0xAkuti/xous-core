@@ -152,7 +152,7 @@ pub fn is_service_pid(pid: Option<u32>) -> bool { matches!(pid, Some(p) if p >= 
 pub const KEYSTORE_SERVER_NAME: &str = "_Keystore server_";
 pub const BAO_PERMISSIONS_OF_OPCODE: usize = 8195;
 
-/// Permission checks for services, by sender PID. Services always pass; an app passes if its
+/// Permission checks for servers, by sender PID. Services always pass; an app passes if its
 /// verified manifest grants the permission. Answers are cached per PID for the boot.
 #[cfg(feature = "std")]
 pub struct AppPermissions {
