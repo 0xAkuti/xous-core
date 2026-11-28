@@ -33,11 +33,14 @@ struct Listener {
 
 pub struct Router {
     keystore: Option<xous::CID>,
-    /// The key service's app table; fixed for the boot (boot PIDs are never reassigned).
-    apps: Option<Vec<(u8, Identity)>>,
+    /// The key service's app table with runtime flags. Boot entries never change (boot PIDs are
+    /// never reassigned); the app manager reloads it after loading or unloading an app.
+    apps: Option<Vec<(u8, Identity, bool)>>,
     listeners: Vec<Listener>,
     /// Requests delivered to an app and not yet answered: (seq, pid).
     outstanding: Vec<(u32, u8)>,
+    /// App manager upload in progress (manager.rs).
+    pub(crate) upload: Option<crate::manager::Upload>,
 }
 
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{:02x}", x)).collect() }
@@ -50,19 +53,19 @@ fn listener_index(listeners: &mut Vec<Listener>, pid: u8) -> usize {
 }
 
 impl Router {
-    pub fn new() -> Self { Router { keystore: None, apps: None, listeners: Vec::new(), outstanding: Vec::new() } }
+    pub fn new() -> Self { Router { keystore: None, apps: None, listeners: Vec::new(), outstanding: Vec::new(), upload: None } }
 
-    fn load_apps(&mut self) -> Option<&[(u8, Identity)]> {
+    fn keystore_conn(&mut self) -> Option<xous::CID> {
+        if self.keystore.is_none() {
+            let xns = xous_names::XousNames::new().ok()?;
+            self.keystore = xns.request_connection_blocking(bao1x_hal::board::KEYSTORE_SERVER_NAME).ok();
+        }
+        self.keystore
+    }
+
+    fn load_apps(&mut self) -> Option<&[(u8, Identity, bool)]> {
         if self.apps.is_none() {
-            let conn = match self.keystore {
-                Some(c) => c,
-                None => {
-                    let xns = xous_names::XousNames::new().ok()?;
-                    let c = xns.request_connection_blocking(bao1x_hal::board::KEYSTORE_SERVER_NAME).ok()?;
-                    self.keystore = Some(c);
-                    c
-                }
-            };
+            let conn = self.keystore_conn()?;
             let mem = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W).ok()?;
             let sent = xous::send_message(
                 conn,
@@ -73,7 +76,7 @@ impl Router {
                     xous::MemorySize::new(4096),
                 ),
             );
-            let table = keystore_api::bao::read_app_table(unsafe { mem.as_slice() });
+            let table = keystore_api::bao::read_app_table_ex(unsafe { mem.as_slice() });
             xous::unmap_memory(mem).ok();
             match (sent, table) {
                 (Ok(_), Some(t)) => {
@@ -89,10 +92,74 @@ impl Router {
         self.apps.as_deref()
     }
 
+    pub(crate) fn app_table_ex(&mut self) -> Option<&[(u8, Identity, bool)]> { self.load_apps() }
+
+    /// Read the key service's table again on next use (the manager changed it).
+    pub(crate) fn reload_apps(&mut self) { self.apps = None; }
+
+    /// Drops all router state for `pid`: a frame listen it is blocked in is handed back
+    /// (status `REFUSED`), queued and unanswered frames are forgotten.
+    pub(crate) fn forget(&mut self, pid: u8) {
+        if let Some(i) = self.listeners.iter().position(|l| l.pid == pid) {
+            let mut l = self.listeners.swap_remove(i);
+            if let Some(mut msg) = l.waiting.take() {
+                if let Some(mem) = msg.body.memory_message_mut() {
+                    page::write(unsafe { mem.buf.as_slice_mut() }, page::REFUSED, 0, &[]);
+                }
+            }
+        }
+        self.outstanding.retain(|(_, p)| *p != pid);
+    }
+
+    pub(crate) fn keystore_register(
+        &mut self,
+        pid: u8,
+        hash: &[u8; 64],
+        manifest: &[u8],
+    ) -> Result<[u8; 32], keystore_api::bao::RegisterResult> {
+        use keystore_api::bao::{RegisterOp, RegisterResult};
+        let conn = self.keystore_conn().ok_or(RegisterResult::NoAnswer)?;
+        let mut mem = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)
+            .map_err(|_| RegisterResult::NoAnswer)?;
+        RegisterOp::request(unsafe { mem.as_slice_mut() }, pid, hash, manifest);
+        let sent = xous::send_message(
+            conn,
+            xous::Message::new_lend_mut(
+                keystore_api::Opcode::BaoRegisterApp.to_usize().unwrap(),
+                mem,
+                None,
+                xous::MemorySize::new(4096),
+            ),
+        );
+        let (r, id) = RegisterOp::result(unsafe { mem.as_slice() });
+        xous::unmap_memory(mem).ok();
+        match (sent, r, id) {
+            (Ok(_), RegisterResult::Ok, Some(id)) => Ok(id.identity),
+            (Ok(_), r, _) => Err(r),
+            _ => Err(RegisterResult::NoAnswer),
+        }
+    }
+
+    pub(crate) fn keystore_unregister(&mut self, pid: u8) {
+        if let Some(conn) = self.keystore_conn() {
+            xous::send_message(
+                conn,
+                xous::Message::new_blocking_scalar(
+                    keystore_api::Opcode::BaoUnregisterApp.to_usize().unwrap(),
+                    pid as usize,
+                    0,
+                    0,
+                    0,
+                ),
+            )
+            .ok();
+        }
+    }
+
     /// Verified apps that may use frames.
     fn frame_app(&mut self, pid: u8) -> bool {
         self.load_apps().map_or(false, |apps| {
-            apps.iter().any(|(p, id)| {
+            apps.iter().any(|(p, id, _)| {
                 *p == pid && id.verified() && id.permissions & bao_manifest::perm::USB_FRAMES != 0
             })
         })
@@ -168,13 +235,13 @@ impl Router {
         let Some(apps) = self.load_apps() else { return Some(err_reply(req.seq, reason::NOT_READY)) };
         let matches: Vec<u8> = apps
             .iter()
-            .filter(|(_, id)| {
+            .filter(|(_, id, _)| {
                 id.verified()
                     && id.permissions & bao_manifest::perm::USB_FRAMES != 0
                     && id.app_id() == req.app_id
                     && req.identity_prefix.as_ref().map_or(true, |p| hex(&id.identity).starts_with(p.as_str()))
             })
-            .map(|(pid, _)| *pid)
+            .map(|(pid, _, _)| *pid)
             .collect();
         let pid = match matches.as_slice() {
             [] => return Some(err_reply(req.seq, reason::NO_APP)),
@@ -193,14 +260,18 @@ impl Router {
     }
 
     /// Requests to the router itself (target `-`). `apps`: the app table as text, one line
-    /// per detached app: `pid status app_id version perms identity dev_key` (hex prefixes).
+    /// per app: `pid status app_id version perms identity dev_key boot|runtime` (hex
+    /// prefixes). Bytes 0x10-0x13 first: the app manager (manager.rs).
     fn router_request(&mut self, req: &Request) -> Vec<u8> {
+        if matches!(req.payload.first(), Some(0x10..=0x13)) {
+            return ok_reply(req.seq, &self.manager_request(&req.payload));
+        }
         if req.payload != b"apps" {
             return err_reply(req.seq, reason::BAD_FRAME);
         }
         let Some(apps) = self.load_apps() else { return err_reply(req.seq, reason::NOT_READY) };
         let mut text = String::new();
-        for (pid, id) in apps {
+        for (pid, id, runtime) in apps {
             let status = match id.status {
                 STATUS_VERIFIED => "verified",
                 STATUS_NO_MANIFEST => "no-manifest",
@@ -210,14 +281,15 @@ impl Router {
             let app_id = if id.verified() { id.app_id() } else { "-" };
             writeln!(
                 text,
-                "{} {} {} {} {:#x} {} {}",
+                "{} {} {} {} {:#x} {} {} {}",
                 pid,
                 status,
                 app_id,
                 id.app_version,
                 id.permissions,
                 hex(&id.identity[..8]),
-                hex(&id.dev_pubkey[..8])
+                hex(&id.dev_pubkey[..8]),
+                if *runtime { "runtime" } else { "boot" }
             )
             .ok();
         }

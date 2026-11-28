@@ -1,0 +1,256 @@
+//! Bao app manager: loads and unloads apps while the device runs (Bao `docs/hot-install.md`).
+//! Security-critical. Lives in usb-bao1x because only services may create processes and the
+//! router already receives the host's frames.
+//!
+//! Requests to the router target `-` (binary; `apps` stays text):
+//!
+//! | Op | Request | Reply on ok (status 0 first) |
+//! | --- | --- | --- |
+//! | 0x10 begin | u32le image length | — |
+//! | 0x11 chunk | u32le offset (must follow the previous chunk), data | — |
+//! | 0x12 commit | the developer-signed manifest (240) | pid u8, identity (32) |
+//! | 0x13 unload | pid u8 | — |
+//!
+//! The image is the loader's form of the app (`"BAOI"`, entry, sections, data; host:
+//! `bao-sign-app image`). On commit the manager hashes it exactly as the boot loader hashes an
+//! app in the bundle, lays the sections out in one block, and starts the process at a
+//! trampoline that waits for a message. Only after the key service has accepted the manifest
+//! for that PID (signature, the hash computed here, no system permissions, identity not
+//! already running) does the manager send "go" and the app's own code start. So a reused PID
+//! never runs a single instruction with the previous app's identity.
+//!
+//! Who may load: anyone who can open the frames interface (the host tool asks the owner).
+//! Runtime apps can only get `keys`, `usb-frames`, `user-presence`.
+
+use crate::router::Router;
+
+pub const OP_BEGIN: u8 = 0x10;
+pub const OP_CHUNK: u8 = 0x11;
+pub const OP_COMMIT: u8 = 0x12;
+pub const OP_UNLOAD: u8 = 0x13;
+
+pub const ST_OK: u8 = 0;
+pub const ST_BAD_REQUEST: u8 = 1;
+pub const ST_TOO_LARGE: u8 = 2;
+pub const ST_BAD_IMAGE: u8 = 3;
+pub const ST_REFUSED: u8 = 4;
+pub const ST_NO_MEMORY: u8 = 5;
+pub const ST_NOT_RUNTIME: u8 = 6;
+
+const MAX_IMAGE: usize = 256 * 1024;
+const MAX_SPAN: usize = 512 * 1024;
+const MAX_SECTIONS: usize = 32;
+const PAGE: usize = 4096;
+/// User code must stay below the stack and the kernel's fixed regions.
+const MAX_VIRT: u32 = 0x4000_0000;
+/// Kernel `PlatformCallAbi::KillProcess` (kernel/src/platform/bao1x/mod.rs).
+const PLATFORM_KILL_PROCESS: usize = 0x100;
+const SYSCALL_RECEIVE_MESSAGE: u32 = 15;
+
+pub struct Upload {
+    total: usize,
+    buf: Vec<u8>,
+}
+
+impl Upload {
+    fn drop_secretly(mut self) { self.buf.fill(0); }
+}
+
+/// (entry point, sections, data) of a runtime image.
+fn parse_image(img: &[u8]) -> Option<(u32, Vec<(u32, u32)>, &[u8])> {
+    let word = |i: usize| img.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    if img.get(..4)? != b"BAOI" {
+        return None;
+    }
+    let (entry, n) = (word(4)?, word(8)? as usize);
+    if n == 0 || n > MAX_SECTIONS {
+        return None;
+    }
+    let sections: Vec<(u32, u32)> = (0..n).map(|k| Some((word(12 + 8 * k)?, word(16 + 8 * k)?))).collect::<Option<_>>()?;
+    let data = img.get(12 + 8 * n..)?;
+    if bao_manifest::data_len(sections.iter().copied()) != data.len() {
+        return None;
+    }
+    // strictly increasing, non-overlapping, below MAX_VIRT (as the boot loader requires)
+    let mut end = 0u32;
+    for &(virt, sf) in &sections {
+        let len = sf & 0x00ff_ffff;
+        if virt < end || virt < PAGE as u32 || virt.checked_add(len)? > MAX_VIRT {
+            return None;
+        }
+        end = virt + len;
+    }
+    Some((entry, sections, data))
+}
+
+fn i_type(imm: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
+    ((imm as u32 & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
+}
+
+/// RV32 code that moves the server id (a0-a3, from the kernel) into ReceiveMessage's arguments,
+/// waits for one message, then jumps to `entry`.
+fn trampoline(entry: u32) -> [u32; 9] {
+    let (a0, a1, a2, a3, a4, t0) = (10, 11, 12, 13, 14, 5);
+    let addi = |rd, rs1, imm| i_type(imm, rs1, 0, rd, 0x13);
+    let hi = entry.wrapping_add(0x800) & 0xffff_f000;
+    let lo = entry.wrapping_sub(hi) as i32;
+    [
+        addi(a4, a3, 0),
+        addi(a3, a2, 0),
+        addi(a2, a1, 0),
+        addi(a1, a0, 0),
+        addi(a0, 0, SYSCALL_RECEIVE_MESSAGE as i32),
+        0x0000_0073, // ecall
+        hi | (t0 << 7) | 0x37, // lui t0, hi
+        addi(t0, t0, lo),
+        i_type(0, t0, 0, 0, 0x67), // jalr x0, 0(t0)
+    ]
+}
+
+fn status(s: u8) -> Vec<u8> { vec![s] }
+
+impl Router {
+    /// A manager request (router target `-`, first byte 0x10..=0x13).
+    pub fn manager_request(&mut self, p: &[u8]) -> Vec<u8> {
+        match p.first() {
+            Some(&OP_BEGIN) if p.len() == 5 => {
+                let total = u32::from_le_bytes(p[1..5].try_into().unwrap()) as usize;
+                if total > MAX_IMAGE {
+                    return status(ST_TOO_LARGE);
+                }
+                if let Some(old) = self.upload.take() {
+                    old.drop_secretly();
+                }
+                let mut buf = Vec::new();
+                if buf.try_reserve_exact(total).is_err() {
+                    return status(ST_NO_MEMORY);
+                }
+                self.upload = Some(Upload { total, buf });
+                status(ST_OK)
+            }
+            Some(&OP_CHUNK) if p.len() > 5 => {
+                let off = u32::from_le_bytes(p[1..5].try_into().unwrap()) as usize;
+                let Some(up) = self.upload.as_mut() else { return status(ST_BAD_REQUEST) };
+                if off != up.buf.len() || off + p.len() - 5 > up.total {
+                    return status(ST_BAD_REQUEST);
+                }
+                up.buf.extend_from_slice(&p[5..]);
+                status(ST_OK)
+            }
+            Some(&OP_COMMIT) if p.len() == 1 + 240 => match self.commit(&p[1..]) {
+                Ok((pid, identity)) => [&[ST_OK, pid][..], &identity].concat(),
+                Err(s) => status(s),
+            },
+            Some(&OP_UNLOAD) if p.len() == 2 => status(self.unload(p[1])),
+            _ => status(ST_BAD_REQUEST),
+        }
+    }
+
+    fn commit(&mut self, manifest: &[u8]) -> Result<(u8, [u8; 32]), u8> {
+        let up = self.upload.take().ok_or(ST_BAD_REQUEST)?;
+        if up.buf.len() != up.total {
+            up.drop_secretly();
+            return Err(ST_BAD_REQUEST);
+        }
+        let Some((entry, sections, data)) = parse_image(&up.buf) else {
+            up.drop_secretly();
+            return Err(ST_BAD_IMAGE);
+        };
+        let hash = bao_manifest::code_hash::<sha2::Sha512>(entry, sections.iter().copied(), data);
+        // cheap checks first; the key service checks again, with the signature
+        let m = bao_manifest::Manifest::parse(manifest).map_err(|_| ST_BAD_IMAGE)?;
+        if m.code_hash != hash {
+            log::warn!("manager: manifest is for other code");
+            return Err(ST_BAD_IMAGE);
+        }
+        if m.permissions & 0xFF00 != 0 {
+            log::warn!("manager: runtime apps can't have system permissions");
+            return Err(ST_REFUSED);
+        }
+
+        // one block from the first section's page to the last section's end, then a page
+        // with the trampoline
+        let lo = sections[0].0 as usize & !(PAGE - 1);
+        let (lv, lsf) = *sections.last().unwrap();
+        let hi = (lv as usize + (lsf & 0x00ff_ffff) as usize + PAGE - 1) & !(PAGE - 1);
+        let span = hi - lo + PAGE;
+        if span > MAX_SPAN {
+            return Err(ST_TOO_LARGE);
+        }
+        let mut mem = xous::map_memory(None, None, span, xous::MemoryFlags::R | xous::MemoryFlags::W | xous::MemoryFlags::X)
+            .map_err(|_| ST_NO_MEMORY)?;
+        {
+            let flat: &mut [u8] = unsafe { mem.as_slice_mut() };
+            flat.fill(0);
+            let mut off = 0;
+            for &(virt, sf) in &sections {
+                let len = (sf & 0x00ff_ffff) as usize;
+                if sf & bao_manifest::SECTION_NOCOPY == 0 {
+                    let at = virt as usize - lo;
+                    flat[at..at + len].copy_from_slice(&data[off..off + len]);
+                    off += len;
+                }
+            }
+            for (i, w) in trampoline(entry).iter().enumerate() {
+                flat[hi - lo + 4 * i..hi - lo + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        up.drop_secretly();
+
+        let init = xous::ProcessInit {
+            stack: unsafe { xous::MemoryRange::new(0x8000_0000 - 131072, 131072).unwrap() },
+            text: mem,
+            text_destination: xous::MemoryAddress::new(lo).unwrap(),
+            start: xous::MemoryAddress::new(hi).unwrap(),
+        };
+        let (pid, cid) = match xous::rsyscall(xous::SysCall::CreateProcess(init)) {
+            Ok(xous::Result::NewProcess(s)) => {
+                // fields are private; the array form is (pid, connection, ..)
+                let w: [usize; 7] = (&s).into();
+                (w[0] as u8, w[1] as xous::CID)
+            }
+            other => {
+                log::warn!("manager: CreateProcess failed: {:?}", other);
+                xous::unmap_memory(mem).ok();
+                return Err(ST_NO_MEMORY);
+            }
+        };
+        // the process waits in the trampoline: give it its identity before it runs
+        let identity = match self.keystore_register(pid, &hash, manifest) {
+            Ok(id) => id,
+            Err(why) => {
+                log::warn!("manager: key service refused PID {}: {:?}", pid, why);
+                kill(pid);
+                return Err(ST_REFUSED);
+            }
+        };
+        if xous::send_message(cid, xous::Message::new_scalar(0, 0, 0, 0, 0)).is_err() {
+            log::warn!("manager: PID {} didn't take the start message", pid);
+        }
+        unsafe { xous::disconnect(cid).ok() };
+        self.reload_apps();
+        log::info!("manager: loaded PID {}", pid);
+        Ok((pid, identity))
+    }
+
+    fn unload(&mut self, pid: u8) -> u8 {
+        let runtime = self.app_table_ex().map_or(false, |t| t.iter().any(|(p, _, rt)| *p == pid && *rt));
+        if !runtime {
+            return ST_NOT_RUNTIME;
+        }
+        // hand back a frame listen it may be blocked in, then end it
+        self.forget(pid);
+        let killed = kill(pid);
+        self.keystore_unregister(pid);
+        self.reload_apps();
+        log::info!("manager: unloaded PID {} (kill {})", pid, if killed { "ok" } else { "failed: already gone?" });
+        ST_OK
+    }
+}
+
+fn kill(pid: u8) -> bool {
+    matches!(
+        xous::rsyscall(xous::SysCall::PlatformSpecific(PLATFORM_KILL_PROCESS, pid as usize, 0, 0, 0, 0, 0)),
+        Ok(xous::Result::Ok)
+    )
+}

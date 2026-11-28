@@ -9,6 +9,8 @@ mod mappings;
 mod bao_hid;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod router;
+#[cfg(all(target_os = "xous", feature = "board-dabao"))]
+mod manager;
 
 #[derive(num_derive::FromPrimitive, num_derive::ToPrimitive, Debug)]
 #[cfg(target_os = "xous")]

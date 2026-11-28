@@ -7497,6 +7497,7 @@ dependencies = [
  "num-traits",
  "packed_struct",
  "rkyv 0.8.8",
+ "sha2 0.10.8",
  "usb-device",
  "usbd-serial 0.1.1 (git+https://github.com/betrusted-io/usbd-serial.git?branch=v0.1.1-betrusted)",
  "utralib 0.1.27",
