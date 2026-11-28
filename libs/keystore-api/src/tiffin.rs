@@ -387,6 +387,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn owner_message_layout() {
+        let m = owner_message(7, &[1; 32], &[2; 64]);
+        let d = OWNER_DOMAIN.len();
+        assert_eq!(&m[..d], OWNER_DOMAIN);
+        assert_eq!((m[d], &m[d + 1..d + 33], &m[d + 33..]), (7, &[1u8; 32][..], &[2u8; 64][..]));
+    }
+
+    #[test]
     fn parses_loader_table() {
         let mut hex = String::new();
         for (pid, b) in [(8u8, 0x11u8), (9, 0x22)] {
@@ -481,14 +489,18 @@ pub const OWNER_DOMAIN: &[u8] = b"tiffin.owner.v1\0";
 pub const OWNER_OP_PERSIST: u8 = 1; // hash = SHA-512(manifest || image)
 pub const OWNER_OP_REMOVE: u8 = 2; // hash = SHA-512(identity)
 
-pub fn owner_message(op: u8, challenge: &[u8; 32], hash: &[u8; 64]) -> [u8; 13 + 1 + 32 + 64] {
-    let mut m = [0u8; 13 + 1 + 32 + 64];
-    m[..13].copy_from_slice(OWNER_DOMAIN);
-    m[13] = op;
-    m[14..46].copy_from_slice(challenge);
-    m[46..].copy_from_slice(hash);
+pub fn owner_message(op: u8, challenge: &[u8; 32], hash: &[u8; 64]) -> [u8; OWNER_MESSAGE_LEN] {
+    const D: usize = OWNER_DOMAIN.len();
+    let mut m = [0u8; OWNER_MESSAGE_LEN];
+    m[..D].copy_from_slice(OWNER_DOMAIN);
+    m[D] = op;
+    m[D + 1..D + 33].copy_from_slice(challenge);
+    m[D + 33..].copy_from_slice(hash);
     m
 }
+
+/// Length of [`owner_message`]: domain, op, challenge, hash.
+pub const OWNER_MESSAGE_LEN: usize = OWNER_DOMAIN.len() + 1 + 32 + 64;
 
 /// `TiffinStore` sub-operations (byte 4 of the page). Services only (the app manager).
 pub mod store_op {
