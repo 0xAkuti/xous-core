@@ -139,6 +139,7 @@ members = [
   "apps-dabao/bao-probe",
   "apps-dabao/bao-age",
   "libs/bao-age-api",
+  "libs/bao-frames",
   "services/swaptest1",
   "services/swaptest2",
   "apps-dabao/bio-stream",
