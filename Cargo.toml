@@ -138,6 +138,7 @@ members = [
   "apps-dabao/dabao-console",
   "apps-dabao/bao-probe",
   "apps-dabao/bao-age",
+  "apps-dabao/bao-totp",
   "libs/bao-age-api",
   "libs/bao-frames",
   "libs/bao-otp",

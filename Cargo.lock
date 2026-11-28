@@ -433,6 +433,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bao-otp"
+version = "0.1.0"
+dependencies = [
+ "hmac 0.12.1",
+ "sha1",
+ "sha2 0.10.8",
+ "zeroize",
+]
+
+[[package]]
 name = "bao-probe"
 version = "0.1.0"
 dependencies = [
@@ -450,6 +460,21 @@ dependencies = [
  "xous-api-names",
  "xous-api-susres 0.9.69",
  "xous-api-ticktimer",
+]
+
+[[package]]
+name = "bao-totp"
+version = "0.1.0"
+dependencies = [
+ "bao-otp",
+ "keystore",
+ "keystore-api",
+ "log",
+ "usb-bao1x",
+ "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
+ "xous-api-log",
+ "xous-api-names",
+ "zeroize",
 ]
 
 [[package]]
