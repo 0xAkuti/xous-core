@@ -153,7 +153,8 @@ pub const KEYSTORE_SERVER_NAME: &str = "_Keystore server_";
 pub const BAO_PERMISSIONS_OF_OPCODE: usize = 8195;
 
 /// Permission checks for servers, by sender PID. Services always pass; an app passes if its
-/// verified manifest grants the permission. Answers are cached per PID for the boot.
+/// verified manifest grants the permission. Answers for boot apps are cached for the boot
+/// (their PIDs are never reused); runtime apps are asked every time.
 #[cfg(feature = "std")]
 pub struct AppPermissions {
     conn: Option<xous::CID>,
@@ -193,9 +194,12 @@ impl AppPermissions {
             conn,
             xous::Message::new_blocking_scalar(BAO_PERMISSIONS_OF_OPCODE, pid as usize, 0, 0, 0),
         ) {
-            Ok(xous::Result::Scalar5(_, status, perms, _, _)) => {
+            Ok(xous::Result::Scalar5(_, status, perms, runtime, _)) => {
                 let perms = if status == 1 { perms as u32 } else { 0 };
-                self.cache.push((pid, perms));
+                // a runtime app's PID can be reused by the next app the manager loads
+                if runtime == 0 {
+                    self.cache.push((pid, perms));
+                }
                 perms
             }
             // no answer: refuse now, but ask again next time
