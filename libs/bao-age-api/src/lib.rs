@@ -1,4 +1,4 @@
-//! Frame protocol of the Bao age app (`apps-dabao/bao-age`, Bao `docs/age.md`).
+//! Frame protocol of the Bao age app (bao-apps `apps/age`, Bao `docs/age.md`).
 //!
 //! The app holds an age X25519 identity in the key service (purpose [`PURPOSE`]) and unwraps
 //! X25519 recipient stanzas on the device: the host gets the 16-byte file key, never the
