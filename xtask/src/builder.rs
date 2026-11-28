@@ -1636,7 +1636,7 @@ impl Builder {
                     .map(|(_, v)| v.trim().to_string())
                     .ok_or_else(|| format!("{}: missing `{}`", desc_path.display(), k).into())
             };
-            let manifest = out_dir.join(format!("{}.tiffinapp", name));
+            let manifest = out_dir.join(format!("{}.tfnapp", name));
             let status = cargo(&self.cargo_configs)
                 .current_dir(project_root())
                 .args(["run", "--package", "xous-tools", "--features", "bao1x", "--bin", "tiffin-sign-app", "--"])
