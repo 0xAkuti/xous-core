@@ -25,7 +25,7 @@ pub fn load_identities() -> Vec<(u8, Identity)> {
     };
     let mut ids: Vec<(u8, Identity)> = table
         .iter()
-        .map(|(pid, hash)| (*pid, Identity::new(STATUS_NO_MANIFEST, 0, 0, [0; 32], *hash, b"")))
+        .map(|(pid, hash)| (*pid, Identity::new(STATUS_NO_MANIFEST, 0, 0, [0; 32], *hash, [0; 32], b"")))
         .collect();
 
     let page = match xous::map_memory(xous::MemoryAddress::new(APPS_HEADER), None, PAGE, xous::MemoryFlags::R)
@@ -73,11 +73,12 @@ pub fn load_identities() -> Vec<(u8, Identity)> {
                 m.permissions,
                 m.identity::<sha2::Sha512>(),
                 id.code_hash,
+                m.dev_pubkey,
                 m.app_id(),
             ),
             Err(why) => {
                 log::warn!("PID {}: manifest rejected ({}); no identity", pid, why);
-                Identity::new(STATUS_BAD_MANIFEST, 0, 0, [0; 32], id.code_hash, b"")
+                Identity::new(STATUS_BAD_MANIFEST, 0, 0, [0; 32], id.code_hash, [0; 32], b"")
             }
         };
     }

@@ -10,16 +10,18 @@ pub const STATUS_BAD_MANIFEST: u8 = 3;
 pub const ID_LEN: usize = 32;
 pub const MAX_APP_ID: usize = 64;
 /// Bytes used in the `BaoWhoAmI` page.
-pub const IDENTITY_LEN: usize = 172;
+pub const IDENTITY_LEN: usize = 204;
 
 /// One process's app identity.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Identity {
     pub status: u8,
     pub app_version: u32,
     pub permissions: u32,
     pub identity: [u8; ID_LEN],
     pub code_hash: [u8; 64],
+    /// The developer key that signed the manifest (all zero without a verified manifest).
+    pub dev_pubkey: [u8; 32],
     app_id_len: u8,
     app_id: [u8; MAX_APP_ID],
 }
@@ -32,6 +34,7 @@ impl Identity {
             permissions: 0,
             identity: [0; ID_LEN],
             code_hash: [0; 64],
+            dev_pubkey: [0; 32],
             app_id_len: 0,
             app_id: [0; MAX_APP_ID],
         }
@@ -44,7 +47,7 @@ impl Identity {
     pub fn verified(&self) -> bool { self.status == STATUS_VERIFIED }
 
     /// Layout: status, app_id_len, 2 zero bytes, app_version, permissions, identity[32],
-    /// code_hash[64], app_id[64].
+    /// code_hash[64], app_id[64], dev_pubkey[32].
     pub fn write(&self, b: &mut [u8]) {
         b[..IDENTITY_LEN].fill(0);
         b[0] = self.status;
@@ -54,6 +57,7 @@ impl Identity {
         b[12..44].copy_from_slice(&self.identity);
         b[44..108].copy_from_slice(&self.code_hash);
         b[108..172].copy_from_slice(&self.app_id);
+        b[172..204].copy_from_slice(&self.dev_pubkey);
     }
 
     pub fn read(b: &[u8]) -> Option<Self> {
@@ -68,6 +72,7 @@ impl Identity {
         id.identity.copy_from_slice(&b[12..44]);
         id.code_hash.copy_from_slice(&b[44..108]);
         id.app_id.copy_from_slice(&b[108..172]);
+        id.dev_pubkey.copy_from_slice(&b[172..204]);
         Some(id)
     }
 }
@@ -182,18 +187,55 @@ pub fn parse_table(hex: &str) -> Option<Vec<(u8, [u8; 64])>> {
 
 impl Identity {
     /// An identity record for a verified manifest.
-    pub fn new(status: u8, app_version: u32, permissions: u32, identity: [u8; ID_LEN], code_hash: [u8; 64], app_id: &[u8]) -> Self {
+    pub fn new(
+        status: u8,
+        app_version: u32,
+        permissions: u32,
+        identity: [u8; ID_LEN],
+        code_hash: [u8; 64],
+        dev_pubkey: [u8; 32],
+        app_id: &[u8],
+    ) -> Self {
         let mut id = Identity::unknown();
         id.status = status;
         id.app_version = app_version;
         id.permissions = permissions;
         id.identity = identity;
         id.code_hash = code_hash;
+        id.dev_pubkey = dev_pubkey;
         let n = app_id.len().min(MAX_APP_ID);
         id.app_id_len = n as u8;
         id.app_id[..n].copy_from_slice(&app_id[..n]);
         id
     }
+}
+
+/// `BaoListApps` page: u32le count, then per detached app (image order) `pid u8`, 3 zero
+/// bytes, and its `Identity` layout. Public: the signed bundle holds the same facts.
+pub const APP_ENTRY_LEN: usize = 4 + IDENTITY_LEN;
+pub const MAX_LISTED_APPS: usize = 16;
+
+pub fn write_app_table(page: &mut [u8], apps: &[(u8, Identity)]) {
+    let n = apps.len().min(MAX_LISTED_APPS).min((page.len() - 4) / APP_ENTRY_LEN);
+    page[..4].copy_from_slice(&(n as u32).to_le_bytes());
+    for (i, (pid, id)) in apps.iter().take(n).enumerate() {
+        let e = &mut page[4 + i * APP_ENTRY_LEN..4 + (i + 1) * APP_ENTRY_LEN];
+        e[..4].copy_from_slice(&[*pid, 0, 0, 0]);
+        id.write(&mut e[4..]);
+    }
+}
+
+pub fn read_app_table(page: &[u8]) -> Option<Vec<(u8, Identity)>> {
+    let n = u32::from_le_bytes(page.get(..4)?.try_into().ok()?) as usize;
+    if n > MAX_LISTED_APPS || 4 + n * APP_ENTRY_LEN > page.len() {
+        return None;
+    }
+    (0..n)
+        .map(|i| {
+            let e = &page[4 + i * APP_ENTRY_LEN..4 + (i + 1) * APP_ENTRY_LEN];
+            Identity::read(&e[4..]).map(|id| (e[0], id))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -232,10 +274,22 @@ mod tests {
 
     #[test]
     fn identity_page_round_trip() {
-        let id = Identity::new(STATUS_VERIFIED, 1, 1, [0xaa; 32], [0xbb; 64], b"org.bao.probe");
+        let id = Identity::new(STATUS_VERIFIED, 1, 1, [0xaa; 32], [0xbb; 64], [0xcc; 32], b"org.bao.probe");
         let mut page = [0u8; 4096];
         id.write(&mut page);
         let back = Identity::read(&page).unwrap();
         assert!(back == id && back.app_id() == "org.bao.probe" && back.verified());
+        assert_eq!(back.dev_pubkey, [0xcc; 32]);
+    }
+
+    #[test]
+    fn app_table_round_trip() {
+        let a = Identity::new(STATUS_VERIFIED, 2, 3, [1; 32], [2; 64], [3; 32], b"org.bao.age");
+        let b = Identity::new(STATUS_NO_MANIFEST, 0, 0, [0; 32], [4; 64], [0; 32], b"");
+        let mut page = [0u8; 4096];
+        write_app_table(&mut page, &[(8, a.clone()), (9, b.clone())]);
+        assert_eq!(read_app_table(&page).unwrap(), vec![(8, a), (9, b)]);
+        page[..4].copy_from_slice(&100u32.to_le_bytes());
+        assert!(read_app_table(&page).is_none());
     }
 }

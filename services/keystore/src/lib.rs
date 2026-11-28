@@ -429,6 +429,24 @@ impl Keystore {
         }
     }
 
+    /// Every detached app's identity, in image order (Bao key service; public).
+    pub fn bao_list_apps(&self) -> Result<Vec<(u8, keystore_api::bao::Identity)>, xous::Error> {
+        let page = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)?;
+        let sent = xous::send_message(
+            self.conn,
+            xous::Message::new_lend_mut(
+                Opcode::BaoListApps.to_usize().unwrap(),
+                page,
+                None,
+                xous::MemorySize::new(4096),
+            ),
+        );
+        let table = keystore_api::bao::read_app_table(unsafe { page.as_slice() });
+        xous::unmap_memory(page).ok();
+        sent?;
+        table.ok_or(xous::Error::InternalError)
+    }
+
     /// Public half of this app's X25519 key for `purpose` (Bao key service).
     pub fn bao_x25519_public(&self, purpose: &str) -> Result<[u8; 32], keystore_api::bao::KeyResult> {
         self.bao_key_op(Opcode::BaoX25519Public, purpose, &[0; 32])

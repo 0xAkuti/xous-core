@@ -299,8 +299,19 @@ pub fn keystore(sid: SID) -> ! {
                     scalar.arg2 = if status == keystore_api::bao::STATUS_VERIFIED as usize { perms } else { 0 };
                 }
             }
+            #[cfg(feature = "board-dabao")]
+            Opcode::BaoListApps => {
+                if let Some(mem) = msg.body.memory_message_mut() {
+                    let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
+                    keystore_api::bao::write_app_table(page, &bao_apps);
+                }
+            }
             #[cfg(not(feature = "board-dabao"))]
-            Opcode::BaoWhoAmI | Opcode::BaoX25519Public | Opcode::BaoX25519Agree | Opcode::BaoPermissionsOf => {}
+            Opcode::BaoWhoAmI
+            | Opcode::BaoX25519Public
+            | Opcode::BaoX25519Agree
+            | Opcode::BaoPermissionsOf
+            | Opcode::BaoListApps => {}
             Opcode::InvalidCall => {
                 log::error!("Invalid call in keystore: {:?}", opcode);
             }
@@ -332,6 +343,7 @@ fn caller_allowed(
             | Opcode::BaoX25519Public
             | Opcode::BaoX25519Agree
             | Opcode::BaoPermissionsOf
+            | Opcode::BaoListApps
     ) {
         return true;
     }

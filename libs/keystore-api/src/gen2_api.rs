@@ -50,9 +50,11 @@ pub enum Opcode {
     /// X25519 agreement between the caller's key for a purpose and a peer public key; returns
     /// the shared secret, never the private key. Lent-mutable page, `bao::KeyOp`.
     BaoX25519Agree = 8194,
-    /// For services: the verified permissions of a PID. Blocking scalar: arg1 = pid; reply
+    /// The verified permissions of a PID (public). Blocking scalar: arg1 = pid; reply
     /// arg1 = identity status, arg2 = permission bits. (Duplicated in bao1x-hal `board/dabao.rs`.)
     BaoPermissionsOf = 8195,
+    /// Every detached app's identity (public). Lent-mutable page, `bao::write_app_table`.
+    BaoListApps = 8196,
 
     /// Used to map unknown opcodes
     InvalidCall = 65535,
