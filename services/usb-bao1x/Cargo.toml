@@ -8,6 +8,8 @@ unused_dependencies = "allow"
 
 [dependencies]
 bao-manifest = { path = "../../libs/bao-manifest" }
+bao-frames = { path = "../../libs/bao-frames" }
+keystore-api = { path = "../../libs/keystore-api", features = ["gen2"] }
 utralib = { version = "0.1.27", optional = true, default-features = false }
 xous-names = { package = "xous-api-names", version = "0.9.73" }
 ticktimer = { package = "xous-api-ticktimer", version = "0.9.72" }

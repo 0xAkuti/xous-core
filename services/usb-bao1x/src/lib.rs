@@ -13,6 +13,20 @@ pub use xous_usb_hid::device::fido::RawFidoReport;
 pub use xous_usb_hid::device::keyboard::KeyboardLedsReport;
 pub use xous_usb_hid::page::Keyboard as UsbKeyCode;
 
+/// A frame from the host (Bao USB router).
+pub struct Frame {
+    pub seq: String,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FrameError {
+    /// The caller has no `usb-frames` permission (or the router is not in this build).
+    Refused,
+    /// The caller is already waiting for a frame.
+    Busy,
+}
+
 // TODO: this object is misnamed, it also includes a serial handler
 #[derive(Debug)]
 pub struct UsbHid {
@@ -416,6 +430,56 @@ impl UsbHid {
     }
 
     pub fn cid(&self) -> xous::CID { self.conn }
+
+    /// Bao USB router: waits for the next frame the host sends to this app. Needs
+    /// `usb-frames` in the app's verified manifest. Answer it with [`Self::frame_reply`]
+    /// before listening again.
+    pub fn frame_listen(&self) -> Result<Frame, FrameError> {
+        use bao_frames::page;
+        let mut mem = xous::map_memory(None, None, page::LEN, xous::MemoryFlags::R | xous::MemoryFlags::W)
+            .map_err(|_| FrameError::Refused)?;
+        let p = unsafe { mem.as_slice_mut::<u8>() };
+        page::write(p, page::REFUSED, "", &[]);
+        let sent = send_message(
+            self.conn,
+            Message::new_lend_mut(
+                Opcode::FrameListen.to_usize().unwrap(),
+                mem,
+                None,
+                xous::MemorySize::new(page::LEN),
+            ),
+        );
+        let p = unsafe { mem.as_slice_mut::<u8>() };
+        let r = match (sent, page::read(p)) {
+            (Ok(_), Some((page::FRAME, seq, payload))) => {
+                Ok(Frame { seq: String::from(seq), payload: payload.to_vec() })
+            }
+            (Ok(_), Some((page::BUSY, _, _))) => Err(FrameError::Busy),
+            _ => Err(FrameError::Refused),
+        };
+        // frames can carry secrets from the host
+        p[..page::PAYLOAD + bao_frames::MAX_PAYLOAD].fill(0);
+        xous::unmap_memory(mem).ok();
+        r
+    }
+
+    /// Bao USB router: answers frame `seq`. `ok = false` sends the host `err app`.
+    pub fn frame_reply(&self, seq: &str, ok: bool, payload: &[u8]) -> Result<(), xous::Error> {
+        use bao_frames::page;
+        if payload.len() > bao_frames::MAX_PAYLOAD {
+            return Err(xous::Error::OutOfMemory);
+        }
+        let mut mem = xous::map_memory(None, None, page::LEN, xous::MemoryFlags::R | xous::MemoryFlags::W)?;
+        let p = unsafe { mem.as_slice_mut::<u8>() };
+        page::write(p, if ok { page::REPLY_OK } else { page::REPLY_ERR }, seq, payload);
+        let sent = send_message(
+            self.conn,
+            Message::new_lend(Opcode::FrameReply.to_usize().unwrap(), mem, None, xous::MemorySize::new(page::LEN)),
+        );
+        unsafe { mem.as_slice_mut::<u8>()[..page::PAYLOAD + payload.len()].fill(0) };
+        xous::unmap_memory(mem).ok();
+        sent.map(|_| ())
+    }
 
     pub fn set_key_map(&self, map: KeyMap) {
         send_message(

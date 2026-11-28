@@ -68,6 +68,12 @@ pub enum Opcode {
     /// not wait for the host to receive the data.
     SerialSendDataBlocking = 520,
 
+    /// Bao USB router (dabao): wait for the next frame from the host. Lend-mutable page,
+    /// `bao_frames::page`; needs `usb-frames` in the app's verified manifest.
+    FrameListen = 1280,
+    /// Bao USB router: answer the frame last received. Lend, `bao_frames::page`.
+    FrameReply = 1281,
+
     /// Interrupt-context USB stack messages
     IrqFidoRx = 768,
     IrqSerialRx = 769,
