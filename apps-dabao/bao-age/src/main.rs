@@ -5,11 +5,10 @@
 //! the shared secret, derives age's wrap key and opens the stanza here, so the host only ever
 //! gets the 16-byte file key.
 //!
-//! Callers: until the USB router exists the host reaches this app through dabao-console, so
-//! only services and apps whose manifest grants `host-console` may call it. Any other app
-//! would otherwise have a decryption oracle for the owner's files.
+//! The app is not a Xous server: its only input is frames from the host through the USB
+//! router (`usb-frames`), so no other app can use it as a decryption oracle.
 
-use bao_age_api::{Page, Status, OP_RECIPIENT, OP_UNWRAP, PAGE, PURPOSE, SERVER_NAME};
+use bao_age_api::{PURPOSE, Request, Status};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use keystore_api::bao::KeyResult;
@@ -17,10 +16,6 @@ use zeroize::Zeroize;
 
 /// age v1 X25519 recipient type (age spec, "X25519 recipient stanza").
 const X25519_INFO: &[u8] = b"age-encryption.org/v1/X25519";
-
-fn may_call(perms: &mut bao1x_hal::board::AppPermissions, sender: Option<xous::PID>) -> bool {
-    perms.allows(sender.map(|p| p.get() as u32), bao_manifest::perm::HOST_CONSOLE)
-}
 
 /// age's X25519 unwrap with the shared secret computed by the key service.
 fn unwrap(ks: &keystore::Keystore, recipient: &[u8; 32], share: &[u8; 32], body: &[u8; 32]) -> Result<[u8; 16], Status> {
@@ -55,57 +50,58 @@ fn unwrap(ks: &keystore::Keystore, recipient: &[u8; 32], share: &[u8; 32], body:
     }
 }
 
+/// Answers one request: status byte, then the data.
+fn handle(ks: &keystore::Keystore, payload: &[u8]) -> Vec<u8> {
+    let recipient = match ks.bao_x25519_public(PURPOSE) {
+        Ok(r) => r,
+        Err(e) => {
+            log::warn!("bao-age: no age key from the key service: {:?}", e);
+            return vec![Status::NoKey as u8];
+        }
+    };
+    match Request::parse(payload) {
+        // with this app's identity, so the host can pin it in USB router targets
+        Some(Request::Recipient) => match ks.bao_whoami() {
+            Ok(id) if id.verified() => [&[Status::Ok as u8][..], &recipient, &id.identity].concat(),
+            _ => vec![Status::NoKey as u8],
+        },
+        Some(Request::Unwrap { share, body }) => match unwrap(ks, &recipient, &share, &body) {
+            Ok(mut k) => {
+                let out = [&[Status::Ok as u8][..], &k].concat();
+                k.zeroize();
+                out
+            }
+            Err(s) => vec![s as u8],
+        },
+        None => vec![Status::BadInput as u8],
+    }
+}
+
 fn main() -> ! {
     log_server::init_wait().unwrap();
     log::set_max_level(log::LevelFilter::Info);
 
     let xns = xous_names::XousNames::new().unwrap();
-    let sid = xns.register_name(SERVER_NAME, None).expect("can't register bao-age");
     let ks = keystore::Keystore::new(&xns);
-    let mut perms = bao1x_hal::board::AppPermissions::new();
+    let usb = usb_bao1x::UsbHid::new();
     log::info!("bao-age ready, PID {}", xous::process::id());
 
     loop {
-        let mut msg = xous::receive_message(sid).unwrap();
-        let op = msg.body.id();
-        let sender = msg.sender.pid();
-        let Some(mem) = msg.body.memory_message_mut() else { continue };
-        let p: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
-        if p.len() < PAGE {
-            continue;
-        }
-        if !may_call(&mut perms, sender) {
-            log::warn!("bao-age: refused opcode {} from PID {:?} (needs host-console)", op, sender);
-            Page::set_status(p, Status::Refused);
-            continue;
-        }
-        let recipient = match ks.bao_x25519_public(PURPOSE) {
-            Ok(r) => r,
+        let mut frame = match usb.frame_listen() {
+            Ok(f) => f,
             Err(e) => {
-                log::warn!("bao-age: no age key from the key service: {:?}", e);
-                Page::set_status(p, Status::NoKey);
-                continue;
+                // no usb-frames permission: nothing will ever arrive
+                log::error!("bao-age: the USB router refused frames ({:?}); stopping", e);
+                loop {
+                    xous::wait_event();
+                }
             }
         };
-        let out = match op {
-            OP_RECIPIENT => Ok(recipient),
-            OP_UNWRAP => {
-                let (share, body) = (Page::field(p, Page::SHARE), Page::field(p, Page::BODY));
-                unwrap(&ks, &recipient, &share, &body).map(|k| {
-                    let mut o = [0u8; 32];
-                    o[..16].copy_from_slice(&k);
-                    o
-                })
-            }
-            _ => Err(Status::BadInput),
-        };
-        match out {
-            Ok(mut o) => {
-                p[Page::OUT..Page::OUT + 32].copy_from_slice(&o);
-                o.zeroize();
-                Page::set_status(p, Status::Ok);
-            }
-            Err(s) => Page::set_status(p, s),
+        let mut out = handle(&ks, &frame.payload);
+        frame.payload.zeroize();
+        if usb.frame_reply(&frame.seq, true, &out).is_err() {
+            log::warn!("bao-age: reply to the router failed");
         }
+        out.zeroize();
     }
 }

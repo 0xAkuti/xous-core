@@ -2,12 +2,6 @@
 name = "bao-age-api"
 version = "0.1.0"
 edition = "2021"
-description = "Protocol of the Bao age app, and a client for it"
+description = "Frame protocol of the Bao age app"
 
 [dependencies]
-xous = { version = "0.9.71", optional = true }
-xous-names = { package = "xous-api-names", version = "0.9.73", optional = true }
-
-[features]
-std = ["xous", "xous-names"]
-default = []

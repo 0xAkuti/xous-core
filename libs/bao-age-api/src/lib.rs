@@ -1,72 +1,53 @@
-//! Protocol of the Bao age app (`apps-dabao/bao-age`, Bao `docs/age.md`), and a client for it.
+//! Frame protocol of the Bao age app (`apps-dabao/bao-age`, Bao `docs/age.md`).
 //!
 //! The app holds an age X25519 identity in the key service (purpose [`PURPOSE`]) and unwraps
 //! X25519 recipient stanzas on the device: the host gets the 16-byte file key, never the
-//! private key or the X25519 shared secret.
+//! private key or the X25519 shared secret. The host reaches it through the USB router as
+//! app [`APP_ID`].
 
-#![cfg_attr(not(feature = "std"), no_std)]
+#![no_std]
 
-pub const SERVER_NAME: &str = "bao-age";
+/// App id the host addresses through the USB router.
+pub const APP_ID: &str = "org.bao.age";
 /// Key service purpose of the age identity.
 pub const PURPOSE: &str = "age";
 
-/// Opcodes; each lends a [`PAGE`]-byte buffer laid out as [`Page`].
-pub const OP_RECIPIENT: usize = 1;
-pub const OP_UNWRAP: usize = 2;
+/// Request ops (first payload byte).
+pub const OP_RECIPIENT: u8 = 1;
+/// Followed by the stanza's ephemeral share (32) and body (32).
+pub const OP_UNWRAP: u8 = 2;
 
-pub const PAGE: usize = 4096;
-
-/// Result codes in word 0 of the page.
+/// Result codes (first reply byte). `Ok` is followed by, for recipient: the X25519 public
+/// key (32) and this app's identity (32), which the host pins as `org.bao.age@<hex>` so
+/// frames never reach another app claiming the same id; for unwrap: the 16-byte file key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
+#[repr(u8)]
 pub enum Status {
     Ok = 0,
     /// The stanza is not for this identity (authentication failed).
     NotMine = 1,
-    /// The caller may not use the age app.
-    Refused = 2,
     /// The key service refused or failed (no identity, no master secret).
     NoKey = 3,
     BadInput = 4,
-    /// The app did not process the request.
-    NoAnswer = 5,
 }
 
-impl Status {
-    pub fn from_u32(v: u32) -> Status {
-        match v {
-            0 => Status::Ok,
-            1 => Status::NotMine,
-            2 => Status::Refused,
-            3 => Status::NoKey,
-            4 => Status::BadInput,
-            _ => Status::NoAnswer,
+/// A parsed request.
+pub enum Request {
+    Recipient,
+    Unwrap { share: [u8; 32], body: [u8; 32] },
+}
+
+impl Request {
+    pub fn parse(p: &[u8]) -> Option<Request> {
+        match (p.first()?, p.len()) {
+            (&OP_RECIPIENT, 1) => Some(Request::Recipient),
+            (&OP_UNWRAP, 65) => Some(Request::Unwrap {
+                share: p[1..33].try_into().unwrap(),
+                body: p[33..65].try_into().unwrap(),
+            }),
+            _ => None,
         }
     }
-}
-
-/// Page layout, little-endian:
-///
-/// | Offset | Size | Field |
-/// | --- | --- | --- |
-/// | 0 | 4 | status (out); the client sets it to `NoAnswer` |
-/// | 4 | 32 | ephemeral share (in, unwrap) |
-/// | 36 | 32 | stanza body: wrapped file key and tag (in, unwrap) |
-/// | 68 | 32 | out: recipient public key, or the file key in the first 16 bytes |
-pub struct Page;
-
-impl Page {
-    pub const STATUS: usize = 0;
-    pub const SHARE: usize = 4;
-    pub const BODY: usize = 36;
-    pub const OUT: usize = 68;
-    pub const LEN: usize = 100;
-
-    pub fn status(p: &[u8]) -> Status { Status::from_u32(u32::from_le_bytes(p[0..4].try_into().unwrap())) }
-
-    pub fn set_status(p: &mut [u8], s: Status) { p[0..4].copy_from_slice(&(s as u32).to_le_bytes()); }
-
-    pub fn field(p: &[u8], at: usize) -> [u8; 32] { p[at..at + 32].try_into().unwrap() }
 }
 
 /// The age recipient string (`age1…`, Bech32) for an X25519 public key.
@@ -142,54 +123,21 @@ pub mod alloc_free {
     }
 }
 
-/// Client for the age app.
-#[cfg(feature = "std")]
-pub struct Age {
-    conn: xous::CID,
-}
-
-#[cfg(feature = "std")]
-impl Age {
-    /// Connects if the age app runs in this image.
-    pub fn connect(xns: &xous_names::XousNames) -> Option<Self> {
-        xns.request_connection(SERVER_NAME).ok().map(|conn| Age { conn })
-    }
-
-    fn call(&self, op: usize, share: &[u8; 32], body: &[u8; 32]) -> Result<[u8; 32], Status> {
-        let mut page = xous::map_memory(None, None, PAGE, xous::MemoryFlags::R | xous::MemoryFlags::W)
-            .map_err(|_| Status::NoAnswer)?;
-        let p = unsafe { page.as_slice_mut::<u8>() };
-        Page::set_status(p, Status::NoAnswer);
-        p[Page::SHARE..Page::SHARE + 32].copy_from_slice(share);
-        p[Page::BODY..Page::BODY + 32].copy_from_slice(body);
-        let sent = xous::send_message(
-            self.conn,
-            xous::Message::new_lend_mut(op, page, None, xous::MemorySize::new(PAGE)),
-        );
-        let p = unsafe { page.as_slice::<u8>() };
-        let (status, out) = (Page::status(p), Page::field(p, Page::OUT));
-        // the page held key material on the way back
-        unsafe { page.as_slice_mut::<u8>()[..Page::LEN].fill(0) };
-        xous::unmap_memory(page).ok();
-        match (sent, status) {
-            (Ok(_), Status::Ok) => Ok(out),
-            (Ok(_), s) => Err(s),
-            (Err(_), _) => Err(Status::NoAnswer),
-        }
-    }
-
-    /// The X25519 public key of the age identity.
-    pub fn recipient(&self) -> Result<[u8; 32], Status> { self.call(OP_RECIPIENT, &[0; 32], &[0; 32]) }
-
-    /// Unwraps an X25519 stanza: `share` is its argument, `body` its 32-byte body.
-    pub fn unwrap(&self, share: &[u8; 32], body: &[u8; 32]) -> Result<[u8; 16], Status> {
-        self.call(OP_UNWRAP, share, body).map(|o| o[..16].try_into().unwrap())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::alloc_free::bech32;
+    use super::Request;
+
+    #[test]
+    fn parses_requests() {
+        assert!(matches!(Request::parse(&[1]), Some(Request::Recipient)));
+        assert!(Request::parse(&[1, 0]).is_none());
+        let mut u = [7u8; 65];
+        u[0] = 2;
+        assert!(matches!(Request::parse(&u), Some(Request::Unwrap { share, body }) if share == [7; 32] && body == [7; 32]));
+        assert!(Request::parse(&u[..64]).is_none());
+        assert!(Request::parse(&[]).is_none());
+    }
 
     #[test]
     fn bip173_vectors() {
