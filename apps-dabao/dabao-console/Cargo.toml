@@ -32,7 +32,6 @@ arbitrary-int = "1.2"
 
 # loadable BIO
 keystore = { path = "../../services/keystore", features = ["board-dabao"] }
-bao-age-api = { path = "../../libs/bao-age-api", features = ["std"] }
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 crc32fast = "1.5.0"
 
