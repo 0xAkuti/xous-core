@@ -282,6 +282,10 @@ impl Process {
 
         // Remove this PID from the process table
         ArchProcess::destroy(self.pid)?;
+        // The pagetable pages were released above; forget them, so `create_process` can give
+        // this slot a new address space (`MemoryMapping::allocate` refuses a slot that still
+        // has a mapping).
+        self.mapping = arch::mem::DEFAULT_MEMORY_MAPPING;
         self.state = ProcessState::Free;
         Ok(())
     }
@@ -514,7 +518,11 @@ impl SystemServices {
             entry.pid = new_pid.unwrap();
             entry.ppid = PID::new(1).unwrap();
             entry.state = ProcessState::Allocated;
-            unsafe { entry.mapping.allocate(new_pid.unwrap()).or(Err(xous_kernel::Error::InternalError))? };
+            if unsafe { entry.mapping.allocate(new_pid.unwrap()) }.is_err() {
+                // don't leave the slot Allocated: it could never be used again
+                entry.state = ProcessState::Free;
+                return Err(xous_kernel::Error::InternalError);
+            }
             break;
         }
         if entry_idx.is_none() {
