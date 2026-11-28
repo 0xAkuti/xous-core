@@ -140,6 +140,37 @@ impl Router {
         }
     }
 
+    /// One `BaoStore` request (docs/app-store.md): `fill` writes the input; returns the page.
+    pub(crate) fn keystore_store(
+        &mut self,
+        op: u8,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<Vec<u8>, keystore_api::bao::StoreResult> {
+        use keystore_api::bao::{StoreResult, store_request, store_result};
+        let conn = self.keystore_conn().ok_or(StoreResult::NoAnswer)?;
+        let mut mem = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)
+            .map_err(|_| StoreResult::NoAnswer)?;
+        let pg: &mut [u8] = unsafe { mem.as_slice_mut() };
+        store_request(pg, op);
+        fill(pg);
+        let sent = xous::send_message(
+            conn,
+            xous::Message::new_lend_mut(
+                keystore_api::Opcode::BaoStore.to_usize().unwrap(),
+                mem,
+                None,
+                xous::MemorySize::new(4096),
+            ),
+        );
+        let out = unsafe { mem.as_slice::<u8>() }.to_vec();
+        xous::unmap_memory(mem).ok();
+        match (sent, store_result(&out)) {
+            (Ok(_), StoreResult::Ok) => Ok(out),
+            (Ok(_), r) => Err(r),
+            _ => Err(StoreResult::NoAnswer),
+        }
+    }
+
     pub(crate) fn keystore_unregister(&mut self, pid: u8) {
         if let Some(conn) = self.keystore_conn() {
             xous::send_message(
@@ -261,9 +292,9 @@ impl Router {
 
     /// Requests to the router itself (target `-`). `apps`: the app table as text, one line
     /// per app: `pid status app_id version perms identity dev_key boot|runtime` (hex
-    /// prefixes). Bytes 0x10-0x13 first: the app manager (manager.rs).
+    /// prefixes). Bytes 0x10-0x19 first: the app manager and app store (manager.rs).
     fn router_request(&mut self, req: &Request) -> Vec<u8> {
-        if matches!(req.payload.first(), Some(0x10..=0x13)) {
+        if matches!(req.payload.first(), Some(0x10..=0x19)) {
             return ok_reply(req.seq, &self.manager_request(&req.payload));
         }
         if req.payload != b"apps" {

@@ -308,6 +308,13 @@ pub(crate) fn main_hw() -> ! {
             log::warn!("router: host not reading, a {}-byte frame dropped", frame.len());
         }
     }
+    // start the stored apps once the key service and the boot apps are up
+    #[cfg(feature = "board-dabao")]
+    std::thread::spawn(move || {
+        let tt = ticktimer::Ticktimer::new().unwrap();
+        tt.sleep_ms(3000).ok();
+        xous::send_message(cid, xous::Message::new_scalar(Opcode::StoreBoot.to_usize().unwrap(), 0, 0, 0, 0)).ok();
+    });
     let mut msg_opt = None;
     loop {
         xous::reply_and_receive_next(usbdev_sid, &mut msg_opt).expect("Error fetching next message");
@@ -898,6 +905,13 @@ pub(crate) fn main_hw() -> ! {
                     if let Some(reply) = router.host_frame(d) {
                         send_frame(&mut cu, &reply);
                     }
+                }
+            }
+            #[cfg(feature = "board-dabao")]
+            Opcode::StoreBoot => {
+                // only from this process (the boot timer thread)
+                if msg.sender.pid().map(|p| p.get() as u32) == Some(xous::process::id() as u32) {
+                    router.boot_store();
                 }
             }
             #[cfg(feature = "board-dabao")]

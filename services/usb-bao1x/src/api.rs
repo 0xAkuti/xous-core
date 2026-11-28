@@ -73,6 +73,8 @@ pub enum Opcode {
     FrameListen = 1280,
     /// Bao USB router: answer the frame last received. Lend, `bao_frames::page`.
     FrameReply = 1281,
+    /// Bao app manager: start the apps in the app store (sent to itself once after boot).
+    StoreBoot = 1282,
 
     /// Interrupt-context USB stack messages
     IrqFidoRx = 768,

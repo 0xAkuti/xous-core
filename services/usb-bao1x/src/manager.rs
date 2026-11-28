@@ -22,12 +22,27 @@
 //! Who may load: anyone who can open the frames interface (the host tool asks the owner).
 //! Runtime apps can only get `keys`, `usb-frames`, `user-presence`.
 
+use keystore_api::bao::{STORE_CHUNK, STORE_LIST_ENTRY, StoreResult, store_op};
+
 use crate::router::Router;
 
 pub const OP_BEGIN: u8 = 0x10;
 pub const OP_CHUNK: u8 = 0x11;
 pub const OP_COMMIT: u8 = 0x12;
 pub const OP_UNLOAD: u8 = 0x13;
+/// App store (docs/app-store.md, keystore `appstore.rs`); the owner signs persist and forget.
+/// persist: owner signature (64), manifest (240); stores the uploaded image (keeps the upload)
+pub const OP_PERSIST: u8 = 0x14;
+/// -> challenge (32), single use, for the next persist or forget
+pub const OP_CHALLENGE: u8 = 0x15;
+/// forget: identity (32), owner signature (64)
+pub const OP_FORGET: u8 = 0x16;
+/// -> text, one line per stored app: `slot app_id version identity(full) dev_key(prefix) bytes`
+pub const OP_STORE_LIST: u8 = 0x17;
+/// enroll: owner public key (32); only while none is enrolled
+pub const OP_ENROLL: u8 = 0x18;
+/// -> enrolled u8, owner public key (32)
+pub const OP_OWNER: u8 = 0x19;
 
 pub const ST_OK: u8 = 0;
 pub const ST_BAD_REQUEST: u8 = 1;
@@ -36,6 +51,8 @@ pub const ST_BAD_IMAGE: u8 = 3;
 pub const ST_REFUSED: u8 = 4;
 pub const ST_NO_MEMORY: u8 = 5;
 pub const ST_NOT_RUNTIME: u8 = 6;
+/// The key service's store answer follows as u32le (keystore_api::bao::StoreResult).
+pub const ST_STORE: u8 = 7;
 
 const MAX_IMAGE: usize = 256 * 1024;
 const MAX_SPAN: usize = 512 * 1024;
@@ -142,6 +159,12 @@ impl Router {
                 Err(s) => status(s),
             },
             Some(&OP_UNLOAD) if p.len() == 2 => status(self.unload(p[1])),
+            Some(&OP_CHALLENGE) if p.len() == 1 => self.store_simple(store_op::CHALLENGE, &[], 8, 32),
+            Some(&OP_OWNER) if p.len() == 1 => self.store_simple(store_op::OWNER, &[], 8, 36),
+            Some(&OP_ENROLL) if p.len() == 33 => self.store_simple(store_op::ENROLL, &p[1..], 0, 0),
+            Some(&OP_FORGET) if p.len() == 97 => self.store_simple(store_op::REMOVE, &p[1..], 0, 0),
+            Some(&OP_PERSIST) if p.len() == 1 + 64 + 240 => self.persist(&p[1..65], &p[65..]),
+            Some(&OP_STORE_LIST) if p.len() == 1 => self.store_list(),
             _ => status(ST_BAD_REQUEST),
         }
     }
@@ -152,10 +175,14 @@ impl Router {
             up.drop_secretly();
             return Err(ST_BAD_REQUEST);
         }
-        let Some((entry, sections, data)) = parse_image(&up.buf) else {
-            up.drop_secretly();
-            return Err(ST_BAD_IMAGE);
-        };
+        let r = self.start_app(&up.buf, manifest);
+        up.drop_secretly();
+        r
+    }
+
+    /// Starts an app from its runtime image: the uploaded one, or one from the app store.
+    pub(crate) fn start_app(&mut self, image: &[u8], manifest: &[u8]) -> Result<(u8, [u8; 32]), u8> {
+        let Some((entry, sections, data)) = parse_image(image) else { return Err(ST_BAD_IMAGE) };
         let hash = bao_manifest::code_hash::<sha2::Sha512>(entry, sections.iter().copied(), data);
         // cheap checks first; the key service checks again, with the signature
         let m = bao_manifest::Manifest::parse(manifest).map_err(|_| ST_BAD_IMAGE)?;
@@ -195,8 +222,6 @@ impl Router {
                 flat[hi - lo + 4 * i..hi - lo + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
             }
         }
-        up.drop_secretly();
-
         let init = xous::ProcessInit {
             stack: unsafe { xous::MemoryRange::new(0x8000_0000 - 131072, 131072).unwrap() },
             text: mem,
@@ -245,6 +270,132 @@ impl Router {
         self.reload_apps();
         log::info!("manager: unloaded PID {} (kill {})", pid, if killed { "ok" } else { "failed: already gone?" });
         ST_OK
+    }
+}
+
+fn store_status(r: StoreResult) -> Vec<u8> { [&[ST_STORE][..], &(r as u32).to_le_bytes()].concat() }
+
+impl Router {
+    /// A store op whose input goes at page offset 8; replies status + `out_len` bytes from
+    /// `out_at` (after the ok status byte).
+    fn store_simple(&mut self, op: u8, input: &[u8], out_at: usize, out_len: usize) -> Vec<u8> {
+        match self.keystore_store(op, |pg| pg[8..8 + input.len()].copy_from_slice(input)) {
+            Ok(pg) => [&[ST_OK][..], &pg[out_at..out_at + out_len]].concat(),
+            Err(r) => store_status(r),
+        }
+    }
+
+    fn persist(&mut self, sig: &[u8], manifest: &[u8]) -> Vec<u8> {
+        let image = match self.upload.as_ref() {
+            Some(up) if up.buf.len() == up.total => up.buf.clone(),
+            _ => return status(ST_BAD_REQUEST),
+        };
+        let hash: [u8; 64] = {
+            use sha2::Digest;
+            let mut h = sha2::Sha512::new();
+            h.update(manifest);
+            h.update(&image);
+            h.finalize().into()
+        };
+        let begun = self.keystore_store(store_op::BEGIN, |pg| {
+            pg[8..248].copy_from_slice(manifest);
+            pg[248..252].copy_from_slice(&(image.len() as u32).to_le_bytes());
+            pg[252..316].copy_from_slice(&hash);
+            pg[316..380].copy_from_slice(sig);
+        });
+        if let Err(r) = begun {
+            return store_status(r);
+        }
+        for (k, chunk) in image.chunks(STORE_CHUNK).enumerate() {
+            let w = self.keystore_store(store_op::WRITE, |pg| {
+                pg[8..12].copy_from_slice(&((k * STORE_CHUNK) as u32).to_le_bytes());
+                pg[12..16].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
+                pg[16..16 + chunk.len()].copy_from_slice(chunk);
+            });
+            if let Err(r) = w {
+                return store_status(r);
+            }
+        }
+        match self.keystore_store(store_op::COMMIT, |_| {}) {
+            Ok(_) => status(ST_OK),
+            Err(r) => store_status(r),
+        }
+    }
+
+    /// (slot, image length, manifest) of every stored app.
+    fn stored(&mut self) -> Vec<(u8, usize, [u8; 240])> {
+        let Ok(pg) = self.keystore_store(store_op::LIST, |_| {}) else { return Vec::new() };
+        let n = u32::from_le_bytes(pg[8..12].try_into().unwrap()) as usize;
+        (0..n.min(8))
+            .filter_map(|i| {
+                let e = &pg[12 + i * STORE_LIST_ENTRY..12 + (i + 1) * STORE_LIST_ENTRY];
+                (e[0] == 1).then(|| {
+                    (i as u8, u32::from_le_bytes(e[4..8].try_into().unwrap()) as usize, e[8..248].try_into().unwrap())
+                })
+            })
+            .collect()
+    }
+
+    fn store_list(&mut self) -> Vec<u8> {
+        use core::fmt::Write;
+        let mut text = String::new();
+        for (slot, len, manifest) in self.stored() {
+            if let Ok(m) = bao_manifest::Manifest::parse(&manifest) {
+                let hex = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
+                writeln!(
+                    text,
+                    "{} {} {} {} {} {}",
+                    slot,
+                    core::str::from_utf8(m.app_id()).unwrap_or("?"),
+                    m.app_version,
+                    hex(&m.identity::<sha2::Sha512>()),
+                    hex(&m.dev_pubkey[..8]),
+                    len
+                )
+                .ok();
+            }
+        }
+        [&[ST_OK][..], text.as_bytes()].concat()
+    }
+
+    /// At boot: starts every app in the store, through the same checks as `bao load`.
+    pub fn boot_store(&mut self) {
+        for (slot, len, manifest) in self.stored() {
+            let mut image = Vec::new();
+            if image.try_reserve_exact(len).is_err() {
+                log::warn!("manager: no memory for stored app in slot {}", slot);
+                continue;
+            }
+            let mut ok = true;
+            while image.len() < len {
+                let off = image.len();
+                match self.keystore_store(store_op::READ, |pg| {
+                    pg[8] = slot;
+                    pg[12..16].copy_from_slice(&(off as u32).to_le_bytes());
+                }) {
+                    Ok(pg) => {
+                        let n = u32::from_le_bytes(pg[16..20].try_into().unwrap()) as usize;
+                        if n == 0 || n > STORE_CHUNK {
+                            ok = false;
+                            break;
+                        }
+                        image.extend_from_slice(&pg[20..20 + n]);
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                log::warn!("manager: can't read stored app in slot {}", slot);
+                continue;
+            }
+            match self.start_app(&image, &manifest) {
+                Ok((pid, _)) => log::info!("manager: started stored app from slot {} as PID {}", slot, pid),
+                Err(e) => log::warn!("manager: stored app in slot {} didn't start (status {})", slot, e),
+            }
+        }
     }
 }
 
