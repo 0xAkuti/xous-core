@@ -2,7 +2,6 @@
 name = "bao-frames"
 version = "0.1.0"
 edition = "2021"
-description = "Bao USB router: frame lines on the serial port, and the app page layout"
+description = "Bao USB router: binary frames on the second serial port, and the app page layout"
 
 [dependencies]
-base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }

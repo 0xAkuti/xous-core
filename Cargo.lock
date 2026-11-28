@@ -423,9 +423,6 @@ dependencies = [
 [[package]]
 name = "bao-frames"
 version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
-]
 
 [[package]]
 name = "bao-manifest"
@@ -7453,6 +7450,7 @@ dependencies = [
  "bao1x-hal",
  "bao1x-hal-service",
  "frunk_core",
+ "fugit",
  "keystore-api",
  "locales",
  "log",

@@ -99,7 +99,7 @@ fn main() -> ! {
         };
         let mut out = handle(&ks, &frame.payload);
         frame.payload.zeroize();
-        if usb.frame_reply(&frame.seq, true, &out).is_err() {
+        if usb.frame_reply(frame.seq, true, &out).is_err() {
             log::warn!("bao-age: reply to the router failed");
         }
         out.zeroize();

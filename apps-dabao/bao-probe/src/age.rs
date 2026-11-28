@@ -12,7 +12,7 @@ pub fn run(r: &mut Report) {
         Ok(f) => say!(r, "  frame_listen: got a frame ({} bytes) (bad)", f.payload.len()),
         Err(e) => say!(r, "  frame_listen: {:?}", e),
     }
-    match usb.frame_reply("1", true, b"forged") {
+    match usb.frame_reply(1, true, b"forged") {
         Ok(()) => say!(r, "  frame_reply: sent; the router must drop it (no frame was delivered)"),
         Err(e) => say!(r, "  frame_reply: {:?}", e),
     }

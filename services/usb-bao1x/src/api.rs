@@ -77,6 +77,8 @@ pub enum Opcode {
     /// Interrupt-context USB stack messages
     IrqFidoRx = 768,
     IrqSerialRx = 769,
+    /// Bao USB router: bytes arrived on the frames port
+    IrqFramesRx = 770,
 
     #[cfg(feature = "mass-storage")]
     SetBlockDevice = 1024,

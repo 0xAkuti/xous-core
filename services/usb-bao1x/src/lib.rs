@@ -15,7 +15,7 @@ pub use xous_usb_hid::page::Keyboard as UsbKeyCode;
 
 /// A frame from the host (Bao USB router).
 pub struct Frame {
-    pub seq: String,
+    pub seq: u32,
     pub payload: Vec<u8>,
 }
 
@@ -439,7 +439,7 @@ impl UsbHid {
         let mut mem = xous::map_memory(None, None, page::LEN, xous::MemoryFlags::R | xous::MemoryFlags::W)
             .map_err(|_| FrameError::Refused)?;
         let p = unsafe { mem.as_slice_mut::<u8>() };
-        page::write(p, page::REFUSED, "", &[]);
+        page::write(p, page::REFUSED, 0, &[]);
         let sent = send_message(
             self.conn,
             Message::new_lend_mut(
@@ -452,7 +452,7 @@ impl UsbHid {
         let p = unsafe { mem.as_slice_mut::<u8>() };
         let r = match (sent, page::read(p)) {
             (Ok(_), Some((page::FRAME, seq, payload))) => {
-                Ok(Frame { seq: String::from(seq), payload: payload.to_vec() })
+                Ok(Frame { seq, payload: payload.to_vec() })
             }
             (Ok(_), Some((page::BUSY, _, _))) => Err(FrameError::Busy),
             _ => Err(FrameError::Refused),
@@ -464,7 +464,7 @@ impl UsbHid {
     }
 
     /// Bao USB router: answers frame `seq`. `ok = false` sends the host `err app`.
-    pub fn frame_reply(&self, seq: &str, ok: bool, payload: &[u8]) -> Result<(), xous::Error> {
+    pub fn frame_reply(&self, seq: u32, ok: bool, payload: &[u8]) -> Result<(), xous::Error> {
         use bao_frames::page;
         if payload.len() > bao_frames::MAX_PAYLOAD {
             return Err(xous::Error::OutOfMemory);

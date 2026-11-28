@@ -6,6 +6,8 @@ mod hw;
 mod main_hosted;
 mod mappings;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
+mod bao_hid;
+#[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod router;
 
 #[derive(num_derive::FromPrimitive, num_derive::ToPrimitive, Debug)]
@@ -288,33 +290,20 @@ pub(crate) fn main_hw() -> ! {
 
     #[cfg(feature = "board-dabao")]
     let mut app_perms = bao1x_hal::board::AppPermissions::new();
-    // Bao USB router: frame lines are taken out of the serial input before the console sees it
+    // Bao USB router, on the vendor HID interface (docs/usb-router.md)
     #[cfg(feature = "board-dabao")]
     let mut router = router::Router::new();
     #[cfg(feature = "board-dabao")]
-    let mut line_filter = bao_frames::LineFilter::new();
-    /// Writes one router line to the host in a single burst, so console output can't land
-    /// inside it. Retries short writes briefly; a frame line is never logged.
+    let mut frame_decoder = bao_frames::Decoder::new();
+    /// Queues one reply frame for the host. A host that isn't reading loses the frame once
+    /// the queue is full (two frames). Frames are never logged.
     #[cfg(feature = "board-dabao")]
-    fn send_frame_line(cu: &mut hw::Bao1xUsb, tt: &ticktimer::Ticktimer, line: &str) {
+    fn send_frame(cu: &mut hw::Bao1xUsb, frame: &[u8]) {
         if cu.device.state() != usb_device::device::UsbDeviceState::Configured {
             return;
         }
-        let bytes = format!("\r\n{}\r\n", line);
-        let mut rest = bytes.as_bytes();
-        let mut tries = 0;
-        while !rest.is_empty() && tries < 200 {
-            let n = rest.len().min(crate::hw::SERIAL_MAX_PACKET_SIZE);
-            match cu.serial_write_irq_safe(&rest[..n]) {
-                Ok(sent) if sent > 0 => rest = &rest[sent..],
-                _ => {
-                    tries += 1;
-                    tt.sleep_ms(2).ok();
-                }
-            }
-        }
-        if !rest.is_empty() {
-            log::warn!("router: host not reading, {} bytes of a frame line dropped", rest.len());
+        if !cu.frames_send(frame) {
+            log::warn!("router: host not reading, a {}-byte frame dropped", frame.len());
         }
     }
     let mut msg_opt = None;
@@ -643,27 +632,7 @@ pub(crate) fn main_hw() -> ! {
             Opcode::IrqSerialRx => {
                 if let Some(scalar) = msg.body.scalar_message() {
                     let valid_bytes = scalar.arg1;
-                    #[cfg(feature = "board-dabao")]
-                    if matches!(
-                        serial_listen_mode,
-                        SerialListenMode::NoListener | SerialListenMode::ConsoleListener
-                    ) {
-                        let (mut console, mut frames) = (Vec::new(), Vec::new());
-                        line_filter.feed(&cu.serial_rx[..valid_bytes], &mut console, &mut frames);
-                        for f in frames {
-                            if let Some(line) = router.host_line(f) {
-                                send_frame_line(&mut cu, &tt, &line);
-                            }
-                        }
-                        serial_buf.extend_from_slice(&console);
-                    } else {
-                        serial_buf.extend_from_slice(&cu.serial_rx[..valid_bytes]);
-                    }
-                    #[cfg(not(feature = "board-dabao"))]
                     serial_buf.extend_from_slice(&cu.serial_rx[..valid_bytes]);
-                    if serial_buf.is_empty() {
-                        continue;
-                    }
                     match serial_listen_mode {
                         SerialListenMode::NoListener => {
                             match std::str::from_utf8(&serial_buf) {
@@ -919,14 +888,25 @@ pub(crate) fn main_hw() -> ! {
                 }
             }
             #[cfg(feature = "board-dabao")]
+            Opcode::IrqFramesRx => {
+                let bytes = cu.frames_take();
+                let mut decoded = Vec::new();
+                frame_decoder.push(&bytes, &mut decoded);
+                for d in decoded {
+                    if let Some(reply) = router.host_frame(d) {
+                        send_frame(&mut cu, &reply);
+                    }
+                }
+            }
+            #[cfg(feature = "board-dabao")]
             Opcode::FrameListen => {
                 let sender = msg.sender.pid();
                 router.listen(sender, msg_opt.take().unwrap());
             }
             #[cfg(feature = "board-dabao")]
             Opcode::FrameReply => {
-                if let Some(line) = router.reply(msg.sender.pid(), msg) {
-                    send_frame_line(&mut cu, &tt, &line);
+                if let Some(reply) = router.reply(msg.sender.pid(), msg) {
+                    send_frame(&mut cu, &reply);
                 }
             }
             Opcode::LinkStatus => {

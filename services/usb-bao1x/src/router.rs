@@ -1,7 +1,7 @@
 //! Bao USB router (Bao `docs/usb-router.md`). Security-critical.
 //!
-//! Carries frames between the host and detached apps over the CDC serial port, next to the
-//! console. The host addresses an app by its verified app id (optionally pinned to an
+//! Carries frames between the host and detached apps over the second CDC serial port (the
+//! first is the console). The host addresses an app by its verified app id (optionally pinned to an
 //! identity prefix); the router looks the target up in the key service's app table, so only
 //! apps with a verified manifest granting `usb-frames` can receive frames, and a frame never
 //! goes to a different app than the one named. An app id that two verified apps share (same
@@ -13,7 +13,7 @@
 use std::collections::VecDeque;
 use std::fmt::Write;
 
-use bao_frames::{Request, err_line, ok_line, page, reason};
+use bao_frames::{Decoded, Request, err_reply, ok_reply, page, reason};
 use keystore_api::bao::{Identity, STATUS_BAD_MANIFEST, STATUS_NO_MANIFEST, STATUS_VERIFIED};
 use num_traits::ToPrimitive;
 
@@ -21,7 +21,7 @@ use num_traits::ToPrimitive;
 const MAX_QUEUE: usize = 4;
 
 struct Pending {
-    seq: String,
+    seq: u32,
     payload: Vec<u8>,
 }
 
@@ -37,7 +37,7 @@ pub struct Router {
     apps: Option<Vec<(u8, Identity)>>,
     listeners: Vec<Listener>,
     /// Requests delivered to an app and not yet answered: (seq, pid).
-    outstanding: Vec<(String, u8)>,
+    outstanding: Vec<(u32, u8)>,
 }
 
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{:02x}", x)).collect() }
@@ -98,10 +98,10 @@ impl Router {
         })
     }
 
-    fn deliver(outstanding: &mut Vec<(String, u8)>, pid: u8, mut msg: xous::MessageEnvelope, f: Pending) {
+    fn deliver(outstanding: &mut Vec<(u32, u8)>, pid: u8, mut msg: xous::MessageEnvelope, f: Pending) {
         if let Some(mem) = msg.body.memory_message_mut() {
             let p: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
-            page::write(p, page::FRAME, &f.seq, &f.payload);
+            page::write(p, page::FRAME, f.seq, &f.payload);
             outstanding.push((f.seq, pid));
         }
         // dropping msg returns the page to the app
@@ -124,7 +124,7 @@ impl Router {
         let (l, outstanding) = (&mut self.listeners[i], &mut self.outstanding);
         if l.waiting.is_some() {
             if let Some(mem) = msg.body.memory_message_mut() {
-                page::write(unsafe { mem.buf.as_slice_mut() }, page::BUSY, "", &[]);
+                page::write(unsafe { mem.buf.as_slice_mut() }, page::BUSY, 0, &[]);
             }
             return;
         }
@@ -134,36 +134,38 @@ impl Router {
         }
     }
 
-    /// `FrameReply` from an app. Returns the line for the host, if the reply is valid.
-    pub fn reply(&mut self, pid: Option<xous::PID>, msg: &xous::MessageEnvelope) -> Option<String> {
+    /// `FrameReply` from an app. Returns the frame for the host, if the reply is valid.
+    pub fn reply(&mut self, pid: Option<xous::PID>, msg: &xous::MessageEnvelope) -> Option<Vec<u8>> {
         let pid = pid?.get();
         let mem = msg.body.memory_message()?;
         let p: &[u8] = unsafe { mem.buf.as_slice() };
         let (status, seq, payload) = page::read(p)?;
-        let Some(i) = self.outstanding.iter().position(|(s, o)| s == seq && *o == pid) else {
+        let Some(i) = self.outstanding.iter().position(|(s, o)| *s == seq && *o == pid) else {
             log::warn!("router: PID {} replied to a frame it was not given", pid);
             return None;
         };
         self.outstanding.swap_remove(i);
-        Some(if status == page::REPLY_OK { ok_line(seq, payload) } else { err_line(Some(seq), reason::APP) })
+        Some(if status == page::REPLY_OK { ok_reply(seq, payload) } else { err_reply(seq, reason::APP) })
     }
 
-    /// A frame line from the host. Returns the line to send back, if any.
-    pub fn host_line(&mut self, line: Result<String, ()>) -> Option<String> {
-        let Ok(line) = line else { return Some(err_line(None, reason::TOO_LARGE)) };
-        let req = match bao_frames::parse_request(&line) {
-            Ok(r) => r,
-            Err((seq, why)) => return Some(err_line(seq.as_deref(), why)),
+    /// A frame from the host. Returns the frame to send back now, if any.
+    pub fn host_frame(&mut self, d: Decoded) -> Option<Vec<u8>> {
+        let req = match d {
+            Decoded::Bad { seq, reason } => return Some(err_reply(seq, reason)),
+            Decoded::Frame(f) => match bao_frames::request(f) {
+                Ok(r) => r,
+                Err((seq, why)) => return Some(err_reply(seq, why)),
+            },
         };
         let seq_in_use = self.outstanding.iter().any(|(s, _)| *s == req.seq)
             || self.listeners.iter().any(|l| l.queue.iter().any(|f| f.seq == req.seq));
         if seq_in_use {
-            return Some(err_line(Some(&req.seq), reason::BUSY));
+            return Some(err_reply(req.seq, reason::BUSY));
         }
         if req.app_id == bao_frames::ROUTER {
             return Some(self.router_request(&req));
         }
-        let Some(apps) = self.load_apps() else { return Some(err_line(Some(&req.seq), reason::NOT_READY)) };
+        let Some(apps) = self.load_apps() else { return Some(err_reply(req.seq, reason::NOT_READY)) };
         let matches: Vec<u8> = apps
             .iter()
             .filter(|(_, id)| {
@@ -175,9 +177,9 @@ impl Router {
             .map(|(pid, _)| *pid)
             .collect();
         let pid = match matches.as_slice() {
-            [] => return Some(err_line(Some(&req.seq), reason::NO_APP)),
+            [] => return Some(err_reply(req.seq, reason::NO_APP)),
             [pid] => *pid,
-            _ => return Some(err_line(Some(&req.seq), reason::AMBIGUOUS)),
+            _ => return Some(err_reply(req.seq, reason::AMBIGUOUS)),
         };
         let Request { seq, payload, .. } = req;
         let i = listener_index(&mut self.listeners, pid);
@@ -185,18 +187,18 @@ impl Router {
         match l.waiting.take() {
             Some(msg) => Self::deliver(outstanding, pid, msg, Pending { seq, payload }),
             None if l.queue.len() < MAX_QUEUE => l.queue.push_back(Pending { seq, payload }),
-            None => return Some(err_line(Some(&seq), reason::BUSY)),
+            None => return Some(err_reply(seq, reason::BUSY)),
         }
         None
     }
 
     /// Requests to the router itself (target `-`). `apps`: the app table as text, one line
     /// per detached app: `pid status app_id version perms identity dev_key` (hex prefixes).
-    fn router_request(&mut self, req: &Request) -> String {
+    fn router_request(&mut self, req: &Request) -> Vec<u8> {
         if req.payload != b"apps" {
-            return err_line(Some(&req.seq), reason::BAD_FRAME);
+            return err_reply(req.seq, reason::BAD_FRAME);
         }
-        let Some(apps) = self.load_apps() else { return err_line(Some(&req.seq), reason::NOT_READY) };
+        let Some(apps) = self.load_apps() else { return err_reply(req.seq, reason::NOT_READY) };
         let mut text = String::new();
         for (pid, id) in apps {
             let status = match id.status {
@@ -219,6 +221,8 @@ impl Router {
             )
             .ok();
         }
-        ok_line(&req.seq, text.as_bytes())
+        // 16 apps fit easily; never let the encoder's limit assert in this service
+        text.truncate(bao_frames::MAX_PAYLOAD);
+        ok_reply(req.seq, text.as_bytes())
     }
 }

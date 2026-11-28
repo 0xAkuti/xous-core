@@ -34,6 +34,7 @@ rkyv = { version = "0.8.8", default-features = false, features = [
     "alloc",
 ] }
 packed_struct = { version = "0.10", default-features = false } # used by the xous-usb-hid crate
+fugit = "0.3.7" # poll intervals for the Bao frames HID interface
 locales = { path = "../../locales" }
 frunk_core = "0.4.2"
 # for debugging interrupts

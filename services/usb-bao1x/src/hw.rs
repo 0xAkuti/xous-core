@@ -13,11 +13,13 @@ use usb_device::prelude::*;
 use usbd_serial::SerialPort;
 use utralib::{AtomicCsr, utra};
 use xous::Message;
+#[cfg(not(feature = "board-dabao"))]
 use xous_usb_hid::device::DeviceClass;
 use xous_usb_hid::device::fido::RawFido;
 use xous_usb_hid::device::fido::RawFidoConfig;
 use xous_usb_hid::device::fido::RawFidoReport;
 use xous_usb_hid::device::keyboard::KeyboardLedsReport;
+#[cfg(not(feature = "board-dabao"))]
 use xous_usb_hid::device::keyboard::{NKROBootKeyboard, NKROBootKeyboardConfig};
 use xous_usb_hid::page::Keyboard;
 use xous_usb_hid::prelude::UsbHidClass;
@@ -38,17 +40,19 @@ pub struct Bao1xUsb<'a> {
     pub irq_req: Option<UsbIrqReq>,
     pub wrapper: CorigineWrapper,
     pub device: UsbDevice<'a, CorigineWrapper>,
-    pub class: UsbHidClass<
-        'a,
-        CorigineWrapper,
-        frunk_core::hlist::HCons<
-            RawFido<'a, CorigineWrapper>,
-            frunk_core::hlist::HCons<NKROBootKeyboard<'a, CorigineWrapper>, frunk_core::hlist::HNil>,
-        >,
-    >,
+    pub class: UsbHidClass<'a, CorigineWrapper, HidDevices<'a>>,
     // storage for hid_packets to expatriate from the interrupt handler
     pub hid_packet: VecDeque<[u8; 64]>,
     pub serial_port: SerialPort<'a, CorigineWrapper, [u8; 1024], [u8; 1024]>,
+    /// Bao USB router (Bao `docs/usb-router.md`), over the vendor HID interface
+    /// (`bao_hid`): frame bytes received in the interrupt handler, preallocated
+    /// (`FRAMES_RX_CAP`) so the handler never allocates. Drained by `frames_take`.
+    #[cfg(feature = "board-dabao")]
+    pub frames_rx: VecDeque<u8>,
+    /// Reports waiting to go to the host, sent as fast as the host takes them
+    /// (`frames_pump`). Preallocated (`FRAMES_TX_CAP`).
+    #[cfg(feature = "board-dabao")]
+    pub frames_tx: VecDeque<[u8; crate::bao_hid::REPORT_LEN]>,
     // holds one HS packet - must be statically allocated in IRQ handler. Valid length is
     // passed as part of the interrupt recovery message.
     pub serial_rx: [u8; SERIAL_MAX_PACKET_SIZE],
@@ -69,6 +73,16 @@ impl<'a> Bao1xUsb<'a> {
         usb_alloc: &'a UsbBusAllocator<CorigineWrapper>,
         serial_number: &'a String,
     ) -> Self {
+        // dabao: the Bao frames interface takes the keyboard's endpoints. The builder numbers
+        // interfaces from the last device added, so this makes Bao frames interface 0 (as
+        // bridge/99-dabao.rules expects), FIDO 1 and the console serial port 2
+        // (docs/usb-router.md)
+        #[cfg(feature = "board-dabao")]
+        let class = UsbHidClassBuilder::new()
+            .add_device(RawFidoConfig::default())
+            .add_device(crate::bao_hid::RawBaoConfig::default())
+            .build(usb_alloc);
+        #[cfg(not(feature = "board-dabao"))]
         let class = UsbHidClassBuilder::new()
             .add_device(NKROBootKeyboardConfig::default())
             .add_device(RawFidoConfig::default())
@@ -120,6 +134,10 @@ impl<'a> Bao1xUsb<'a> {
             irq_req: None,
             hid_packet: VecDeque::with_capacity(4),
             serial_port,
+            #[cfg(feature = "board-dabao")]
+            frames_rx: VecDeque::with_capacity(FRAMES_RX_CAP),
+            #[cfg(feature = "board-dabao")]
+            frames_tx: VecDeque::with_capacity(FRAMES_TX_CAP),
             serial_rx: [0u8; SERIAL_MAX_PACKET_SIZE],
             double_lock: AtomicBool::new(false),
             led_state: KeyboardLedsReport::default(),
@@ -228,6 +246,50 @@ impl<'a> Bao1xUsb<'a> {
         result
     }
 
+    /// Runs `f` with the Corigine interrupt masked (see `serial_write_irq_safe`).
+    #[cfg(feature = "board-dabao")]
+    fn irq_masked<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let previous_enable = self.irq_csr.r(utra::irqarray1::EV_ENABLE);
+        self.irq_csr.wo(utra::irqarray1::EV_ENABLE, previous_enable & !CORIGINE_IRQ_MASK);
+        compiler_fence(Ordering::SeqCst);
+        let r = f(self);
+        compiler_fence(Ordering::SeqCst);
+        self.irq_csr.wo(utra::irqarray1::EV_ENABLE, previous_enable);
+        r
+    }
+
+    /// Takes the frame bytes received so far.
+    #[cfg(feature = "board-dabao")]
+    pub fn frames_take(&mut self) -> Vec<u8> { self.irq_masked(|u| u.frames_rx.drain(..).collect()) }
+
+    /// Queues a frame for the host and starts sending. Returns false (and queues nothing) if
+    /// the queue has no room for the whole frame.
+    ///
+    /// Only the interrupt handler writes reports (`frames_pump`): the driver's write turns
+    /// USB interrupts back on, so calling it here would let the handler run inside this
+    /// critical section. Here the queue is only appended to, with the interrupt masked, and
+    /// the handler is kicked with a software interrupt.
+    #[cfg(feature = "board-dabao")]
+    pub fn frames_send(&mut self, frame: &[u8]) -> bool {
+        let n = frame.len().div_ceil(crate::bao_hid::REPORT_DATA);
+        let queued = self.irq_masked(|u| {
+            if u.frames_tx.len() + n > FRAMES_TX_CAP {
+                return false;
+            }
+            crate::bao_hid::to_reports(frame, &mut u.frames_tx);
+            true
+        });
+        if queued {
+            self.sw_irq(UsbIrqReq::FramesTx);
+            // as for FidoTx: wait until the handler has taken the request
+            while !self.irq_serviced.load(Ordering::SeqCst) {
+                xous::yield_slice();
+            }
+            self.irq_serviced.store(false, Ordering::SeqCst);
+        }
+        queued
+    }
+
     /// Flushes the USB CDC serial transmit buffer without allowing the USB
     /// interrupt handler to access the same `usbd-serial` state concurrently.
     pub fn serial_flush_irq_safe(&mut self) -> usb_device::Result<()> {
@@ -251,9 +313,46 @@ impl<'a> Bao1xUsb<'a> {
 pub enum UsbIrqReq {
     FidoTx,
     KbdTx,
+    /// Bao USB router: send queued frame reports
+    #[cfg(feature = "board-dabao")]
+    FramesTx,
 }
 
 pub const CORIGINE_IRQ_MASK: u32 = 0x1;
+/// Frame bytes buffered between the interrupt handler and the main loop: two full frames.
+#[cfg(feature = "board-dabao")]
+pub const FRAMES_RX_CAP: usize = 2 * bao_frames::MAX_FRAME;
+/// Reports queued for the host: two full frames.
+#[cfg(feature = "board-dabao")]
+pub const FRAMES_TX_CAP: usize = 2 * bao_frames::MAX_FRAME.div_ceil(crate::bao_hid::REPORT_DATA);
+
+/// The HID interfaces: on dabao the Bao frames interface replaces the boot keyboard.
+#[cfg(feature = "board-dabao")]
+pub type HidDevices<'a> = frunk_core::hlist::HCons<
+    crate::bao_hid::RawBao<'a, CorigineWrapper>,
+    frunk_core::hlist::HCons<RawFido<'a, CorigineWrapper>, frunk_core::hlist::HNil>,
+>;
+#[cfg(not(feature = "board-dabao"))]
+pub type HidDevices<'a> = frunk_core::hlist::HCons<
+    RawFido<'a, CorigineWrapper>,
+    frunk_core::hlist::HCons<NKROBootKeyboard<'a, CorigineWrapper>, frunk_core::hlist::HNil>,
+>;
+
+/// Sends queued frame reports while the controller has a free IN buffer. Called with the USB
+/// interrupt masked or from the interrupt handler; a completed transfer raises the next
+/// interrupt, which sends the rest.
+#[cfg(feature = "board-dabao")]
+fn frames_pump(usb: &mut Bao1xUsb) {
+    let dev = usb.class.device::<crate::bao_hid::RawBao<'_, _>, _>();
+    while let Some(r) = usb.frames_tx.front() {
+        match dev.write_report(r) {
+            Ok(()) => {
+                usb.frames_tx.pop_front();
+            }
+            Err(_) => break, // WouldBlock: wait for the next interrupt
+        }
+    }
+}
 pub const SW_IRQ_MASK: u32 = 0x2;
 
 pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
@@ -329,7 +428,8 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                 let device = usb.device.borrow_mut();
                 let class = usb.class.borrow_mut();
                 let serial = usb.serial_port.borrow_mut();
-                if device.poll(&mut [class, serial as &mut dyn UsbClass<_>]) {
+                let polled = device.poll(&mut [class, serial as &mut dyn UsbClass<_>]);
+                if polled {
                     if let Ok(count) = serial.read(&mut usb.serial_rx) {
                         xous::try_send_message(
                             usb.conn,
@@ -337,6 +437,23 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                         )
                         .ok();
                     }
+                    #[cfg(feature = "board-dabao")]
+                    {
+                        let mut r = [0u8; crate::bao_hid::REPORT_LEN];
+                        if let Ok(_) = class.device::<crate::bao_hid::RawBao<'_, _>, _>().read_report(&mut r) {
+                            // never grow: a host that floods the interface loses bytes, and
+                            // the frame CRC catches the damage
+                            let data = crate::bao_hid::report_data(&r);
+                            let room = FRAMES_RX_CAP - usb.frames_rx.len();
+                            usb.frames_rx.extend(data[..data.len().min(room)].iter().copied());
+                            xous::try_send_message(
+                                usb.conn,
+                                Message::new_scalar(Opcode::IrqFramesRx.to_usize().unwrap(), 0, 0, 0, 0),
+                            )
+                            .ok();
+                        }
+                    }
+                    #[cfg(not(feature = "board-dabao"))]
                     match class.device::<NKROBootKeyboard<_>, _>().read_report() {
                         Ok(l) => {
                             usb.led_state = l;
@@ -366,6 +483,9 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                         },
                     }
                 }
+                // a finished IN transfer frees a buffer for the next frame report
+                #[cfg(feature = "board-dabao")]
+                frames_pump(usb);
                 {
                     // scoping on the hardware lock to manipulate pointer states
                     let mut hw_lock = usb.wrapper.core();
@@ -411,6 +531,17 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                 }
                 usb.irq_serviced.store(true, Ordering::SeqCst);
             }
+            #[cfg(feature = "board-dabao")]
+            Some(UsbIrqReq::FramesTx) => {
+                frames_pump(usb);
+                usb.irq_serviced.store(true, Ordering::SeqCst);
+            }
+            // dabao has no keyboard interface (the Bao frames interface took its endpoints)
+            #[cfg(feature = "board-dabao")]
+            Some(UsbIrqReq::KbdTx) => {
+                usb.kbd_tx_queue.borrow_mut().clear();
+            }
+            #[cfg(not(feature = "board-dabao"))]
             Some(UsbIrqReq::KbdTx) => {
                 let keyboard = composite.device::<NKROBootKeyboard<'_, _>, _>();
                 usb.kbd_tx_queue.borrow_mut().make_contiguous();
