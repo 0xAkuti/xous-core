@@ -65,6 +65,11 @@ fn main() -> Res<()> {
             println!("{}", hex(key.verifying_key().as_bytes()));
         }
         ["pubkey", path] => println!("{}", hex(load_key(path)?.verifying_key().as_bytes())),
+        ["image", elf, out] => {
+            let img = xous_tools::bao::elf_runtime_image(elf)?;
+            std::fs::write(out, &img)?;
+            println!("{out}: runtime image, {} bytes, code hash {}", img.len(), &hex(&xous_tools::bao::elf_code_hash(elf)?)[..16]);
+        }
         ["sign", key, elf, app_id, version, perms, out] => {
             let key = load_key(key)?;
             let mut m = Manifest::new(
@@ -88,7 +93,7 @@ fn main() -> Res<()> {
         }
         _ => {
             eprintln!(
-                "usage: bao-sign-app keygen <keyfile> | pubkey <keyfile> | sign <keyfile> <elf> <app-id> <app-version> <permissions> <out>"
+                "usage: bao-sign-app keygen <keyfile> | pubkey <keyfile> | image <elf> <out> | sign <keyfile> <elf> <app-id> <app-version> <permissions> <out>"
             );
             std::process::exit(2);
         }
