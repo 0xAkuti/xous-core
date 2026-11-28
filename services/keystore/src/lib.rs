@@ -447,6 +447,38 @@ impl Keystore {
         table.ok_or(xous::Error::InternalError)
     }
 
+    fn bao_seal_op(&self, op: Opcode, purpose: &str, data: &[u8]) -> Result<Vec<u8>, keystore_api::bao::KeyResult> {
+        use keystore_api::bao::{KeyResult, SealOp};
+        let mut page = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)
+            .map_err(|_| KeyResult::NoAnswer)?;
+        SealOp::request(unsafe { page.as_slice_mut() }, purpose.as_bytes(), data);
+        let sent = xous::send_message(
+            self.conn,
+            xous::Message::new_lend_mut(op.to_usize().unwrap(), page, None, xous::MemorySize::new(4096)),
+        );
+        let (r, out) = SealOp::result(unsafe { page.as_slice() });
+        let out = out.to_vec();
+        // the page held a secret
+        unsafe { page.as_slice_mut::<u8>()[..SealOp::LEN].fill(0) };
+        xous::unmap_memory(page).ok();
+        match (sent, r) {
+            (Ok(_), KeyResult::Ok) => Ok(out),
+            (Ok(_), r) => Err(r),
+            (Err(_), _) => Err(KeyResult::NoAnswer),
+        }
+    }
+
+    /// Seals up to 256 bytes of this app's data for `purpose` (Bao key service). Only the same
+    /// app identity can unseal the blob, on this device.
+    pub fn bao_seal(&self, purpose: &str, secret: &[u8]) -> Result<Vec<u8>, keystore_api::bao::KeyResult> {
+        self.bao_seal_op(Opcode::BaoSeal, purpose, secret)
+    }
+
+    /// Unseals a blob from `bao_seal` (same app, same purpose).
+    pub fn bao_unseal(&self, purpose: &str, blob: &[u8]) -> Result<Vec<u8>, keystore_api::bao::KeyResult> {
+        self.bao_seal_op(Opcode::BaoUnseal, purpose, blob)
+    }
+
     /// Public half of this app's X25519 key for `purpose` (Bao key service).
     pub fn bao_x25519_public(&self, purpose: &str) -> Result<[u8; 32], keystore_api::bao::KeyResult> {
         self.bao_key_op(Opcode::BaoX25519Public, purpose, &[0; 32])

@@ -55,6 +55,11 @@ pub enum Opcode {
     BaoPermissionsOf = 8195,
     /// Every detached app's identity (public). Lent-mutable page, `bao::write_app_table`.
     BaoListApps = 8196,
+    /// Encrypt a secret of the caller's under its identity and a purpose. Lent-mutable page,
+    /// `bao::SealOp`; needs `keys`.
+    BaoSeal = 8197,
+    /// Decrypt a blob from `BaoSeal`; only the same identity and purpose can. `bao::SealOp`.
+    BaoUnseal = 8198,
 
     /// Used to map unknown opcodes
     InvalidCall = 65535,

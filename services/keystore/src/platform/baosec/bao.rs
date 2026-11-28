@@ -184,4 +184,49 @@ impl KeyService {
         };
         reply(page, KeyResult::Ok, &out)
     }
+
+    /// Handles a `SealOp` page for `caller`: seals (`unseal` false) or unseals the app's
+    /// secret under `derive(identity, "seal", purpose)` with AES-256-GCM-SIV (nonce-misuse
+    /// resistant, so a weak random nonce can't reveal the key stream). Blob: `1 || nonce[12] ||
+    /// ciphertext || tag[16]`. `nonce` fills a fresh nonce (the TRNG).
+    pub fn seal(&self, caller: Option<&Identity>, page: &mut [u8], unseal: bool, nonce: impl FnOnce(&mut [u8; 12])) {
+        use aes_gcm_siv::aead::KeyInit;
+        use aes_gcm_siv::{AeadInPlace, Aes256GcmSiv, Nonce, Tag};
+        use keystore_api::bao::{KeyResult, MAX_SEAL_PLAINTEXT, SEAL_OVERHEAD, SealOp};
+        let fail = |page: &mut [u8], r: KeyResult| SealOp::answer(page, r, &[]);
+        let Some(id) = caller.filter(|id| id.verified()) else { return fail(page, KeyResult::NoIdentity) };
+        if id.permissions & bao_manifest::perm::KEYS == 0 {
+            return fail(page, KeyResult::NoPermission);
+        }
+        let Some((purpose, data)) = SealOp::parse(page) else { return fail(page, KeyResult::BadInput) };
+        let (purpose, data) = (purpose.to_vec(), zeroize::Zeroizing::new(data.to_vec()));
+        let Some(key) = self.derive(&id.identity, b"seal", &purpose) else { return fail(page, KeyResult::NotReady) };
+        let cipher = Aes256GcmSiv::new((&*key).into());
+        let aad = [&b"bao.seal.v1\0"[..], &[purpose.len() as u8], &purpose].concat();
+        if !unseal {
+            if data.len() > MAX_SEAL_PLAINTEXT {
+                return fail(page, KeyResult::BadInput);
+            }
+            let mut n = [0u8; 12];
+            nonce(&mut n);
+            let mut buf = zeroize::Zeroizing::new(data.to_vec());
+            let Ok(tag) = cipher.encrypt_in_place_detached(Nonce::from_slice(&n), &aad, &mut buf[..]) else {
+                return fail(page, KeyResult::BadInput);
+            };
+            let blob = [&[1u8][..], &n, &buf, tag.as_slice()].concat();
+            SealOp::answer(page, KeyResult::Ok, &blob);
+        } else {
+            if data.len() < SEAL_OVERHEAD || data[0] != 1 {
+                return fail(page, KeyResult::BadInput);
+            }
+            let (n, rest) = data[1..].split_at(12);
+            let (ct, tag) = rest.split_at(rest.len() - 16);
+            let mut buf = zeroize::Zeroizing::new(ct.to_vec());
+            match cipher.decrypt_in_place_detached(Nonce::from_slice(n), &aad, &mut buf[..], Tag::from_slice(tag)) {
+                Ok(()) => SealOp::answer(page, KeyResult::Ok, &buf),
+                // another app's blob, another purpose, or tampered
+                Err(_) => fail(page, KeyResult::BadInput),
+            }
+        }
+    }
 }

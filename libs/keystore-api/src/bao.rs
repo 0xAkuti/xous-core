@@ -160,6 +160,66 @@ impl KeyOp {
     }
 }
 
+/// Largest secret `BaoSeal` takes.
+pub const MAX_SEAL_PLAINTEXT: usize = 256;
+/// A sealed blob: version byte 1, nonce (12), ciphertext, tag (16).
+pub const SEAL_OVERHEAD: usize = 1 + 12 + 16;
+
+/// `BaoSeal` / `BaoUnseal` page (Bao docs/app-identity.md): an app's secrets, encrypted
+/// under a key the key service derives for the app's identity and a purpose. Little-endian:
+///
+/// | Offset | Size | Field |
+/// | --- | --- | --- |
+/// | 0 | 4 | result (`KeyResult`) |
+/// | 4 | 4 | purpose length |
+/// | 8 | 32 | purpose |
+/// | 40 | 4 | data length |
+/// | 44 | up to 285 | data: plaintext in / sealed blob out (seal), or the reverse (unseal) |
+pub struct SealOp;
+
+impl SealOp {
+    pub const DATA: usize = 44;
+    pub const LEN: usize = Self::DATA + MAX_SEAL_PLAINTEXT + SEAL_OVERHEAD;
+
+    pub fn request(page: &mut [u8], purpose: &[u8], data: &[u8]) {
+        page[..Self::LEN].fill(0);
+        page[0..4].copy_from_slice(&(KeyResult::NoAnswer as u32).to_le_bytes());
+        let n = purpose.len().min(MAX_PURPOSE);
+        page[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+        page[8..8 + n].copy_from_slice(&purpose[..n]);
+        let d = data.len().min(Self::LEN - Self::DATA);
+        page[40..44].copy_from_slice(&(d as u32).to_le_bytes());
+        page[Self::DATA..Self::DATA + d].copy_from_slice(&data[..d]);
+    }
+
+    /// (purpose, data) as the server sees them; `None` if malformed.
+    pub fn parse(page: &[u8]) -> Option<(&[u8], &[u8])> {
+        if page.len() < Self::LEN {
+            return None;
+        }
+        let n = u32::from_le_bytes(page[4..8].try_into().unwrap()) as usize;
+        let d = u32::from_le_bytes(page[40..44].try_into().unwrap()) as usize;
+        if n > MAX_PURPOSE || !valid_purpose(&page[8..8 + n]) || d > Self::LEN - Self::DATA {
+            return None;
+        }
+        Some((&page[8..8 + n], &page[Self::DATA..Self::DATA + d]))
+    }
+
+    pub fn answer(page: &mut [u8], result: KeyResult, data: &[u8]) {
+        page[0..4].copy_from_slice(&(result as u32).to_le_bytes());
+        let d = data.len().min(Self::LEN - Self::DATA);
+        page[40..44].copy_from_slice(&(d as u32).to_le_bytes());
+        page[Self::DATA..Self::LEN].fill(0);
+        page[Self::DATA..Self::DATA + d].copy_from_slice(&data[..d]);
+    }
+
+    pub fn result(page: &[u8]) -> (KeyResult, &[u8]) {
+        let r = KeyResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap()));
+        let d = (u32::from_le_bytes(page[40..44].try_into().unwrap()) as usize).min(Self::LEN - Self::DATA);
+        (r, &page[Self::DATA..Self::DATA + d])
+    }
+}
+
 /// Parses the loader's `BAO_APPS` table: per detached app in image order, hex of
 /// `pid code_hash[64]`. Returns `None` if the value is malformed.
 pub fn parse_table(hex: &str) -> Option<Vec<(u8, [u8; 64])>> {
@@ -280,6 +340,17 @@ mod tests {
         let back = Identity::read(&page).unwrap();
         assert!(back == id && back.app_id() == "org.bao.probe" && back.verified());
         assert_eq!(back.dev_pubkey, [0xcc; 32]);
+    }
+
+    #[test]
+    fn seal_op_page() {
+        let mut page = [0u8; 4096];
+        SealOp::request(&mut page, b"totp", b"secret");
+        assert_eq!(SealOp::parse(&page), Some((&b"totp"[..], &b"secret"[..])));
+        SealOp::answer(&mut page, KeyResult::Ok, &[7; 40]);
+        assert_eq!(SealOp::result(&page), (KeyResult::Ok, &[7u8; 40][..]));
+        SealOp::request(&mut page, b"Bad", b"x");
+        assert!(SealOp::parse(&page).is_none());
     }
 
     #[test]

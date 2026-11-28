@@ -287,6 +287,23 @@ pub fn keystore(sid: SID) -> ! {
                 }
             }
             #[cfg(feature = "board-dabao")]
+            Opcode::BaoSeal | Opcode::BaoUnseal => {
+                let unseal = matches!(opcode, Opcode::BaoUnseal);
+                let sender = msg.sender.pid().map(|p| p.get());
+                let caller = bao_apps.iter().find(|(pid, _)| Some(*pid) == sender).map(|(_, id)| id);
+                bao_keys.ensure_master(|| store.bao_master_secret(&mut rram));
+                if let Some(mem) = msg.body.memory_message_mut() {
+                    let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
+                    if page.len() >= keystore_api::bao::SealOp::LEN {
+                        bao_keys.seal(caller, page, unseal, |n| {
+                            let xns = xous_names::XousNames::new().unwrap();
+                            let mut trng = bao1x_hal_service::trng::Trng::new(&xns).unwrap();
+                            rand::RngCore::fill_bytes(&mut trng, n);
+                        });
+                    }
+                }
+            }
+            #[cfg(feature = "board-dabao")]
             Opcode::BaoPermissionsOf => {
                 if let Some(scalar) = msg.body.scalar_message_mut() {
                     let pid = scalar.arg1;
@@ -311,7 +328,9 @@ pub fn keystore(sid: SID) -> ! {
             | Opcode::BaoX25519Public
             | Opcode::BaoX25519Agree
             | Opcode::BaoPermissionsOf
-            | Opcode::BaoListApps => {}
+            | Opcode::BaoListApps
+            | Opcode::BaoSeal
+            | Opcode::BaoUnseal => {}
             Opcode::InvalidCall => {
                 log::error!("Invalid call in keystore: {:?}", opcode);
             }
@@ -344,6 +363,8 @@ fn caller_allowed(
             | Opcode::BaoX25519Agree
             | Opcode::BaoPermissionsOf
             | Opcode::BaoListApps
+            | Opcode::BaoSeal
+            | Opcode::BaoUnseal
     ) {
         return true;
     }
