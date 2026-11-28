@@ -33,6 +33,13 @@ const RESERVED: &[(&str, usize, usize, XousPid)] = &[
     // Header page of the apps image, with the apps' Bao manifests: the keystore reads it to
     // check app identities (identity.rs), so no app may claim it first.
     ("apps image header", APPS_HEADER, PAGE_SIZE, crate::identity::KEYSTORE_PID),
+    // the Bao app store: written and read only by the keystore
+    (
+        "app store",
+        bao1x_api::offsets::dabao::BAO_STORE_START,
+        bao1x_api::offsets::dabao::BAO_STORE_LEN,
+        crate::identity::KEYSTORE_PID,
+    ),
 ];
 
 /// The apps image starts one signature block before a page boundary, so its tags start on one.
