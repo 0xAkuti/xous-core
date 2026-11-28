@@ -1393,6 +1393,17 @@ pub fn handle_inner(pid: PID, tid: TID, in_irq: bool, call: SysCall) -> SysCallR
             use crate::platform::bao1x::PlatformCallAbi;
 
             match PlatformCallAbi::from(op) {
+                #[cfg(feature = "board-dabao")]
+                PlatformCallAbi::KillProcess => {
+                    if !bao1x_hal::board::is_service_pid(Some(pid.get() as u32)) {
+                        return Err(xous_kernel::Error::AccessDenied);
+                    }
+                    if a2 > u8::MAX as usize {
+                        return Err(xous_kernel::Error::ProcessNotFound);
+                    }
+                    let target = PID::new(a2 as u8).ok_or(xous_kernel::Error::ProcessNotFound)?;
+                    SystemServices::with_mut(|ss| ss.kill_process(target, pid)).map(|_| xous_kernel::Result::Ok)
+                }
                 #[cfg(feature = "debug-proc")]
                 PlatformCallAbi::DebugProcesses
                 | PlatformCallAbi::DebugFreeMem

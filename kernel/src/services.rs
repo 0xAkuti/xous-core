@@ -2228,6 +2228,30 @@ impl SystemServices {
 
     /// Terminate the given process. Returns the process' parent PID.
     pub fn terminate_process(&mut self, target_pid: PID) -> Result<PID, xous_kernel::Error> {
+        let parent_pid = self.terminate_process_inner(target_pid)?;
+        self.switch_to_thread(parent_pid, None).unwrap();
+        Ok(parent_pid)
+    }
+
+    /// Ends `target` on behalf of `caller` (Bao app manager, `docs/hot-install.md`): the same
+    /// cleanup as `terminate_process`, then back to the caller's address space. Only processes
+    /// started after boot; never the caller itself.
+    #[cfg(feature = "bao1x")]
+    pub fn kill_process(&mut self, target: PID, caller: PID) -> Result<(), xous_kernel::Error> {
+        if target == caller || target.get() <= BOOT_PID_MAX.load(core::sync::atomic::Ordering::Relaxed) {
+            return Err(xous_kernel::Error::AccessDenied);
+        }
+        self.get_process(target)?;
+        self.terminate_process_inner(target)?;
+        // `Process::activate` also sets the kernel's current PID (the cleanup activated other
+        // processes); restoring only the mapping left the kernel acting for the freed slot
+        self.get_process(caller)?.activate()?;
+        Ok(())
+    }
+
+    /// Frees everything `target_pid` holds and marks its slot free. Returns its parent. The
+    /// target's address space is active afterwards; callers switch away from it.
+    fn terminate_process_inner(&mut self, target_pid: PID) -> Result<PID, xous_kernel::Error> {
         println!("terminate_process: {:?}", target_pid);
         // To terminate a process, we must perform the following:
         //
@@ -2284,9 +2308,6 @@ impl SystemServices {
         process.activate()?;
         let parent_pid = process.ppid;
         process.terminate()?;
-
-        self.switch_to_thread(parent_pid, None).unwrap();
-
         Ok(parent_pid)
     }
 
