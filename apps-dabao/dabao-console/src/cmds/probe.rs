@@ -30,7 +30,7 @@ impl<'a> ShellCmdApi<'a> for Probe {
     cmd_api!(probe);
 
     fn process(&mut self, args: String, env: &mut CommonEnv) -> Result<Option<String>, xous::Error> {
-        let helpstring = "probe [map|keys|keys-write|usb|bio|pl230|sce|reboot|exit|spawn|spawn-app|all]";
+        let helpstring = "probe [map|keys|keys-write|usb|bio|pl230|sce|reboot|exit|spawn|spawn-app|age|all]";
         if args.split(' ').next() == Some("spawn") {
             for line in spawn().lines() {
                 println!("{}\r", line);
@@ -48,6 +48,7 @@ impl<'a> ShellCmdApi<'a> for Probe {
             Some("reboot") => 9,
             Some("exit") => 10,
             Some("spawn-app") => 11,
+            Some("age") => 12,
             None | Some("") | Some("all") => 6,
             _ => return Ok(Some(String::from(helpstring))),
         };

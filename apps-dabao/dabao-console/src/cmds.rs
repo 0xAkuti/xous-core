@@ -84,6 +84,8 @@ mod reboot;
 use reboot::*;
 mod probe;
 use probe::*;
+mod age;
+use age::*;
 mod test;
 use test::*;
 #[cfg(feature = "extra-cmds")]
@@ -165,6 +167,7 @@ impl CmdEnv {
         let mut ver_cmd = Ver {};
         let mut reboot_cmd = Reboot {};
         let mut probe_cmd = Probe {};
+        let mut age_cmd = Age {};
         let mut console_cmd = Test {};
         let mut i2cdetect_cmd = I2cDetect {};
 
@@ -174,6 +177,7 @@ impl CmdEnv {
             &mut ver_cmd,
             &mut reboot_cmd,
             &mut probe_cmd,
+            &mut age_cmd,
             #[cfg(feature = "extra-cmds")]
             &mut self.trng_cmd,
             &mut i2cdetect_cmd,
