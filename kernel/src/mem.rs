@@ -250,6 +250,15 @@ impl MemoryManager {
         Ok(())
     }
 
+    /// Free bytes of main RAM (Tiffin app manager: refuse an app that wouldn't fit).
+    #[cfg(all(baremetal, not(feature = "swap")))]
+    pub fn ram_free(&self) -> usize {
+        unsafe {
+            (&*(&raw const MEMORY_ALLOCATIONS))[0..self.ram_size / PAGE_SIZE].iter().filter(|o| o.is_none()).count()
+                * PAGE_SIZE
+        }
+    }
+
     /// Print the number of RAM bytes used by the specified process.
     /// This does not include memory such as peripherals and CSRs.
     #[cfg(baremetal)]

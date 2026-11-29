@@ -82,6 +82,9 @@ pub enum PlatformCallAbi {
     /// Tiffin app manager (dabao): end a process started after boot. a2 = PID. Services only.
     /// Duplicated in usb-bao1x `manager.rs`.
     KillProcess = 0x100,
+    /// Tiffin app manager (dabao): free RAM in bytes (Scalar1). Services only. Duplicated in
+    /// usb-bao1x `manager.rs`.
+    FreeMemory = 0x101,
 }
 
 impl PlatformCallAbi {
@@ -93,6 +96,7 @@ impl PlatformCallAbi {
             2 => DebugProcesses,
             3 => DebugInterrupts,
             0x100 => KillProcess,
+            0x101 => FreeMemory,
             _ => Invalid,
         }
     }

@@ -1404,6 +1404,13 @@ pub fn handle_inner(pid: PID, tid: TID, in_irq: bool, call: SysCall) -> SysCallR
                     let target = PID::new(a2 as u8).ok_or(xous_kernel::Error::ProcessNotFound)?;
                     SystemServices::with_mut(|ss| ss.kill_process(target, pid)).map(|_| xous_kernel::Result::Ok)
                 }
+                #[cfg(feature = "board-dabao")]
+                PlatformCallAbi::FreeMemory => {
+                    if !bao1x_hal::board::is_service_pid(Some(pid.get() as u32)) {
+                        return Err(xous_kernel::Error::AccessDenied);
+                    }
+                    Ok(xous_kernel::Result::Scalar1(crate::mem::MemoryManager::with(|mm| mm.ram_free())))
+                }
                 #[cfg(feature = "debug-proc")]
                 PlatformCallAbi::DebugProcesses
                 | PlatformCallAbi::DebugFreeMem
