@@ -1403,17 +1403,17 @@ impl Builder {
                 return Err("kernel image sign failed".into());
             }
 
-            // dabao: the kernel region ends where the Tiffin app store begins
+            // dabao: the kernel region ends where Tiffin's app data (then the app store) begins
             if self.board == "board-dabao" {
                 let len = std::fs::metadata(&xous_img_path)?.len() as usize;
-                let room = bao1x_api::offsets::dabao::TIFFIN_STORE_START - bao1x_api::offsets::KERNEL_START;
+                let room = bao1x_api::offsets::dabao::TIFFIN_DATA_START - bao1x_api::offsets::KERNEL_START;
                 if len > room {
                     return Err(format!(
-                        "kernel image is {len} bytes, but only {room} fit below the Tiffin app store"
+                        "kernel image is {len} bytes, but only {room} fit below the Tiffin app data"
                     )
                     .into());
                 }
-                println!("Kernel image {len} bytes; {} left below the Tiffin app store", room - len);
+                println!("Kernel image {len} bytes; {} left below the Tiffin app data", room - len);
             }
             println!();
             println!("Signed loader at {}", loader_bin.display());

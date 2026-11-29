@@ -41,6 +41,9 @@ pub fn keystore(sid: SID) -> ! {
     // apps the owner approved to start at boot (docs/app-store.md)
     #[cfg(feature = "board-dabao")]
     let mut app_store = super::appstore::AppStore::new(&mut rram);
+    // small records apps keep on the device (docs/app-data.md)
+    #[cfg(feature = "board-dabao")]
+    let mut app_data = super::appdata::AppData::new(&mut rram);
     #[cfg(feature = "board-dabao")]
     let mut tiffin_keys = super::tiffin::KeyService::new(store.tiffin_master_secret(&mut rram), store.is_developer());
     #[cfg(feature = "board-dabao")]
@@ -372,6 +375,29 @@ pub fn keystore(sid: SID) -> ! {
                 }
             }
             #[cfg(feature = "board-dabao")]
+            Opcode::TiffinData => {
+                let sender = msg.sender.pid().map(|p| p.get());
+                let caller = tiffin_apps.iter().find(|(pid, _)| Some(*pid) == sender).map(|(_, id)| id);
+                tiffin_keys.ensure_master(|| store.tiffin_master_secret(&mut rram));
+                if let Some(mem) = msg.body.memory_message_mut() {
+                    let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
+                    if page.len() >= keystore_api::tiffin_data::data_op::LEN {
+                        match app_data.as_mut() {
+                            Some(d) => d.handle(caller, page, &mut rram, &tiffin_keys, |n| {
+                                let xns = xous_names::XousNames::new().unwrap();
+                                let mut trng = bao1x_hal_service::trng::Trng::new(&xns).unwrap();
+                                rand::RngCore::fill_bytes(&mut trng, n);
+                            }),
+                            None => keystore_api::tiffin_data::data_op::answer(
+                                page,
+                                keystore_api::tiffin_data::data_op::NOT_READY,
+                                &[],
+                            ),
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "board-dabao")]
             Opcode::TiffinPermissionsOf => {
                 if let Some(scalar) = msg.body.scalar_message_mut() {
                     let pid = scalar.arg1;
@@ -403,6 +429,7 @@ pub fn keystore(sid: SID) -> ! {
             | Opcode::TiffinP256Public
             | Opcode::TiffinP256Sign
             | Opcode::TiffinRandom
+            | Opcode::TiffinData
             | Opcode::TiffinRegisterApp
             | Opcode::TiffinUnregisterApp
             | Opcode::TiffinStore => {}
@@ -443,6 +470,7 @@ fn caller_allowed(
             | Opcode::TiffinP256Public
             | Opcode::TiffinP256Sign
             | Opcode::TiffinRandom
+            | Opcode::TiffinData
     ) {
         return true;
     }

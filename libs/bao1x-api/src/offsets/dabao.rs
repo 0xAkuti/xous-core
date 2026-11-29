@@ -36,6 +36,13 @@ pub const TIFFIN_STORE_LEN: usize = TIFFIN_STORE_SLOTS * TIFFIN_STORE_SLOT_LEN;
 pub const TIFFIN_STORE_START: usize = (APP_RRAM_START & !0xFFF) - TIFFIN_STORE_LEN;
 const _: () = assert!(TIFFIN_STORE_START % 0x1000 == 0 && TIFFIN_STORE_START + TIFFIN_STORE_LEN <= APP_RRAM_START);
 
+/// Tiffin app data (Tiffin `docs/app-data.md`): small sealed records apps keep on the device,
+/// in 512-byte slots. Just below the app store; the kernel image must end before it (xtask
+/// checks), and the loader reserves it for the keystore (PID 3).
+pub const TIFFIN_DATA_LEN: usize = 0x1_0000;
+pub const TIFFIN_DATA_START: usize = TIFFIN_STORE_START - TIFFIN_DATA_LEN;
+const _: () = assert!(TIFFIN_DATA_START % 0x1000 == 0);
+
 // Regulator voltage target at boot
 pub const CPU_VDD_LDO_BOOT_MV: u32 = 810;
 pub const DEFAULT_FCLK_FREQUENCY: u32 = 700_000_000;

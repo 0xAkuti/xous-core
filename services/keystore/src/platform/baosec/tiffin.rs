@@ -203,6 +203,11 @@ impl KeyService {
         Some(out)
     }
 
+    /// The key sealing `identity`'s records on the device (`appdata.rs`).
+    pub fn data_key(&self, identity: &[u8; 32]) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        self.derive(identity, b"data", b"")
+    }
+
     /// Handles a `KeyOp` page for `caller` (None: not a detached app). `agree` selects
     /// `TiffinX25519Agree` over `TiffinX25519Public`.
     pub fn x25519(&self, caller: Option<&Identity>, page: &mut [u8], agree: bool) {

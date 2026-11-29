@@ -1,4 +1,6 @@
 #[cfg(feature = "board-dabao")]
+pub mod appdata;
+#[cfg(feature = "board-dabao")]
 pub mod appstore;
 #[cfg(feature = "board-dabao")]
 pub mod tiffin;

@@ -40,6 +40,13 @@ const RESERVED: &[(&str, usize, usize, XousPid)] = &[
         bao1x_api::offsets::dabao::TIFFIN_STORE_LEN,
         crate::identity::KEYSTORE_PID,
     ),
+    // Tiffin app data: written and read only by the keystore
+    (
+        "app data",
+        bao1x_api::offsets::dabao::TIFFIN_DATA_START,
+        bao1x_api::offsets::dabao::TIFFIN_DATA_LEN,
+        crate::identity::KEYSTORE_PID,
+    ),
 ];
 
 /// The apps image starts one signature block before a page boundary, so its tags start on one.

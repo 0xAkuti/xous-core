@@ -78,6 +78,9 @@ pub enum Opcode {
     TiffinP256Sign = 8203,
     /// 32 bytes from the TRNG, for verified apps. Lent-mutable page, `tiffin::RandomOp`.
     TiffinRandom = 8204,
+    /// The caller's records on the device (`tiffin_data`): read, write, delete, list, room.
+    /// Lent-mutable page (`tiffin_data::data_op`); needs a verified identity with `storage`.
+    TiffinData = 8205,
 
     /// Used to map unknown opcodes
     InvalidCall = 65535,
