@@ -32,6 +32,9 @@ pub const IFRAM1_RESERVED_PAGE_RANGE: [usize; 2] = [31 - 23, 31];
 pub use bao1x_api::offsets::dabao::*;
 pub use bao1x_api::offsets::*;
 
+/// BIO pin of the touch pad apps' `user-presence` waits for (PB1; usb-bao1x `touch.rs`).
+pub const PRESENCE_TOUCH_BIO_PIN: u8 = 1;
+
 const SE0_PIN: u8 = 13;
 const SE0_PORT: IoxPort = IoxPort::PC;
 /// Sets the SE0 pin to drive and returns the port number. Note this side-effects the boot switch reading.

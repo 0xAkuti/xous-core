@@ -14,6 +14,8 @@ mod fido;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod presence;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
+mod touch;
+#[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod manager;
 
 #[derive(num_derive::FromPrimitive, num_derive::ToPrimitive, Debug)]
@@ -319,6 +321,9 @@ pub(crate) fn main_hw() -> ! {
         tt.sleep_ms(3000).ok();
         xous::send_message(cid, xous::Message::new_scalar(Opcode::StoreBoot.to_usize().unwrap(), 0, 0, 0, 0)).ok();
     });
+    // the presence touch pad (touch.rs), started on first use
+    #[cfg(feature = "board-dabao")]
+    let mut touch_pad = touch::Touch::new();
     // FIDO/presence ticker (fido.rs): sends FidoTick every presence::TICK_MS while `ticking`
     #[cfg(feature = "board-dabao")]
     let ticking = Arc::new(AtomicBool::new(false));
@@ -622,9 +627,11 @@ pub(crate) fn main_hw() -> ! {
             #[cfg(feature = "board-dabao")]
             Opcode::FidoTick => {
                 let resets = cu.resets.load(Ordering::SeqCst);
+                let now = tt.elapsed_ms();
                 router.fido.tick(
-                    tt.elapsed_ms(),
+                    now,
                     || iox.get_gpio_pin_value(se0_port, se0_pin) == bao1x_api::IoxValue::Low,
+                    || touch_pad.sample(now),
                     resets,
                 );
                 set_ticking(router.fido.active());

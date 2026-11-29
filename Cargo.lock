@@ -7500,10 +7500,12 @@ dependencies = [
 name = "usb-bao1x"
 version = "0.1.0"
 dependencies = [
+ "arbitrary-int",
  "bao1x-api 0.1.4",
  "bao1x-emu",
  "bao1x-hal",
  "bao1x-hal-service",
+ "bio-lib",
  "frunk_core",
  "keystore-api",
  "locales",

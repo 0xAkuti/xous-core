@@ -6,7 +6,7 @@
 //! the key service's app table (then the next `fido` app may take it). Reports are 64 bytes
 //! both ways; CTAPHID framing is the app's business. Report contents are never logged.
 //!
-//! Apps with `user-presence` wait for a PROG press (`presence.rs`).
+//! Apps with `user-presence` wait for a touch of the PB1 pad or a PROG press (`presence.rs`).
 
 use std::collections::VecDeque;
 
@@ -155,15 +155,26 @@ impl FidoPort {
         }
     }
 
-    /// Called every `presence::TICK_MS` while `active()`. `pin_low` samples PROG (only called
-    /// while presence needs it); `resets` counts USB bus resets.
-    pub fn tick(&mut self, now: u64, pin_low: impl FnOnce() -> bool, resets: u32) {
+    /// Called every `presence::TICK_MS` while `active()`. `pin_low` samples PROG and `touch`
+    /// the touch pad (both only called while presence needs them); `resets` counts USB bus
+    /// resets.
+    pub fn tick(
+        &mut self,
+        now: u64,
+        pin_low: impl FnOnce() -> bool,
+        touch: impl FnOnce() -> crate::touch::Sample,
+        resets: u32,
+    ) {
         if self.rx_wait.as_ref().map_or(false, |(_, d)| now >= *d) {
             let (env, _) = self.rx_wait.take().unwrap();
             answer(env, page::TIMEOUT, None);
         }
         if self.presence.active() {
-            if let Some(a) = self.presence.tick(now, pin_low(), resets) {
+            let t = touch();
+            if t.restarted {
+                self.presence.touch_restarted();
+            }
+            if let Some(a) = self.presence.tick(now, pin_low(), t.touched, resets) {
                 self.answer_presence(a);
             }
         }

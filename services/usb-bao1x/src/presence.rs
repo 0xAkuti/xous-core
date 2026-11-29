@@ -1,5 +1,9 @@
-//! User presence on the Dabao: a press of the PROG button (Tiffin `docs/fido.md`).
-//! Security-critical.
+//! User presence on the Dabao: a touch of the PB1 pin, or a press of the PROG button (Tiffin
+//! `docs/fido.md`). Security-critical.
+//!
+//! A touch is sensed capacitively and leaves USB alone: it answers the waiting request and
+//! nothing more. It counts only after the sensor was seen untouched, so a sensor stuck at
+//! "touched" (or calibrated with a finger on it) approves nothing by itself.
 //!
 //! PROG shares its pin with the USB switch's SE0 control, so a press disconnects USB until the
 //! button is released, and the host resets the bus when the device comes back. The request
@@ -8,7 +12,7 @@
 //! the bus was reset after it, it approves one more request within `GRANT_MS` of that reset.
 //! A press while nothing waits approves nothing; a press without a bus reset leaves no grant.
 //!
-//! Pure logic: the caller samples the pin and counts bus resets.
+//! Pure logic: the caller samples the pin and the sensor and counts bus resets.
 
 /// How often the pin is sampled while someone waits (and while a press is being followed).
 pub const TICK_MS: u64 = 20;
@@ -22,6 +26,8 @@ pub const MAX_WAIT_MS: u64 = 30_000;
 const RESET_WINDOW_MS: u64 = 15_000;
 /// Samples the pin must read low in a row (debounce).
 const PRESS_SAMPLES: u8 = 2;
+/// Touch sensor samples that must read touched in a row.
+const TOUCH_SAMPLES: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
@@ -41,10 +47,15 @@ pub struct Presence {
     /// A press that answered a waiter: (time, bus resets then).
     press: Option<(u64, u32)>,
     grant_until: Option<u64>,
+    touch_on: u8,
+    /// This touch already answered a waiter, or the sensor hasn't been seen untouched yet.
+    touch_used: bool,
 }
 
 impl Presence {
-    pub const fn new() -> Self { Presence { waiter: None, low: 0, used: false, press: None, grant_until: None } }
+    pub const fn new() -> Self {
+        Presence { waiter: None, low: 0, used: false, press: None, grant_until: None, touch_on: 0, touch_used: true }
+    }
 
     /// An app asks for a press within `timeout_ms`. `Some`: answered now; `None`: it waits
     /// (answered by `tick` or `forget`).
@@ -61,14 +72,25 @@ impl Presence {
         None
     }
 
-    /// One pin sample (`pin_low`: PROG pressed) and the bus reset count. Returns the answer for
-    /// the waiting app, if it has one now.
-    pub fn tick(&mut self, now: u64, pin_low: bool, resets: u32) -> Option<Answer> {
+    /// One pin sample (`pin_low`: PROG pressed), a touch sensor sample if one was taken
+    /// (`touched`), and the bus reset count. Returns the answer for the waiting app, if it has
+    /// one now.
+    pub fn tick(&mut self, now: u64, pin_low: bool, touched: Option<bool>, resets: u32) -> Option<Answer> {
         self.low = if pin_low { self.low.saturating_add(1) } else { 0 };
         if self.low == 0 {
             self.used = false;
         }
         let mut answer = None;
+        if let Some(t) = touched {
+            self.touch_on = if t { self.touch_on.saturating_add(1) } else { 0 };
+            if !t {
+                self.touch_used = false;
+            }
+            if self.touch_on >= TOUCH_SAMPLES && !self.touch_used && self.waiter.take().is_some() {
+                self.touch_used = true;
+                answer = Some(Answer::Pressed);
+            }
+        }
         if self.low >= PRESS_SAMPLES && !self.used {
             if self.waiter.take().is_some() {
                 self.used = true;
@@ -115,7 +137,13 @@ impl Presence {
     pub fn waiting(&self) -> bool { self.waiter.is_some() }
 
     /// Whether `tick` must keep being called.
-    pub fn active(&self) -> bool { self.waiter.is_some() || self.press.is_some() || self.low > 0 }
+    pub fn active(&self) -> bool { self.waiter.is_some() || self.press.is_some() || self.low > 0 || self.touch_on > 0 }
+
+    /// The sensor was (re)started: it must be seen untouched before a touch counts.
+    pub fn touch_restarted(&mut self) {
+        self.touch_on = 0;
+        self.touch_used = true;
+    }
 }
 
 #[cfg(test)]
@@ -126,7 +154,7 @@ mod tests {
         let mut out = vec![];
         for _ in 0..5 {
             *t += TICK_MS;
-            out.extend(p.tick(*t, true, resets));
+            out.extend(p.tick(*t, true, None, resets));
         }
         out
     }
@@ -138,7 +166,7 @@ mod tests {
         assert_eq!(press(&mut p, &mut t, 7), vec![Answer::Pressed]);
         // released, then the host resets the bus
         t += 500;
-        assert_eq!(p.tick(t, false, 8), None);
+        assert_eq!(p.tick(t, false, None, 8), None);
         assert_eq!(p.wait(5, t + 1000, 30_000), Some(Answer::Pressed));
         // only one
         assert_eq!(p.wait(5, t + 2000, 30_000), None);
@@ -151,7 +179,7 @@ mod tests {
         assert_eq!(press(&mut p, &mut t, 7), vec![Answer::Pressed]);
         for _ in 0..1000 {
             t += TICK_MS;
-            p.tick(t, false, 7);
+            p.tick(t, false, None, 7);
         }
         assert!(!p.active());
         assert_eq!(p.wait(5, t, 30_000), None);
@@ -162,7 +190,7 @@ mod tests {
         let (mut p, mut t) = (Presence::new(), 0);
         assert!(press(&mut p, &mut t, 7).is_empty());
         t += 100;
-        p.tick(t, false, 8);
+        p.tick(t, false, None, 8);
         assert_eq!(p.wait(5, t, 30_000), None);
     }
 
@@ -172,7 +200,7 @@ mod tests {
         p.wait(5, t, 30_000);
         press(&mut p, &mut t, 1);
         t += 100;
-        p.tick(t, false, 2);
+        p.tick(t, false, None, 2);
         assert_eq!(p.wait(5, t + GRANT_MS + 1, 30_000), None);
     }
 
@@ -181,8 +209,8 @@ mod tests {
         let mut p = Presence::new();
         assert_eq!(p.wait(5, 0, 1000), None);
         assert_eq!(p.wait(6, 10, 1000), Some(Answer::Busy));
-        assert_eq!(p.tick(999, false, 0), None);
-        assert_eq!(p.tick(1000, false, 0), Some(Answer::Timeout));
+        assert_eq!(p.tick(999, false, None, 0), None);
+        assert_eq!(p.tick(1000, false, None, 0), Some(Answer::Timeout));
         p.wait(5, 2000, 1000);
         assert!(!p.forget(6));
         assert!(p.forget(5));
@@ -202,25 +230,82 @@ mod tests {
     fn a_hold_that_begins_between_waits_counts_once() {
         let mut p = Presence::new();
         p.wait(5, 0, 100);
-        assert_eq!(p.tick(80, false, 0), None);
-        assert_eq!(p.tick(100, true, 0), Some(Answer::Timeout));
+        assert_eq!(p.tick(80, false, None, 0), None);
+        assert_eq!(p.tick(100, true, None, 0), Some(Answer::Timeout));
         // held into the next wait
         assert_eq!(p.wait(5, 105, 100), None);
-        assert_eq!(p.tick(120, true, 0), Some(Answer::Pressed));
+        assert_eq!(p.tick(120, true, None, 0), Some(Answer::Pressed));
         // still held: the next wait isn't answered by the same hold
         assert_eq!(p.wait(5, 130, 100), None);
-        assert_eq!(p.tick(140, true, 0), None);
-        assert_eq!(p.tick(160, false, 0), None);
-        assert_eq!(p.tick(180, true, 0), None);
-        assert_eq!(p.tick(200, true, 0), Some(Answer::Pressed));
+        assert_eq!(p.tick(140, true, None, 0), None);
+        assert_eq!(p.tick(160, false, None, 0), None);
+        assert_eq!(p.tick(180, true, None, 0), None);
+        assert_eq!(p.tick(200, true, None, 0), Some(Answer::Pressed));
+    }
+
+    fn touch(p: &mut Presence, t: &mut u64, on: bool, n: usize) -> Vec<Answer> {
+        let mut out = vec![];
+        for _ in 0..n {
+            *t += 3 * TICK_MS;
+            out.extend(p.tick(*t, false, Some(on), 0));
+        }
+        out
+    }
+
+    #[test]
+    fn a_touch_answers_the_waiter_and_leaves_no_grant() {
+        let (mut p, mut t) = (Presence::new(), 0);
+        assert!(touch(&mut p, &mut t, false, 2).is_empty());
+        p.wait(5, t, 30_000);
+        assert_eq!(touch(&mut p, &mut t, true, 3), vec![Answer::Pressed]);
+        assert!(touch(&mut p, &mut t, false, 2).is_empty());
+        assert_eq!(p.wait(5, t, 30_000), None);
+        assert!(p.waiting());
+    }
+
+    #[test]
+    fn a_touch_counts_once_until_released() {
+        let (mut p, mut t) = (Presence::new(), 0);
+        touch(&mut p, &mut t, false, 1);
+        p.wait(5, t, 30_000);
+        assert_eq!(touch(&mut p, &mut t, true, 2), vec![Answer::Pressed]);
+        p.wait(5, t, 30_000);
+        assert!(touch(&mut p, &mut t, true, 10).is_empty());
+        touch(&mut p, &mut t, false, 1);
+        assert_eq!(touch(&mut p, &mut t, true, 2), vec![Answer::Pressed]);
+    }
+
+    #[test]
+    fn a_sensor_never_seen_untouched_approves_nothing() {
+        let (mut p, mut t) = (Presence::new(), 0);
+        p.wait(5, t, 30_000);
+        assert!(touch(&mut p, &mut t, true, 50).is_empty());
+        // restarted (recalibrated) while touched: the same
+        p.touch_restarted();
+        assert!(touch(&mut p, &mut t, true, 50).is_empty());
+        assert!(p.waiting());
+    }
+
+    #[test]
+    fn a_touch_between_waits_counts_for_the_next_and_a_blip_does_not() {
+        let (mut p, mut t) = (Presence::new(), 0);
+        touch(&mut p, &mut t, false, 1);
+        assert!(touch(&mut p, &mut t, true, 1).is_empty());
+        p.wait(5, t, 30_000);
+        assert_eq!(touch(&mut p, &mut t, true, 1), vec![Answer::Pressed]);
+        touch(&mut p, &mut t, false, 1);
+        p.wait(5, t, 30_000);
+        assert!(touch(&mut p, &mut t, true, 1).is_empty());
+        assert!(touch(&mut p, &mut t, false, 1).is_empty());
+        assert!(p.waiting());
     }
 
     #[test]
     fn a_bounce_is_not_a_press() {
         let mut p = Presence::new();
         p.wait(5, 0, 30_000);
-        assert_eq!(p.tick(20, true, 0), None);
-        assert_eq!(p.tick(40, false, 0), None);
+        assert_eq!(p.tick(20, true, None, 0), None);
+        assert_eq!(p.tick(40, false, None, 0), None);
         assert!(p.waiting());
     }
 }
