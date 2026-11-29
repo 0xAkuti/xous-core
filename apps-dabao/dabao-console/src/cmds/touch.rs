@@ -31,7 +31,10 @@ impl<'a> ShellCmdApi<'a> for Touch {
                     }
                 }
                 "monitor" => {
-                    let mut captouch = bio_lib::captouch::Captouch::new(self.pin, None).unwrap();
+                    let Ok(mut captouch) = bio_lib::captouch::Captouch::new(self.pin, None) else {
+                        // e.g. usb-bao1x holds PB1 for user presence
+                        return Ok(Some("touch: the pin or a BIO core is in use".to_string()));
+                    };
                     captouch.calibrate(None).unwrap();
                     loop {
                         log::info!("{}", captouch.raw_status());
@@ -39,14 +42,20 @@ impl<'a> ShellCmdApi<'a> for Touch {
                     }
                 }
                 "wait-touch" => {
-                    let mut captouch = bio_lib::captouch::Captouch::new(self.pin, None).unwrap();
+                    let Ok(mut captouch) = bio_lib::captouch::Captouch::new(self.pin, None) else {
+                        // e.g. usb-bao1x holds PB1 for user presence
+                        return Ok(Some("touch: the pin or a BIO core is in use".to_string()));
+                    };
                     captouch.calibrate(None).unwrap();
                     log::info!("waiting for touch");
                     captouch.wait_touch(None).unwrap();
                     log::info!("touch!");
                 }
                 "wait-release" => {
-                    let mut captouch = bio_lib::captouch::Captouch::new(self.pin, None).unwrap();
+                    let Ok(mut captouch) = bio_lib::captouch::Captouch::new(self.pin, None) else {
+                        // e.g. usb-bao1x holds PB1 for user presence
+                        return Ok(Some("touch: the pin or a BIO core is in use".to_string()));
+                    };
                     captouch.calibrate(None).unwrap();
                     log::info!("Touch and hold...");
                     captouch.wait_touch(None).unwrap();
@@ -56,7 +65,10 @@ impl<'a> ShellCmdApi<'a> for Touch {
                     log::info!("release!");
                 }
                 "touch-release" => {
-                    let mut captouch = bio_lib::captouch::Captouch::new(self.pin, None).unwrap();
+                    let Ok(mut captouch) = bio_lib::captouch::Captouch::new(self.pin, None) else {
+                        // e.g. usb-bao1x holds PB1 for user presence
+                        return Ok(Some("touch: the pin or a BIO core is in use".to_string()));
+                    };
                     captouch.calibrate(None).unwrap();
                     log::info!("touch and release...");
                     captouch.wait_touch_and_release(None).unwrap();
