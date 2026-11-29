@@ -44,6 +44,8 @@ pub mod perm {
     /// The app is the device's FIDO security key: it gets the FIDO HID interface (browsers'
     /// WebAuthn traffic). Only one running app can hold it.
     pub const FIDO: u32 = 1 << 3;
+    /// The app may keep small records on the device (`docs/app-data.md`), sealed for it.
+    pub const STORAGE: u32 = 1 << 4;
 
     // System permissions, for development tools like dabao-console. They replace trust by
     // position in the image; only the owner's bundle signature decides who gets them.
@@ -61,6 +63,7 @@ pub mod perm {
         ("usb-frames", USB_FRAMES),
         ("user-presence", USER_PRESENCE),
         ("fido", FIDO),
+        ("storage", STORAGE),
         ("host-console", HOST_CONSOLE),
         ("reset", RESET),
         ("keystore-admin", KEYSTORE_ADMIN),
