@@ -60,17 +60,62 @@ const MAX_SECTIONS: usize = 32;
 const PAGE: usize = 4096;
 /// User code must stay below the stack and the kernel's fixed regions.
 const MAX_VIRT: u32 = 0x4000_0000;
-/// Kernel `PlatformCallAbi::KillProcess` (kernel/src/platform/bao1x/mod.rs).
+/// Kernel `PlatformCallAbi::KillProcess` and `FreeMemory` (kernel/src/platform/bao1x/mod.rs).
 const PLATFORM_KILL_PROCESS: usize = 0x100;
+const PLATFORM_FREE_MEMORY: usize = 0x101;
+/// RAM left free for the new app's stack and heap and for everyone else's growth. Running out
+/// hangs the device (a page fault the kernel can't serve), so the manager refuses instead.
+const RESERVE: usize = 128 * 1024;
 const SYSCALL_RECEIVE_MESSAGE: u32 = 15;
 
+/// An app image being uploaded or read from the store. It has pages of its own, not the heap
+/// (which never shrinks): dropping it zeroes them and gives them back.
 pub struct Upload {
+    mem: xous::MemoryRange,
     total: usize,
-    buf: Vec<u8>,
+    len: usize,
 }
 
 impl Upload {
-    fn drop_secretly(mut self) { self.buf.fill(0); }
+    fn new(total: usize) -> Option<Upload> {
+        let size = (total.max(1) + PAGE - 1) & !(PAGE - 1);
+        let mem = xous::map_memory(None, None, size, xous::MemoryFlags::R | xous::MemoryFlags::W).ok()?;
+        Some(Upload { mem, total, len: 0 })
+    }
+
+    fn complete(&self) -> bool { self.len == self.total }
+
+    /// Appends the part at `off`: false unless it follows the previous one and fits.
+    fn put(&mut self, off: usize, data: &[u8]) -> bool {
+        if off != self.len || off + data.len() > self.total {
+            return false;
+        }
+        let buf: &mut [u8] = unsafe { self.mem.as_slice_mut() };
+        buf[off..off + data.len()].copy_from_slice(data);
+        self.len += data.len();
+        true
+    }
+
+    fn bytes(&self) -> &[u8] {
+        let buf: &[u8] = unsafe { self.mem.as_slice() };
+        &buf[..self.len]
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        let buf: &mut [u8] = unsafe { self.mem.as_slice_mut() };
+        buf.fill(0);
+        xous::unmap_memory(self.mem).ok();
+    }
+}
+
+/// Free RAM in bytes, if the kernel says.
+fn free_memory() -> Option<usize> {
+    match xous::rsyscall(xous::SysCall::PlatformSpecific(PLATFORM_FREE_MEMORY, 0, 0, 0, 0, 0, 0)) {
+        Ok(xous::Result::Scalar1(n)) => Some(n),
+        _ => None,
+    }
 }
 
 /// (entry point, sections, data) of a runtime image.
@@ -135,23 +180,21 @@ impl Router {
                 if total > MAX_IMAGE {
                     return status(ST_TOO_LARGE);
                 }
-                if let Some(old) = self.upload.take() {
-                    old.drop_secretly();
+                self.upload = None;
+                match Upload::new(total) {
+                    Some(up) => {
+                        self.upload = Some(up);
+                        status(ST_OK)
+                    }
+                    None => status(ST_NO_MEMORY),
                 }
-                let mut buf = Vec::new();
-                if buf.try_reserve_exact(total).is_err() {
-                    return status(ST_NO_MEMORY);
-                }
-                self.upload = Some(Upload { total, buf });
-                status(ST_OK)
             }
             Some(&OP_CHUNK) if p.len() > 5 => {
                 let off = u32::from_le_bytes(p[1..5].try_into().unwrap()) as usize;
                 let Some(up) = self.upload.as_mut() else { return status(ST_BAD_REQUEST) };
-                if off != up.buf.len() || off + p.len() - 5 > up.total {
+                if !up.put(off, &p[5..]) {
                     return status(ST_BAD_REQUEST);
                 }
-                up.buf.extend_from_slice(&p[5..]);
                 status(ST_OK)
             }
             Some(&OP_COMMIT) if p.len() == 1 + 240 => match self.commit(&p[1..]) {
@@ -171,18 +214,16 @@ impl Router {
 
     fn commit(&mut self, manifest: &[u8]) -> Result<(u8, [u8; 32]), u8> {
         let up = self.upload.take().ok_or(ST_BAD_REQUEST)?;
-        if up.buf.len() != up.total {
-            up.drop_secretly();
+        if !up.complete() {
             return Err(ST_BAD_REQUEST);
         }
-        let r = self.start_app(&up.buf, manifest);
-        up.drop_secretly();
-        r
+        self.start_app(up, manifest)
     }
 
-    /// Starts an app from its runtime image: the uploaded one, or one from the app store.
-    pub(crate) fn start_app(&mut self, image: &[u8], manifest: &[u8]) -> Result<(u8, [u8; 32]), u8> {
-        let Some((entry, sections, data)) = parse_image(image) else { return Err(ST_BAD_IMAGE) };
+    /// Starts an app from its runtime image: the uploaded one, or one from the app store. The
+    /// image's pages are given back before the app runs.
+    pub(crate) fn start_app(&mut self, image: Upload, manifest: &[u8]) -> Result<(u8, [u8; 32]), u8> {
+        let Some((entry, sections, data)) = parse_image(image.bytes()) else { return Err(ST_BAD_IMAGE) };
         let hash = tiffin_manifest::code_hash::<sha2::Sha512>(entry, sections.iter().copied(), data);
         // cheap checks first; the key service checks again, with the signature
         let m = tiffin_manifest::Manifest::parse(manifest).map_err(|_| ST_BAD_IMAGE)?;
@@ -204,6 +245,13 @@ impl Router {
         if span > MAX_SPAN {
             return Err(ST_TOO_LARGE);
         }
+        // the block is filled while the image is still here; then the image's pages go back
+        if let Some(free) = free_memory() {
+            if free < span + 8 * PAGE || free + image.mem.len() < span + RESERVE {
+                log::warn!("manager: not enough RAM ({} k free, {} k needed)", free / 1024, (span + RESERVE) / 1024);
+                return Err(ST_NO_MEMORY);
+            }
+        }
         let mut mem = xous::map_memory(None, None, span, xous::MemoryFlags::R | xous::MemoryFlags::W | xous::MemoryFlags::X)
             .map_err(|_| ST_NO_MEMORY)?;
         {
@@ -222,6 +270,7 @@ impl Router {
                 flat[hi - lo + 4 * i..hi - lo + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
             }
         }
+        drop(image);
         let init = xous::ProcessInit {
             stack: unsafe { xous::MemoryRange::new(0x8000_0000 - 131072, 131072).unwrap() },
             text: mem,
@@ -285,16 +334,20 @@ impl Router {
         }
     }
 
+    /// Stores the upload, which stays for the commit that starts it.
     fn persist(&mut self, sig: &[u8], manifest: &[u8]) -> Vec<u8> {
-        let image = match self.upload.as_ref() {
-            Some(up) if up.buf.len() == up.total => up.buf.clone(),
-            _ => return status(ST_BAD_REQUEST),
-        };
+        let Some(up) = self.upload.take() else { return status(ST_BAD_REQUEST) };
+        let r = if up.complete() { self.persist_image(up.bytes(), sig, manifest) } else { status(ST_BAD_REQUEST) };
+        self.upload = Some(up);
+        r
+    }
+
+    fn persist_image(&mut self, image: &[u8], sig: &[u8], manifest: &[u8]) -> Vec<u8> {
         let hash: [u8; 64] = {
             use sha2::Digest;
             let mut h = sha2::Sha512::new();
             h.update(manifest);
-            h.update(&image);
+            h.update(image);
             h.finalize().into()
         };
         let begun = self.keystore_store(store_op::BEGIN, |pg| {
@@ -361,25 +414,23 @@ impl Router {
     /// At boot: starts every app in the store, through the same checks as `tiffin load`.
     pub fn boot_store(&mut self) {
         for (slot, len, manifest) in self.stored() {
-            let mut image = Vec::new();
-            if image.try_reserve_exact(len).is_err() {
+            let Some(mut image) = Upload::new(len) else {
                 log::warn!("manager: no memory for stored app in slot {}", slot);
                 continue;
-            }
+            };
             let mut ok = true;
-            while image.len() < len {
-                let off = image.len();
+            while !image.complete() {
+                let off = image.len;
                 match self.keystore_store(store_op::READ, |pg| {
                     pg[8] = slot;
                     pg[12..16].copy_from_slice(&(off as u32).to_le_bytes());
                 }) {
                     Ok(pg) => {
                         let n = u32::from_le_bytes(pg[16..20].try_into().unwrap()) as usize;
-                        if n == 0 || n > STORE_CHUNK {
+                        if n == 0 || n > STORE_CHUNK || !image.put(off, &pg[20..20 + n]) {
                             ok = false;
                             break;
                         }
-                        image.extend_from_slice(&pg[20..20 + n]);
                     }
                     Err(_) => {
                         ok = false;
@@ -391,7 +442,7 @@ impl Router {
                 log::warn!("manager: can't read stored app in slot {}", slot);
                 continue;
             }
-            match self.start_app(&image, &manifest) {
+            match self.start_app(image, &manifest) {
                 Ok((pid, _)) => log::info!("manager: started stored app from slot {} as PID {}", slot, pid),
                 Err(e) => log::warn!("manager: stored app in slot {} didn't start (status {})", slot, e),
             }
