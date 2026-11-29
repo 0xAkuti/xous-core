@@ -41,6 +41,9 @@ pub mod perm {
     pub const USB_FRAMES: u32 = 1 << 1;
     /// The app may ask for a touch (user presence).
     pub const USER_PRESENCE: u32 = 1 << 2;
+    /// The app is the device's FIDO security key: it gets the FIDO HID interface (browsers'
+    /// WebAuthn traffic). Only one running app can hold it.
+    pub const FIDO: u32 = 1 << 3;
 
     // System permissions, for development tools like dabao-console. They replace trust by
     // position in the image; only the owner's bundle signature decides who gets them.
@@ -57,6 +60,7 @@ pub mod perm {
         ("keys", KEYS),
         ("usb-frames", USB_FRAMES),
         ("user-presence", USER_PRESENCE),
+        ("fido", FIDO),
         ("host-console", HOST_CONSOLE),
         ("reset", RESET),
         ("keystore-admin", KEYSTORE_ADMIN),

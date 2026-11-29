@@ -20,7 +20,7 @@
 //! never runs a single instruction with the previous app's identity.
 //!
 //! Who may load: anyone who can open the frames interface (the host tool asks the owner).
-//! Runtime apps can only get `keys`, `usb-frames`, `user-presence`.
+//! Runtime apps can only get `keys`, `usb-frames`, `user-presence`, `fido`.
 
 use keystore_api::tiffin::{STORE_CHUNK, STORE_LIST_ENTRY, StoreResult, store_op};
 
