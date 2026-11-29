@@ -160,6 +160,70 @@ impl KeyOp {
     }
 }
 
+/// `TiffinP256Public` / `TiffinP256Sign` page: a P-256 key the key service derives for the
+/// caller's identity, a purpose and a 32-byte input (so one purpose holds many keys, e.g. one
+/// per FIDO credential). The private key never leaves the key service. Little-endian:
+///
+/// | Offset | Size | Field |
+/// | --- | --- | --- |
+/// | 0 | 4 | result (`KeyResult`) |
+/// | 4 | 4 | purpose length |
+/// | 8 | 32 | purpose |
+/// | 40 | 32 | input (which key) |
+/// | 72 | 32 | digest to sign (SHA-256; sign only) |
+/// | 104 | 64 | output: public key x \|\| y, or signature r \|\| s |
+pub struct P256Op;
+
+impl P256Op {
+    pub const LEN: usize = 168;
+
+    pub fn request(page: &mut [u8], purpose: &[u8], input: &[u8; 32], digest: &[u8; 32]) {
+        page[..Self::LEN].fill(0);
+        page[0..4].copy_from_slice(&(KeyResult::NoAnswer as u32).to_le_bytes());
+        let n = purpose.len().min(MAX_PURPOSE);
+        page[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+        page[8..8 + n].copy_from_slice(&purpose[..n]);
+        page[40..72].copy_from_slice(input);
+        page[72..104].copy_from_slice(digest);
+    }
+
+    /// (purpose, input, digest) as the server sees them; `None` if the purpose is invalid.
+    pub fn parse(page: &[u8]) -> Option<(&[u8], [u8; 32], [u8; 32])> {
+        let (purpose, input) = KeyOp::parse(page)?;
+        Some((purpose, input, page[72..104].try_into().unwrap()))
+    }
+
+    pub fn answer(page: &mut [u8], result: KeyResult, output: &[u8; 64]) {
+        page[0..4].copy_from_slice(&(result as u32).to_le_bytes());
+        page[104..168].copy_from_slice(output);
+    }
+
+    pub fn result(page: &[u8]) -> (KeyResult, [u8; 64]) {
+        (KeyResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap())), page[104..168].try_into().unwrap())
+    }
+}
+
+/// `TiffinRandom` page: result u32 | 32 bytes from the TRNG.
+pub struct RandomOp;
+
+impl RandomOp {
+    pub const LEN: usize = 36;
+
+    pub fn request(page: &mut [u8]) {
+        page[..Self::LEN].fill(0);
+        page[0..4].copy_from_slice(&(KeyResult::NoAnswer as u32).to_le_bytes());
+    }
+
+    pub fn answer(page: &mut [u8], result: KeyResult, output: &[u8; 32]) {
+        page[0..4].copy_from_slice(&(result as u32).to_le_bytes());
+        page[4..36].copy_from_slice(output);
+    }
+
+    pub fn result(page: &[u8]) -> (KeyResult, [u8; 32]) {
+        (KeyResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap())), page[4..36].try_into().unwrap())
+    }
+}
+
 /// Largest secret `TiffinSeal` takes.
 pub const MAX_SEAL_PLAINTEXT: usize = 256;
 /// A sealed blob: version byte 1, nonce (12), ciphertext, tag (16).

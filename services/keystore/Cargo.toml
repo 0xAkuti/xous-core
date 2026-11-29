@@ -70,6 +70,7 @@ xous-swapper = { path = "../xous-swapper", optional = true } # contains spinor
 # ed25519 below (curve25519-dalek-bao1x has no crypto-engine backend).
 tiffin-manifest = { path = "../../libs/tiffin-manifest", optional = true }
 # X25519 for Tiffin app keys; curve25519-dalek-bao1x defaults to a software backend on riscv32.
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa"], optional = true }
 tiffin-curve = { package = "curve25519-dalek-bao1x", path = "../../bao1x-boot/curve25519-dalek-bao1x", default-features = false, optional = true }
 ed25519-dalek = { package = "ed25519-dalek-compat", path = "../../bao1x-boot/ed25519-dalek-compat", default-features = false, features = [
     "digest",
@@ -144,6 +145,7 @@ loader-baosor = []
 board-dabao = [
     "tiffin-manifest",
     "tiffin-curve",
+    "p256",
     "ed25519-dalek",
     "utralib/bao1x",
     "keystore-api/gen2",

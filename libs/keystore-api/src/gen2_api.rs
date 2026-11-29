@@ -70,6 +70,14 @@ pub enum Opcode {
     /// Services only: the Tiffin app store (docs/app-store.md). Lent-mutable page, sub-op in byte 4
     /// (`tiffin::store_op`).
     TiffinStore = 8201,
+    /// P-256 public key of the caller's key for a purpose and input. Lent-mutable page,
+    /// `tiffin::P256Op`; needs `keys`.
+    TiffinP256Public = 8202,
+    /// ECDSA P-256 signature (r || s, RFC 6979 nonces) of a SHA-256 digest with that key; the
+    /// private key never leaves the key service. `tiffin::P256Op`; needs `keys`.
+    TiffinP256Sign = 8203,
+    /// 32 bytes from the TRNG, for verified apps. Lent-mutable page, `tiffin::RandomOp`.
+    TiffinRandom = 8204,
 
     /// Used to map unknown opcodes
     InvalidCall = 65535,

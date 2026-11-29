@@ -233,6 +233,53 @@ impl KeyService {
         reply(page, KeyResult::Ok, &out)
     }
 
+    /// The caller's P-256 key for `purpose` and `input`: `HKDF-SHA256(ikm = derive(identity,
+    /// "p256", purpose), info = "tiffin.p256.v1\0" || input || counter)`, with the first counter
+    /// (0, 1, ...) that gives a valid scalar.
+    fn p256_key(&self, identity: &[u8; 32], purpose: &[u8], input: &[u8; 32]) -> Option<p256::ecdsa::SigningKey> {
+        let base = self.derive(identity, b"p256", purpose)?;
+        let hk = hkdf::Hkdf::<sha2::Sha256>::from_prk(&base[..]).ok()?;
+        for ctr in 0..=255u8 {
+            let mut out = zeroize::Zeroizing::new([0u8; 32]);
+            hk.expand_multi_info(&[b"tiffin.p256.v1\0", input, &[ctr]], &mut out[..]).ok()?;
+            if let Ok(sk) = p256::ecdsa::SigningKey::from_slice(&out[..]) {
+                return Some(sk);
+            }
+        }
+        None
+    }
+
+    /// Handles a `P256Op` page for `caller`: the public key (`sign` false) or an ECDSA signature
+    /// of the page's digest.
+    pub fn p256(&self, caller: Option<&Identity>, page: &mut [u8], sign: bool) {
+        use keystore_api::tiffin::{KeyResult, P256Op};
+        use p256::ecdsa::signature::hazmat::PrehashSigner;
+        let reply = |page: &mut [u8], r: KeyResult, out: &[u8; 64]| P256Op::answer(page, r, out);
+        let Some(id) = caller.filter(|id| id.verified()) else {
+            return reply(page, KeyResult::NoIdentity, &[0; 64]);
+        };
+        if id.permissions & tiffin_manifest::perm::KEYS == 0 {
+            return reply(page, KeyResult::NoPermission, &[0; 64]);
+        }
+        let Some((purpose, input, digest)) = P256Op::parse(page) else {
+            return reply(page, KeyResult::BadInput, &[0; 64]);
+        };
+        let Some(sk) = self.p256_key(&id.identity, purpose, &input) else {
+            return reply(page, KeyResult::NotReady, &[0; 64]);
+        };
+        let mut out = [0u8; 64];
+        if sign {
+            let Ok(sig) = PrehashSigner::<p256::ecdsa::Signature>::sign_prehash(&sk, &digest) else {
+                return reply(page, KeyResult::BadInput, &[0; 64]);
+            };
+            out.copy_from_slice(&sig.to_bytes());
+        } else {
+            let point = sk.verifying_key().to_encoded_point(false);
+            out.copy_from_slice(&point.as_bytes()[1..65]);
+        }
+        reply(page, KeyResult::Ok, &out)
+    }
+
     /// Handles a `SealOp` page for `caller`: seals (`unseal` false) or unseals the app's
     /// secret under `derive(identity, "seal", purpose)` with AES-256-GCM-SIV (nonce-misuse
     /// resistant, so a weak random nonce can't reveal the key stream). Blob: `1 || nonce[12] ||
