@@ -347,6 +347,16 @@ impl UsbHid {
         }
     }
 
+    /// Development console (needs `host-console`): as if PROG was pressed for the user-presence
+    /// check (dabao).
+    pub fn simulate_press(&self) -> Result<(), xous::Error> {
+        send_message(
+            self.conn,
+            Message::new_scalar(Opcode::PresenceSimulate.to_usize().unwrap(), 0, 0, 0, 0),
+        )
+        .map(|_| ())
+    }
+
     pub fn register_u2f_observer(&self, server_name: &str, action_opcode: usize) {
         let kr =
             UsbListenerRegistration { server_name: String::from(server_name), listener_op_id: action_opcode };

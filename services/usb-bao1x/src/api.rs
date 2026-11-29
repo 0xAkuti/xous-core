@@ -75,6 +75,18 @@ pub enum Opcode {
     FrameReply = 1281,
     /// Tiffin app manager: start the apps in the app store (sent to itself once after boot).
     StoreBoot = 1282,
+    /// FIDO HID interface for the Tiffin app holding it (`fido.rs`): wait for the next 64-byte
+    /// report. Lend-mutable page, `fido::page`; needs `fido` in the app's verified manifest.
+    FidoRecv = 1283,
+    /// FIDO HID interface: send one 64-byte report. Lend-mutable page, `fido::page`; needs `fido`.
+    FidoSend = 1284,
+    /// Wait for a PROG press (`presence.rs`). Lend-mutable page, `fido::page`; needs
+    /// `user-presence`.
+    PresenceWait = 1285,
+    /// Development console: as if PROG was pressed. Scalar; needs `host-console`.
+    PresenceSimulate = 1286,
+    /// Internal: the FIDO/presence ticker (every `presence::TICK_MS` while needed).
+    FidoTick = 1287,
 
     /// Interrupt-context USB stack messages
     IrqFidoRx = 768,

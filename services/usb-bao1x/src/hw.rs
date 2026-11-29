@@ -64,6 +64,8 @@ pub struct Bao1xUsb<'a> {
     pub double_lock: AtomicBool,
     pub led_state: KeyboardLedsReport,
     pub irq_serviced: AtomicBool,
+    /// USB bus resets seen (user presence: a PROG press disconnects USB, `presence.rs`).
+    pub resets: core::sync::atomic::AtomicU32,
 }
 
 impl<'a> Bao1xUsb<'a> {
@@ -144,6 +146,7 @@ impl<'a> Bao1xUsb<'a> {
             double_lock: AtomicBool::new(false),
             led_state: KeyboardLedsReport::default(),
             irq_serviced: AtomicBool::new(false),
+            resets: core::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -415,6 +418,7 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                     crate::println!("handle inner");
                     if bao1x_hal::usb::driver::handle_event_inner(&mut corigine_usb, &mut event) {
                         crate::println!("~~~~~got reset~~~~");
+                        usb.resets.fetch_add(1, Ordering::SeqCst);
                         // reset the ready state
                         for ready in usb.wrapper.ep_out_ready.iter() {
                             ready.store(false, Ordering::SeqCst);

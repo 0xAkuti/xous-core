@@ -10,6 +10,10 @@ mod tiffin_hid;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod router;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
+mod fido;
+#[cfg(all(target_os = "xous", feature = "board-dabao"))]
+mod presence;
+#[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod manager;
 
 #[derive(num_derive::FromPrimitive, num_derive::ToPrimitive, Debug)]
@@ -315,6 +319,41 @@ pub(crate) fn main_hw() -> ! {
         tt.sleep_ms(3000).ok();
         xous::send_message(cid, xous::Message::new_scalar(Opcode::StoreBoot.to_usize().unwrap(), 0, 0, 0, 0)).ok();
     });
+    // FIDO/presence ticker (fido.rs): sends FidoTick every presence::TICK_MS while `ticking`
+    #[cfg(feature = "board-dabao")]
+    let ticking = Arc::new(AtomicBool::new(false));
+    #[cfg(feature = "board-dabao")]
+    let tick_cid = {
+        let tick_sid = xous::create_server().unwrap();
+        let tick_cid = xous::connect(tick_sid).unwrap();
+        let ticking = ticking.clone();
+        std::thread::spawn(move || {
+            let tt = ticktimer::Ticktimer::new().unwrap();
+            loop {
+                if ticking.load(Ordering::SeqCst) {
+                    tt.sleep_ms(presence::TICK_MS as usize).ok();
+                    xous::try_send_message(
+                        cid,
+                        xous::Message::new_scalar(Opcode::FidoTick.to_usize().unwrap(), 0, 0, 0, 0),
+                    )
+                    .ok();
+                } else {
+                    // parked until the main loop wakes it
+                    xous::receive_message(tick_sid).ok();
+                }
+            }
+        });
+        tick_cid
+    };
+    /// Starts or stops the ticker to match what the FIDO port needs.
+    #[cfg(feature = "board-dabao")]
+    let set_ticking = |active: bool| {
+        if active && !ticking.swap(true, Ordering::SeqCst) {
+            xous::try_send_message(tick_cid, xous::Message::new_scalar(0, 0, 0, 0, 0)).ok();
+        } else if !active {
+            ticking.store(false, Ordering::SeqCst);
+        }
+    };
     let mut msg_opt = None;
     loop {
         xous::reply_and_receive_next(usbdev_sid, &mut msg_opt).expect("Error fetching next message");
@@ -328,6 +367,8 @@ pub(crate) fn main_hw() -> ! {
         #[cfg(feature = "board-dabao")]
         let needed = match opcode {
             Opcode::FrameListen | Opcode::FrameReply => tiffin_manifest::perm::USB_FRAMES,
+            Opcode::FidoRecv | Opcode::FidoSend => tiffin_manifest::perm::FIDO,
+            Opcode::PresenceWait => tiffin_manifest::perm::USER_PRESENCE,
             _ => tiffin_manifest::perm::HOST_CONSOLE,
         };
         #[cfg(feature = "board-dabao")]
@@ -476,6 +517,11 @@ pub(crate) fn main_hw() -> ! {
                         deferred_buf.code = U2fCode::RxAck;
                         response.replace(deferred_buf).unwrap();
                     } else {
+                        #[cfg(feature = "board-dabao")]
+                        if fido_listener_pid.is_none() {
+                            router.fido.incoming(u2f_report.0);
+                            continue;
+                        }
                         crate::println!("Got U2F packet, but no server to respond...queuing.");
                         fido_rx_queue.push_back(u2f_report.0);
                     }
@@ -521,6 +567,67 @@ pub(crate) fn main_hw() -> ! {
                     u2f_ipc.code = U2fCode::Denied;
                 }
                 buffer.replace(u2f_ipc).unwrap();
+            }
+            // Tiffin FIDO port (fido.rs). The gate above checked `fido` / `user-presence`.
+            #[cfg(feature = "board-dabao")]
+            Opcode::FidoRecv => {
+                let pid = msg.sender.pid().map_or(0, |p| p.get());
+                if fido_listener_pid.is_some() || !router.fido_claim(pid) {
+                    if let Some(p) = fido::msg_page(msg) {
+                        fido::page::write(p, fido::page::DENIED, None);
+                    }
+                    continue;
+                }
+                router.fido.recv(&mut msg_opt, tt.elapsed_ms());
+                set_ticking(router.fido.active());
+            }
+            #[cfg(feature = "board-dabao")]
+            Opcode::FidoSend => {
+                let pid = msg.sender.pid().map_or(0, |p| p.get());
+                let claimed = fido_listener_pid.is_none() && router.fido_claim(pid);
+                let Some(p) = fido::msg_page(msg) else { continue };
+                if !claimed {
+                    fido::page::write(p, fido::page::DENIED, None);
+                    continue;
+                }
+                if cu.device.state() != usb_device::device::UsbDeviceState::Configured {
+                    fido::page::write(p, fido::page::HANGUP, None);
+                    continue;
+                }
+                let mut report = RawFidoReport::default();
+                report.packet.copy_from_slice(&fido::page::data(p));
+                {
+                    // scope the borrow so it is released before the IRQ is tripped
+                    cu.fido_tx_queue.borrow_mut().push_back(report);
+                }
+                cu.sw_irq(UsbIrqReq::FidoTx);
+                while !cu.irq_serviced.load(Ordering::SeqCst) {
+                    xous::yield_slice();
+                }
+                cu.irq_serviced.store(false, Ordering::SeqCst);
+                fido::page::write(p, fido::page::OK, None);
+            }
+            #[cfg(feature = "board-dabao")]
+            Opcode::PresenceWait => {
+                let pid = msg.sender.pid().map_or(0, |p| p.get());
+                router.fido.presence_wait(&mut msg_opt, pid, tt.elapsed_ms());
+                set_ticking(router.fido.active());
+            }
+            #[cfg(feature = "board-dabao")]
+            Opcode::PresenceSimulate => {
+                log::info!("presence: simulated PROG press");
+                router.fido.simulate_press(tt.elapsed_ms());
+                set_ticking(router.fido.active());
+            }
+            #[cfg(feature = "board-dabao")]
+            Opcode::FidoTick => {
+                let resets = cu.resets.load(Ordering::SeqCst);
+                router.fido.tick(
+                    tt.elapsed_ms(),
+                    || iox.get_gpio_pin_value(se0_port, se0_pin) == bao1x_api::IoxValue::Low,
+                    resets,
+                );
+                set_ticking(router.fido.active());
             }
             Opcode::SendKeyCode => {
                 if let Some(scalar) = msg.body.scalar_message_mut() {

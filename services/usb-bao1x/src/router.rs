@@ -41,6 +41,8 @@ pub struct Router {
     outstanding: Vec<(u32, u8)>,
     /// App manager upload in progress (manager.rs).
     pub(crate) upload: Option<crate::manager::Upload>,
+    /// FIDO HID interface and user presence for apps (fido.rs).
+    pub(crate) fido: crate::fido::FidoPort,
 }
 
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{:02x}", x)).collect() }
@@ -53,7 +55,26 @@ fn listener_index(listeners: &mut Vec<Listener>, pid: u8) -> usize {
 }
 
 impl Router {
-    pub fn new() -> Self { Router { keystore: None, apps: None, listeners: Vec::new(), outstanding: Vec::new(), upload: None } }
+    pub fn new() -> Self {
+        Router {
+            keystore: None,
+            apps: None,
+            listeners: Vec::new(),
+            outstanding: Vec::new(),
+            upload: None,
+            fido: crate::fido::FidoPort::new(),
+        }
+    }
+
+    /// Whether `pid` holds the FIDO interface (taking it if free, or if its holder is no longer
+    /// a verified app with `fido`).
+    pub(crate) fn fido_claim(&mut self, pid: u8) -> bool {
+        let apps = self.load_apps().map(|a| a.to_vec()).unwrap_or_default();
+        let has_fido = |p: u8| {
+            apps.iter().any(|(q, id, _)| *q == p && id.verified() && id.permissions & tiffin_manifest::perm::FIDO != 0)
+        };
+        self.fido.claim(pid, has_fido)
+    }
 
     fn keystore_conn(&mut self) -> Option<xous::CID> {
         if self.keystore.is_none() {
@@ -98,7 +119,8 @@ impl Router {
     pub(crate) fn reload_apps(&mut self) { self.apps = None; }
 
     /// Drops all router state for `pid`: a frame listen it is blocked in is handed back
-    /// (status `REFUSED`), queued and unanswered frames are forgotten.
+    /// (status `REFUSED`), queued and unanswered frames are forgotten, and it gives up the FIDO
+    /// interface and any wait for a press.
     pub(crate) fn forget(&mut self, pid: u8) {
         if let Some(i) = self.listeners.iter().position(|l| l.pid == pid) {
             let mut l = self.listeners.swap_remove(i);
@@ -109,6 +131,7 @@ impl Router {
             }
         }
         self.outstanding.retain(|(_, p)| *p != pid);
+        self.fido.forget(pid);
     }
 
     pub(crate) fn keystore_register(
