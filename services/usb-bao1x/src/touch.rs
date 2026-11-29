@@ -20,6 +20,12 @@ pub struct Sample {
     pub restarted: bool,
 }
 
+/// The driver's threshold while calibrating.
+const CALIBRATION_THRESHOLD: u32 = 5;
+/// A touch must read this far above the baseline: a quarter of it, at least `MIN_THRESHOLD`.
+/// Measured on a Dabao's bare PB1 pin: baseline 49, untouched 51, touched 63-381.
+const MIN_THRESHOLD: u32 = 8;
+
 pub struct Touch {
     sensor: Option<Captouch>,
     last: u64,
@@ -51,8 +57,12 @@ impl Touch {
         }
         let sensor = self.sensor.as_mut().unwrap();
         if self.last == 0 || now > self.last + RECALIBRATE_MS {
+            sensor.set_threshold(CALIBRATION_THRESHOLD);
             match sensor.calibrate(None) {
-                Ok(b) => log::info!("presence: touch sensor calibrated (baseline {})", b),
+                Ok(b) => {
+                    sensor.set_threshold((b / 4).max(MIN_THRESHOLD));
+                    log::info!("presence: touch sensor calibrated (baseline {})", b)
+                }
                 Err(e) => {
                     log::warn!("presence: touch sensor didn't calibrate ({:?})", e);
                     self.sensor = None;
