@@ -16,6 +16,18 @@ pub use crate::arch::process::Process as ArchProcess;
 #[cfg(not(any(windows, unix)))]
 pub use crate::arch::process::Thread;
 use crate::filled_array;
+/// Why a process ended (Tiffin app exit records on the dabao, `tiffin_ram.rs`).
+#[cfg(feature = "board-dabao")]
+pub use crate::tiffin_ram::Why as ExitWhy;
+#[cfg(not(feature = "board-dabao"))]
+#[allow(dead_code)]
+#[derive(Copy, Clone, Debug)]
+pub enum ExitWhy {
+    Exit,
+    Crash,
+    OutOfMemory,
+    Killed,
+}
 use crate::platform;
 use crate::server::Server;
 
@@ -61,6 +73,10 @@ pub struct ExceptionHandler {
 /// Highest PID started by the loader at boot. See `create_process`.
 #[cfg(feature = "bao1x")]
 static BOOT_PID_MAX: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Whether `pid` was started by the loader at boot (a service, or a firmware app).
+#[cfg(feature = "board-dabao")]
+pub fn is_boot_pid(pid: PID) -> bool { pid.get() <= BOOT_PID_MAX.load(core::sync::atomic::Ordering::Relaxed) }
 
 pub struct SystemServices {
     /// A table of all processes in the system
@@ -2228,6 +2244,23 @@ impl SystemServices {
 
     /// Terminate the given process. Returns the process' parent PID.
     pub fn terminate_process(&mut self, target_pid: PID) -> Result<PID, xous_kernel::Error> {
+        self.terminate_process_why(target_pid, ExitWhy::Exit, 0)
+    }
+
+    /// `terminate_process`, saying why (Tiffin app exit records, `tiffin_ram.rs`).
+    pub fn terminate_process_why(
+        &mut self,
+        target_pid: PID,
+        _why: ExitWhy,
+        _code: u32,
+    ) -> Result<PID, xous_kernel::Error> {
+        #[cfg(feature = "board-dabao")]
+        crate::tiffin_ram::record(
+            target_pid,
+            _why,
+            crate::mem::MemoryManager::with(|mm| mm.ram_used_by(target_pid)),
+            _code,
+        );
         let parent_pid = self.terminate_process_inner(target_pid)?;
         self.switch_to_thread(parent_pid, None).unwrap();
         Ok(parent_pid)
@@ -2242,6 +2275,13 @@ impl SystemServices {
             return Err(xous_kernel::Error::AccessDenied);
         }
         self.get_process(target)?;
+        #[cfg(feature = "board-dabao")]
+        crate::tiffin_ram::record(
+            target,
+            ExitWhy::Killed,
+            crate::mem::MemoryManager::with(|mm| mm.ram_used_by(target)),
+            0,
+        );
         self.terminate_process_inner(target)?;
         // `Process::activate` also sets the kernel's current PID (the cleanup activated other
         // processes); restoring only the mapping left the kernel acting for the freed slot

@@ -26,6 +26,8 @@ mod platform;
 mod server;
 mod services;
 mod syscall;
+#[cfg(feature = "board-dabao")]
+mod tiffin_ram;
 mod utils;
 
 #[cfg(feature = "swap")]

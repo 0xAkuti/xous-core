@@ -1112,7 +1112,7 @@ pub fn handle_inner(pid: PID, tid: TID, in_irq: bool, call: SysCall) -> SysCallR
         SysCall::TrySendMessage(cid, message) => send_message(pid, tid, cid, message),
         SysCall::TerminateProcess(_ret) => SystemServices::with_mut(|ss| {
             ss.unschedule_thread(pid, tid)?;
-            ss.terminate_process(pid)?;
+            ss.terminate_process_why(pid, crate::services::ExitWhy::Exit, _ret)?;
             // Clear out `SWITCHTO_CALLER` since we're resuming the parent process.
             unsafe { SWITCHTO_CALLER = None };
             Ok(xous_kernel::Result::ResumeProcess)
@@ -1410,6 +1410,43 @@ pub fn handle_inner(pid: PID, tid: TID, in_irq: bool, call: SysCall) -> SysCallR
                         return Err(xous_kernel::Error::AccessDenied);
                     }
                     Ok(xous_kernel::Result::Scalar1(crate::mem::MemoryManager::with(|mm| mm.ram_free())))
+                }
+                #[cfg(feature = "board-dabao")]
+                PlatformCallAbi::SetRamLimit | PlatformCallAbi::RamUsedBy => {
+                    if !bao1x_hal::board::is_service_pid(Some(pid.get() as u32)) {
+                        return Err(xous_kernel::Error::AccessDenied);
+                    }
+                    let target = (a2 <= u8::MAX as usize)
+                        .then(|| a2 as u8)
+                        .and_then(PID::new)
+                        .filter(|t| SystemServices::with(|ss| ss.get_process(*t).is_ok()))
+                        .ok_or(xous_kernel::Error::ProcessNotFound)?;
+                    if PlatformCallAbi::from(op) == PlatformCallAbi::RamUsedBy {
+                        return Ok(xous_kernel::Result::Scalar1(
+                            crate::mem::MemoryManager::with(|mm| mm.ram_used_by(target)),
+                        ));
+                    }
+                    if crate::services::is_boot_pid(target) {
+                        return Err(xous_kernel::Error::AccessDenied);
+                    }
+                    crate::tiffin_ram::set_limit(target, a3.div_ceil(xous_kernel::arch::PAGE_SIZE));
+                    Ok(xous_kernel::Result::Ok)
+                }
+                #[cfg(feature = "board-dabao")]
+                PlatformCallAbi::TakeExit => {
+                    if !bao1x_hal::board::is_service_pid(Some(pid.get() as u32)) {
+                        return Err(xous_kernel::Error::AccessDenied);
+                    }
+                    Ok(match crate::tiffin_ram::take() {
+                        Some(e) => xous_kernel::Result::Scalar5(
+                            e.pid as usize,
+                            e.why as usize,
+                            e.bytes as usize,
+                            e.code as usize,
+                            0,
+                        ),
+                        None => xous_kernel::Result::Scalar5(0, 0, 0, 0, 0),
+                    })
                 }
                 #[cfg(feature = "debug-proc")]
                 PlatformCallAbi::DebugProcesses

@@ -311,7 +311,15 @@ pub extern "C" fn trap_handler(
         RiscvException::StorePageFault(_pc, addr) | RiscvException::LoadPageFault(_pc, addr) => {
             #[cfg(all(feature = "debug-print", feature = "print-panics"))]
             println!("KERNEL({}): RISC-V fault: {} @ {:08x}, addr {:08x} - ", pid, ex, _pc, addr);
-            crate::arch::mem::ensure_page_exists_inner(addr)
+            // Tiffin: a fault the kernel took itself is served past app limits (a refusal
+            // would stop the kernel); an app's own fault isn't
+            #[cfg(feature = "board-dabao")]
+            crate::tiffin_ram::KERNEL_FAULT
+                .store(sstatus::read().spp() == sstatus::SPP::Supervisor, core::sync::atomic::Ordering::Relaxed);
+            let served = crate::arch::mem::ensure_page_exists_inner(addr);
+            #[cfg(feature = "board-dabao")]
+            crate::tiffin_ram::KERNEL_FAULT.store(false, core::sync::atomic::Ordering::Relaxed);
+            served
                 .map(|_new_page| {
                     ArchProcess::with_current_mut(|process| {
                         #[cfg(all(feature = "debug-print", feature = "print-panics"))]
@@ -558,7 +566,8 @@ pub extern "C" fn trap_handler(
         #[cfg(not(feature = "gdb-stub"))]
         println!("Process {:?} terminated", pid);
         #[cfg(not(feature = "gdb-stub"))]
-        ss.terminate_process(pid).expect("couldn't terminate current process");
+        ss.terminate_process_why(pid, crate::services::ExitWhy::Crash, 0)
+            .expect("couldn't terminate current process");
         crate::syscall::reset_switchto_caller();
     });
 

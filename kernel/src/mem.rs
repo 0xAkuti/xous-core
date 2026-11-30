@@ -342,6 +342,11 @@ impl MemoryManager {
     #[cfg(baremetal)]
     #[cfg(not(feature = "swap"))]
     pub fn alloc_page(&mut self, pid: PID) -> Result<usize, xous_kernel::Error> {
+        // Tiffin: an app's limit, and the reserve for boot processes
+        #[cfg(feature = "board-dabao")]
+        if !crate::tiffin_ram::admit(pid, self.ram_free() / PAGE_SIZE, || self.ram_used_by(pid) / PAGE_SIZE) {
+            return Err(xous_kernel::Error::OutOfMemory);
+        }
         // Go through all RAM pages looking for a free page.
         // println!("Allocating page for PID {}", pid);
         unsafe {
@@ -360,6 +365,8 @@ impl MemoryManager {
                 }
             }
         }
+        #[cfg(feature = "board-dabao")]
+        crate::tiffin_ram::refused(pid);
         Err(xous_kernel::Error::OutOfMemory)
     }
 

@@ -85,6 +85,14 @@ pub enum PlatformCallAbi {
     /// Tiffin app manager (dabao): free RAM in bytes (Scalar1). Services only. Duplicated in
     /// usb-bao1x `manager.rs`.
     FreeMemory = 0x101,
+    /// Tiffin app manager (dabao): the most RAM app a2 (PID) may hold, a3 bytes (0 = no limit).
+    /// Services only, apps only. `tiffin_ram.rs`; duplicated in usb-bao1x `manager.rs`.
+    SetRamLimit = 0x102,
+    /// Tiffin app manager (dabao): the oldest record of an app that ended, removed: Scalar5(pid
+    /// (0: none), why, bytes held, exit code, 0). Services only.
+    TakeExit = 0x103,
+    /// Tiffin app manager (dabao): RAM held by PID a2, in bytes (Scalar1). Services only.
+    RamUsedBy = 0x104,
 }
 
 impl PlatformCallAbi {
@@ -97,6 +105,9 @@ impl PlatformCallAbi {
             3 => DebugInterrupts,
             0x100 => KillProcess,
             0x101 => FreeMemory,
+            0x102 => SetRamLimit,
+            0x103 => TakeExit,
+            0x104 => RamUsedBy,
             _ => Invalid,
         }
     }
