@@ -282,6 +282,9 @@ pub fn keystore(sid: SID) -> ! {
                             .map(|(_, id)| id)
                             .unwrap_or(&unknown);
                         id.write(page);
+                        if page.len() > keystore_api::tiffin::WHOAMI_ORIGIN {
+                            page[keystore_api::tiffin::WHOAMI_ORIGIN] = store.tiffin_origin();
+                        }
                     }
                 }
             }

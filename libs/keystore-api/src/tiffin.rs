@@ -11,6 +11,8 @@ pub const ID_LEN: usize = 32;
 pub const MAX_APP_ID: usize = 64;
 /// Bytes used in the `TiffinWhoAmI` page.
 pub const IDENTITY_LEN: usize = 204;
+/// `TiffinWhoAmI` also answers how the device's master was made (`setup::origin`) at this offset.
+pub const WHOAMI_ORIGIN: usize = IDENTITY_LEN;
 
 /// One process's app identity.
 #[derive(Clone, PartialEq, Eq, Debug)]
