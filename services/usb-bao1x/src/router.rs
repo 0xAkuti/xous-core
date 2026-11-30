@@ -319,9 +319,9 @@ impl Router {
 
     /// Requests to the router itself (target `-`). `apps`: the app table as text, one line
     /// per app: `pid status app_id version perms identity dev_key boot|runtime` (hex
-    /// prefixes). Bytes 0x10-0x19 first: the app manager and app store (manager.rs).
+    /// prefixes). Bytes 0x10-0x2f first: the app manager, store, setup and backup (manager.rs).
     fn router_request(&mut self, req: &Request, now: u64) -> Option<Vec<u8>> {
-        if matches!(req.payload.first(), Some(0x10..=0x1f)) {
+        if matches!(req.payload.first(), Some(0x10..=0x2f)) {
             if !crate::manager::needs_touch(&req.payload) {
                 return Some(ok_reply(req.seq, &self.manager_request(&req.payload)));
             }

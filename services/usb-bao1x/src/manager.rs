@@ -56,6 +56,18 @@ pub const OP_SETUP_CONFIRM: u8 = 0x1d;
 /// reset, after a touch: owner signature (64). Erases the master and all app data.
 pub const OP_RESET: u8 = 0x1e;
 const SETUP_LEN: usize = 1 + 1 + 1 + 32 + 48 + 64;
+/// App data backup (Tiffin docs/recovery.md, keystore `backup.rs`); the owner signs with the
+/// setup challenge (`OP_SETUP_START`).
+/// begin: owner signature (64) -> header (28); seals a snapshot of all app data
+pub const OP_BACKUP_BEGIN: u8 = 0x20;
+/// read: chunk index u16 -> sealed chunk (1040)
+pub const OP_BACKUP_READ: u8 = 0x21;
+/// restore begin: header (28)
+pub const OP_RESTORE_BEGIN: u8 = 0x22;
+/// restore chunk, in order: index u16, sealed chunk (1040)
+pub const OP_RESTORE_WRITE: u8 = 0x23;
+/// restore commit, after a touch: owner signature (64) over the whole file
+pub const OP_RESTORE_COMMIT: u8 = 0x24;
 
 pub const ST_OK: u8 = 0;
 pub const ST_BAD_REQUEST: u8 = 1;
@@ -73,10 +85,16 @@ pub const ST_TOUCH_BUSY: u8 = 9;
 
 /// Whether a manager request needs a touch before it runs (`Router::router_request`).
 pub fn needs_touch(p: &[u8]) -> bool {
-    matches!((p.first(), p.len()), (Some(&OP_SETUP), SETUP_LEN) | (Some(&OP_RESET), 65))
+    matches!((p.first(), p.len()), (Some(&OP_SETUP), SETUP_LEN) | (Some(&OP_RESET), 65) | (Some(&OP_RESTORE_COMMIT), 65))
 }
 
-pub fn touch_op_name(p: &[u8]) -> &'static str { if p.first() == Some(&OP_RESET) { "reset" } else { "setup" } }
+pub fn touch_op_name(p: &[u8]) -> &'static str {
+    match p.first() {
+        Some(&OP_RESET) => "reset",
+        Some(&OP_RESTORE_COMMIT) => "restore",
+        _ => "setup",
+    }
+}
 
 const MAX_IMAGE: usize = 256 * 1024;
 const MAX_SPAN: usize = 512 * 1024;
@@ -235,6 +253,18 @@ impl Router {
             Some(&OP_SETUP_STATUS) if p.len() == 1 => self.store_simple(store_op::SETUP_STATUS, &[], 8, 1),
             Some(&OP_SETUP_START) if p.len() == 1 => self.store_simple(store_op::SETUP_START, &[], 8, 64),
             Some(&OP_SETUP_CONFIRM) if p.len() == 33 => self.store_simple(store_op::SETUP_CONFIRM, &p[1..], 0, 0),
+            Some(&OP_BACKUP_BEGIN) if p.len() == 65 => {
+                self.store_simple(store_op::BACKUP_BEGIN, &p[1..], 8, keystore_api::tiffin::backup::HEADER_LEN)
+            }
+            Some(&OP_BACKUP_READ) if p.len() == 3 => {
+                self.store_simple(store_op::BACKUP_READ, &p[1..], 12, keystore_api::tiffin::backup::SEALED_CHUNK)
+            }
+            Some(&OP_RESTORE_BEGIN) if p.len() == 1 + keystore_api::tiffin::backup::HEADER_LEN => {
+                self.store_simple(store_op::RESTORE_BEGIN, &p[1..], 0, 0)
+            }
+            Some(&OP_RESTORE_WRITE) if p.len() == 3 + keystore_api::tiffin::backup::SEALED_CHUNK => {
+                self.store_simple(store_op::RESTORE_WRITE, &p[1..], 0, 0)
+            }
             _ => status(ST_BAD_REQUEST),
         }
     }
@@ -270,6 +300,7 @@ impl Router {
                     Err(r) => store_status(r),
                 }
             }
+            OP_RESTORE_COMMIT => self.store_simple(store_op::RESTORE_COMMIT, &p[1..65], 0, 0),
             _ => self.store_simple(store_op::RESET, &p[1..65], 0, 0),
         }
     }
