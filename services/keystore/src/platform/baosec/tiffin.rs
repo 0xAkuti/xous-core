@@ -179,16 +179,9 @@ pub struct KeyService {
 impl KeyService {
     pub fn new(master: Option<zeroize::Zeroizing<[u8; 32]>>, dev_mode: bool) -> Self {
         if master.is_none() {
-            log::error!("no Tiffin master secret: key operations will fail");
+            log::warn!("no Tiffin master secret yet: key operations wait for `tiffin setup`");
         }
         KeyService { master, dev_mode }
-    }
-
-    /// Retries setting up the master secret if that failed earlier (e.g. at boot).
-    pub fn ensure_master(&mut self, get: impl FnOnce() -> Option<zeroize::Zeroizing<[u8; 32]>>) {
-        if self.master.is_none() {
-            self.master = get();
-        }
     }
 
     /// `HKDF-SHA256(ikm = master, salt = "tiffin.keys.v1" || dev_mode, info = identity || kind ||

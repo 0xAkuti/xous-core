@@ -486,6 +486,7 @@ mod tests {
         KeyOp::request(&mut page, b"", &[0; 32]);
         assert!(KeyOp::parse(&page).is_none());
         assert!(RESERVED_APP_KEYS.contains(&MASTER_APP_KEY));
+        assert!(RESERVED_APP_KEYS.contains(&setup::ORIGIN_APP_KEY));
     }
 
     #[test]
@@ -552,6 +553,9 @@ pub const STORE_IMAGE_OFFSET: usize = 4096;
 pub const OWNER_DOMAIN: &[u8] = b"tiffin.owner.v1\0";
 pub const OWNER_OP_PERSIST: u8 = 1; // hash = SHA-512(manifest || image)
 pub const OWNER_OP_REMOVE: u8 = 2; // hash = SHA-512(identity)
+pub const OWNER_OP_SETUP: u8 = 3; // hash = SHA-512 of setup::signed_parts
+pub const OWNER_OP_RESET: u8 = 4; // hash = SHA-512(RESET_DOMAIN)
+pub const RESET_DOMAIN: &[u8] = b"tiffin.reset.v1";
 
 pub fn owner_message(op: u8, challenge: &[u8; 32], hash: &[u8; 64]) -> [u8; OWNER_MESSAGE_LEN] {
     const D: usize = OWNER_DOMAIN.len();
@@ -587,6 +591,88 @@ pub mod store_op {
     pub const LIST: u8 = 8;
     /// in: slot u8 at 8, offset u32 at 12. out: length u32 at 16, data at 20
     pub const READ: u8 = 9;
+    /// Device setup (Tiffin docs/recovery.md, module `setup` below).
+    /// out: origin u8 at 8 (`setup::origin`)
+    pub const SETUP_STATUS: u8 = 10;
+    /// out: challenge [32] at 8, the device's one-time X25519 key [32] at 40. Single use; the next
+    /// one replaces it and drops a generated phrase that wasn't confirmed.
+    pub const SETUP_START: u8 = 11;
+    /// in: `setup::request` layout. out (generate): entropy length u8 at 8, sealed entropy at 12.
+    /// The caller (the app manager) has seen a touch.
+    pub const SETUP: u8 = 12;
+    /// in: proof [32] at 8 (`setup::CONFIRM_INFO`): stores the master made from the phrase that
+    /// `SETUP` generated.
+    pub const SETUP_CONFIRM: u8 = 13;
+    /// in: owner signature [64] at 8 over `OWNER_OP_RESET`. Erases the master and all app data.
+    /// The caller has seen a touch.
+    pub const RESET: u8 = 14;
+}
+
+/// Device setup: the master secret comes from a BIP39 phrase the board makes (shown once) or the
+/// owner brings, or from random bytes never shown (Tiffin docs/recovery.md). The words are turned
+/// into entropy on the host; the board keeps only `HKDF(entropy)`, so they can't be read back.
+pub mod setup {
+    /// App-key index (inside `RESERVED_APP_KEYS`) recording how the master was made:
+    /// `MAGIC`, origin u8, zeros.
+    pub const ORIGIN_APP_KEY: usize = 1502;
+    pub const MAGIC: &[u8; 4] = b"TFSU";
+
+    pub mod origin {
+        /// No master: key operations answer `NotReady` until setup.
+        pub const NONE: u8 = 0;
+        /// A master made before setup existed (random, no words).
+        pub const LEGACY: u8 = 1;
+        /// Made by the board; the words were shown once and confirmed.
+        pub const GENERATED: u8 = 2;
+        /// From words the owner brought.
+        pub const IMPORTED: u8 = 3;
+        /// Random, never shown: no backup.
+        pub const NO_WORDS: u8 = 4;
+    }
+
+    pub mod mode {
+        pub const GENERATE: u8 = 1;
+        pub const IMPORT: u8 = 2;
+        pub const NO_WORDS: u8 = 3;
+    }
+
+    /// `SETUP` request: mode u8 at 8, entropy length u8 at 9, host one-time X25519 key [32] at 12,
+    /// sealed entropy [len + 16] at 44 (import only; zeros otherwise), owner signature [64] at 92.
+    pub mod request {
+        pub const MODE: usize = 8;
+        pub const LEN: usize = 9;
+        pub const HOST_KEY: usize = 12;
+        pub const SEALED: usize = 44;
+        pub const SEALED_MAX: usize = 32 + 16;
+        pub const SIGNATURE: usize = 92;
+        pub const END: usize = 156;
+    }
+
+    /// BIP39 entropy lengths: 12, 15, 18, 21 or 24 words.
+    pub fn entropy_len_ok(n: usize) -> bool { (16..=32).contains(&n) && n % 4 == 0 }
+
+    /// HKDF salt for the session key: `HKDF-SHA256(ikm = X25519(device, host), salt = SESSION_SALT,
+    /// info = device key || host key)`, 32 bytes, AES-256-GCM-SIV.
+    pub const SESSION_SALT: &[u8] = b"tiffin.setup.v1";
+    /// AES-GCM-SIV nonces: host to device (import), device to host (generate).
+    pub const NONCE_TO_DEVICE: [u8; 12] = [0; 12];
+    pub const NONCE_TO_HOST: [u8; 12] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    /// Confirm proof: `HKDF-SHA256(ikm = entropy, salt = session key, info = CONFIRM_INFO)`, 32 bytes.
+    pub const CONFIRM_INFO: &[u8] = b"tiffin.setup.confirm";
+    /// The master: `HKDF-SHA256(ikm = entropy, salt = MASTER_SALT, info = "")`, 32 bytes.
+    pub const MASTER_SALT: &[u8] = b"tiffin.master.v1";
+    /// What the owner signs for `SETUP` (op `OWNER_OP_SETUP`): SHA-512 of
+    /// `mode || len || host key || device key || sealed[..len + 16 if import]`.
+    pub fn signed_parts<'a>(page: &'a [u8], device_key: &'a [u8; 32]) -> [&'a [u8]; 4] {
+        let len = page[request::LEN] as usize;
+        let sealed = if page[request::MODE] == mode::IMPORT && entropy_len_ok(len) { len + 16 } else { 0 };
+        [
+            &page[request::MODE..request::MODE + 2],
+            &page[request::HOST_KEY..request::HOST_KEY + 32],
+            &device_key[..],
+            &page[request::SEALED..request::SEALED + sealed],
+        ]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -608,13 +694,32 @@ pub enum StoreResult {
     HashMismatch = 9,
     WriteError = 10,
     NotFound = 11,
+    /// Setup: the device already has a master (reset first).
+    AlreadySetUp = 12,
+    /// Setup: nothing to confirm, or the proof is wrong.
+    NotConfirmed = 13,
     NoAnswer = 0xffff_ffff,
 }
 
 impl StoreResult {
     pub fn from_u32(v: u32) -> Self {
         use StoreResult::*;
-        [Ok, BadSignature, NotEnrolled, AlreadyEnrolled, Refused, Rollback, NoSlot, BadInput, Sequence, HashMismatch, WriteError, NotFound]
+        [
+            Ok,
+            BadSignature,
+            NotEnrolled,
+            AlreadyEnrolled,
+            Refused,
+            Rollback,
+            NoSlot,
+            BadInput,
+            Sequence,
+            HashMismatch,
+            WriteError,
+            NotFound,
+            AlreadySetUp,
+            NotConfirmed,
+        ]
             .into_iter()
             .find(|r| *r as u32 == v)
             .unwrap_or(NoAnswer)

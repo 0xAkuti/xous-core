@@ -61,6 +61,22 @@ impl AppData {
         Some(AppData { mem, store: DataStore::new(TIFFIN_DATA_LEN) })
     }
 
+    /// Erases every record (device reset, `setup.rs`). True if all writes worked.
+    pub fn wipe(&mut self, rram: &mut Reram) -> bool {
+        const STEP: usize = 1024;
+        let mut ok = true;
+        for off in (0..TIFFIN_DATA_LEN).step_by(STEP) {
+            let used = {
+                let bytes: &[u8] = unsafe { self.mem.as_slice() };
+                bytes[off..off + STEP].iter().any(|&b| b != 0)
+            };
+            if used {
+                ok &= rram.write_slice(rram_offset(TIFFIN_DATA_START + off), &[0u8; STEP]).is_ok();
+            }
+        }
+        ok
+    }
+
     /// Handles a `data_op` page for `caller`. `random` fills fresh bytes (the TRNG).
     pub fn handle(
         &mut self,

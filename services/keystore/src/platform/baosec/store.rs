@@ -462,13 +462,6 @@ impl KeyStore {
         }
     }
 
-    /// The Tiffin device master secret (Tiffin docs/app-identity.md), in app-key slot
-    /// `MASTER_APP_KEY`, generated from the TRNG on first use and kept from then on.
-    ///
-    /// Its protection is the MMU (this process claims the whole data-slot region), the DMA
-    /// lockdown, and `AppKeyOp` refusing the reserved slots to everyone. The slot's hardware ACL
-    /// stays `Open`: once boot1 has sealed the RRAM controller, ACL writes from here fail
-    /// (tried on the board: `WriteError`), so a Fw0-only ACL needs a boot1 provisioning step.
     #[cfg(feature = "board-dabao")]
     /// The app store owner's ed25519 public key (app-key slot `OWNER_APP_KEY`), if enrolled.
     pub fn tiffin_owner_key(&self) -> Option<[u8; 32]> {
@@ -489,43 +482,69 @@ impl KeyStore {
         self.slot_mgr.write(rram, &slot, key).is_ok() && self.tiffin_owner_key().as_ref() == Some(key)
     }
 
-    pub fn tiffin_master_secret(&self, rram: &mut Reram) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    #[cfg(feature = "board-dabao")]
+    fn tiffin_slot(index: usize) -> bao1x_api::SlotIndex {
         use bao1x_api::{PartitionAccess, RwPerms, SlotIndex};
+        SlotIndex::Data(index + bao1x_api::common::APPLICATION.get_base(), PartitionAccess::Open, RwPerms::ReadWrite)
+    }
 
-        let index = keystore_api::tiffin::MASTER_APP_KEY + bao1x_api::common::APPLICATION.get_base();
-        let slot = SlotIndex::Data(index, PartitionAccess::Open, RwPerms::ReadWrite);
-        let blank = |v: &[u8]| v.iter().all(|&b| b == 0) || v.iter().all(|&b| b == 0xff);
-        match self.slot_mgr.read(&slot) {
-            Ok(v) if !blank(v) => {
+    /// The Tiffin device master secret (Tiffin docs/app-identity.md), in app-key slot
+    /// `MASTER_APP_KEY`, if the device was set up (Tiffin docs/recovery.md). It is never made
+    /// here: `tiffin setup` makes or imports it (`setup.rs`).
+    ///
+    /// Its protection is the MMU (this process claims the whole data-slot region), the DMA
+    /// lockdown, and `AppKeyOp` refusing the reserved slots to everyone. The slot's hardware ACL
+    /// stays `Open`: once boot1 has sealed the RRAM controller, ACL writes from here fail
+    /// (tried on the board: `WriteError`), so a Fw0-only ACL needs a boot1 provisioning step.
+    #[cfg(feature = "board-dabao")]
+    pub fn tiffin_master_secret(&self) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        match self.slot_mgr.read(&Self::tiffin_slot(keystore_api::tiffin::MASTER_APP_KEY)) {
+            Ok(v) if !(v.iter().all(|&b| b == 0) || v.iter().all(|&b| b == 0xff)) => {
                 let mut m = zeroize::Zeroizing::new([0u8; 32]);
                 m.copy_from_slice(v);
-                return Some(m);
+                Some(m)
             }
-            Ok(_) => {}
+            Ok(_) => None,
             Err(e) => {
                 log::error!("can't read the master secret slot: {:?}", e);
-                return None;
+                None
             }
         }
+    }
 
-        log::info!("generating the Tiffin master secret");
-        let xns = xous_names::XousNames::new().unwrap();
-        let mut trng = bao1x_hal_service::trng::Trng::new(&xns).ok()?;
-        let mut m = zeroize::Zeroizing::new([0u8; 32]);
-        trng.fill_bytes(&mut m[..]);
-        if blank(&m[..]) {
-            log::error!("TRNG returned a blank secret");
-            return None;
+    #[cfg(feature = "board-dabao")]
+    /// How the master was made (`keystore_api::tiffin::setup::origin`).
+    pub fn tiffin_origin(&self) -> u8 {
+        use keystore_api::tiffin::setup::{MAGIC, ORIGIN_APP_KEY, origin};
+        if self.tiffin_master_secret().is_none() {
+            return origin::NONE;
         }
-        if let Err(e) = self.slot_mgr.write(rram, &slot, &m[..]) {
-            log::error!("can't store the master secret: {:?}", e);
-            return None;
+        match self.slot_mgr.read(&Self::tiffin_slot(ORIGIN_APP_KEY)) {
+            Ok(v) if &v[..4] == MAGIC && (origin::GENERATED..=origin::NO_WORDS).contains(&v[4]) => v[4],
+            _ => origin::LEGACY,
         }
-        match self.slot_mgr.read(&slot) {
-            Ok(v) if v == &m[..] => Some(m),
-            _ => {
-                log::error!("master secret did not read back");
-                None
+    }
+
+    #[cfg(feature = "board-dabao")]
+    /// Stores a new master and its origin (origin first: a power cut in between leaves no master,
+    /// so setup can run again), or erases both (`None`). True if it reads back.
+    pub fn set_tiffin_master(&self, rram: &mut Reram, new: Option<(&[u8; 32], u8)>) -> bool {
+        use keystore_api::tiffin::{MASTER_APP_KEY, setup::{MAGIC, ORIGIN_APP_KEY}};
+        let master = Self::tiffin_slot(MASTER_APP_KEY);
+        let origin = Self::tiffin_slot(ORIGIN_APP_KEY);
+        match new {
+            Some((m, o)) => {
+                let mut rec = [0u8; 32];
+                rec[..4].copy_from_slice(MAGIC);
+                rec[4] = o;
+                self.slot_mgr.write(rram, &origin, &rec).is_ok()
+                    && self.slot_mgr.write(rram, &master, &m[..]).is_ok()
+                    && self.tiffin_master_secret().map_or(false, |r| &r[..] == &m[..])
+            }
+            None => {
+                let erased = self.slot_mgr.write(rram, &master, &[0u8; 32]).is_ok();
+                self.slot_mgr.write(rram, &origin, &[0u8; 32]).ok();
+                erased && self.tiffin_master_secret().is_none()
             }
         }
     }

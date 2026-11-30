@@ -45,7 +45,10 @@ pub fn keystore(sid: SID) -> ! {
     #[cfg(feature = "board-dabao")]
     let mut app_data = super::appdata::AppData::new(&mut rram);
     #[cfg(feature = "board-dabao")]
-    let mut tiffin_keys = super::tiffin::KeyService::new(store.tiffin_master_secret(&mut rram), store.is_developer());
+    let mut tiffin_keys = super::tiffin::KeyService::new(store.tiffin_master_secret(), store.is_developer());
+    // device setup: the master from recovery words, or a reset (docs/recovery.md)
+    #[cfg(feature = "board-dabao")]
+    let mut setup = super::setup::Setup::new();
     #[cfg(feature = "board-dabao")]
     for (pid, id) in tiffin_apps.iter() {
         log::info!("app PID {}: {} v{} status {}", pid, id.app_id(), id.app_version, id.status);
@@ -287,7 +290,6 @@ pub fn keystore(sid: SID) -> ! {
                 let agree = matches!(opcode, Opcode::TiffinX25519Agree);
                 let sender = msg.sender.pid().map(|p| p.get());
                 let caller = tiffin_apps.iter().find(|(pid, _)| Some(*pid) == sender).map(|(_, id)| id);
-                tiffin_keys.ensure_master(|| store.tiffin_master_secret(&mut rram));
                 if let Some(mem) = msg.body.memory_message_mut() {
                     let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
                     if page.len() >= keystore_api::tiffin::KeyOp::LEN {
@@ -307,9 +309,30 @@ pub fn keystore(sid: SID) -> ! {
             }
             #[cfg(feature = "board-dabao")]
             Opcode::TiffinStore => {
+                use keystore_api::tiffin::store_op;
                 if let (Some(mem), Some(app_store)) = (msg.body.memory_message_mut(), app_store.as_mut()) {
                     let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
-                    if page.len() >= 4096 {
+                    if page.len() >= 4096 && (store_op::SETUP_STATUS..=store_op::RESET).contains(&page[4]) {
+                        let owner = store.tiffin_owner_key();
+                        let current = store.tiffin_origin();
+                        let mut random = |b: &mut [u8]| {
+                            let xns = xous_names::XousNames::new().unwrap();
+                            let mut trng = bao1x_hal_service::trng::Trng::new(&xns).unwrap();
+                            rand::RngCore::fill_bytes(&mut trng, b);
+                        };
+                        let mut write = |new: Option<(&[u8; 32], u8)>| match new {
+                            Some(_) => store.set_tiffin_master(&mut rram, new),
+                            // the master first: without it the old records can't be opened
+                            None => {
+                                let erased = store.set_tiffin_master(&mut rram, None);
+                                let wiped = app_data.as_mut().map_or(true, |d| d.wipe(&mut rram));
+                                erased && wiped
+                            }
+                        };
+                        if setup.handle(page, current, owner, &mut random, &mut write) {
+                            tiffin_keys = super::tiffin::KeyService::new(store.tiffin_master_secret(), store.is_developer());
+                        }
+                    } else if page.len() >= 4096 {
                         let owner = store.tiffin_owner_key();
                         app_store.handle(page, &mut rram, owner, |rram, k| store.set_tiffin_owner_key(rram, k));
                     }
@@ -329,7 +352,6 @@ pub fn keystore(sid: SID) -> ! {
                 let unseal = matches!(opcode, Opcode::TiffinUnseal);
                 let sender = msg.sender.pid().map(|p| p.get());
                 let caller = tiffin_apps.iter().find(|(pid, _)| Some(*pid) == sender).map(|(_, id)| id);
-                tiffin_keys.ensure_master(|| store.tiffin_master_secret(&mut rram));
                 if let Some(mem) = msg.body.memory_message_mut() {
                     let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
                     if page.len() >= keystore_api::tiffin::SealOp::LEN {
@@ -346,7 +368,6 @@ pub fn keystore(sid: SID) -> ! {
                 let sign = matches!(opcode, Opcode::TiffinP256Sign);
                 let sender = msg.sender.pid().map(|p| p.get());
                 let caller = tiffin_apps.iter().find(|(pid, _)| Some(*pid) == sender).map(|(_, id)| id);
-                tiffin_keys.ensure_master(|| store.tiffin_master_secret(&mut rram));
                 if let Some(mem) = msg.body.memory_message_mut() {
                     let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
                     if page.len() >= keystore_api::tiffin::P256Op::LEN {
@@ -378,7 +399,6 @@ pub fn keystore(sid: SID) -> ! {
             Opcode::TiffinData => {
                 let sender = msg.sender.pid().map(|p| p.get());
                 let caller = tiffin_apps.iter().find(|(pid, _)| Some(*pid) == sender).map(|(_, id)| id);
-                tiffin_keys.ensure_master(|| store.tiffin_master_secret(&mut rram));
                 if let Some(mem) = msg.body.memory_message_mut() {
                     let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
                     if page.len() >= keystore_api::tiffin_data::data_op::LEN {

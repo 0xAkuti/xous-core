@@ -3,6 +3,8 @@ pub mod appdata;
 #[cfg(feature = "board-dabao")]
 pub mod appstore;
 #[cfg(feature = "board-dabao")]
+pub mod setup;
+#[cfg(feature = "board-dabao")]
 pub mod tiffin;
 pub mod server;
 pub use server::*;
