@@ -1097,10 +1097,10 @@ pub fn ensure_page_exists_inner(address: usize) -> Result<usize, xous_kernel::Er
         return Err(xous_kernel::Error::BadAddress);
     }
 
+    // no page (none left, or over an app's limit): the fault isn't served, and the faulting
+    // process ends (`irq.rs`) instead of the kernel stopping here
     #[cfg(not(feature = "swap"))]
-    let new_page = MemoryManager::with_mut(|mm| {
-        mm.alloc_page(crate::arch::process::current_pid()).expect("Couldn't allocate new page")
-    });
+    let new_page = MemoryManager::with_mut(|mm| mm.alloc_page(crate::arch::process::current_pid()))?;
     #[cfg(feature = "swap")]
     let new_page = MemoryManager::with_mut(|mm| {
         mm.alloc_page_oomable(crate::arch::process::current_pid(), Some(virt))
