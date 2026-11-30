@@ -4,10 +4,11 @@
 //!
 //!   tiffin-sign-app keygen <keyfile>
 //!   tiffin-sign-app pubkey <keyfile>
-//!   tiffin-sign-app sign <keyfile> <elf> <app-id> <app-version> <permissions> <out>
+//!   tiffin-sign-app sign <keyfile> <elf> <app-id> <app-version> <permissions> <ram> <out>
 //!
 //! `<keyfile>` holds the 32-byte ed25519 secret as hex. `<permissions>` is a comma list of
-//! names from `tiffin_manifest::perm::NAMES` (or "none").
+//! names from `tiffin_manifest::perm::NAMES` (or "none"). `<ram>` is the most RAM the app holds,
+//! such as `192K` (Tiffin `docs/ram.md`).
 
 use std::fs;
 use std::io::Write;
@@ -70,16 +71,18 @@ fn main() -> Res<()> {
             std::fs::write(out, &img)?;
             println!("{out}: runtime image, {} bytes, code hash {}", img.len(), &hex(&xous_tools::tiffin::elf_code_hash(elf)?)[..16]);
         }
-        ["sign", key, elf, app_id, version, perms, out] => {
+        ["sign", key, elf, app_id, version, perms, ram, out] => {
             let key = load_key(key)?;
+            let kib: usize = ram.strip_suffix(['K', 'k']).ok_or("ram: want a size in KiB, such as 192K")?.parse()?;
             let mut m = Manifest::new(
                 app_id.as_bytes(),
                 version.parse()?,
                 parse_perms(perms)?,
+                kib * 1024,
                 key.verifying_key().to_bytes(),
                 elf_code_hash(elf)?,
             )
-            .map_err(|e| format!("{e:?}: app id must be 1-64 chars of [a-z0-9.-]"))?;
+            .map_err(|e| format!("{e:?}: app id must be 1-64 chars of [a-z0-9.-], ram 4K-256M"))?;
             let (msg, n) = m.signed_message();
             m.signature = key.sign(&msg[..n]).to_bytes();
             fs::write(out, m.to_bytes())?;
@@ -93,7 +96,7 @@ fn main() -> Res<()> {
         }
         _ => {
             eprintln!(
-                "usage: tiffin-sign-app keygen <keyfile> | pubkey <keyfile> | image <elf> <out> | sign <keyfile> <elf> <app-id> <app-version> <permissions> <out>"
+                "usage: tiffin-sign-app keygen <keyfile> | pubkey <keyfile> | image <elf> <out> | sign <keyfile> <elf> <app-id> <app-version> <permissions> <ram> <out>"
             );
             std::process::exit(2);
         }

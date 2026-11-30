@@ -3,3 +3,5 @@
 id = io.github.0xakuti.tiffin.evil
 version = 1
 permissions = keys,usb-frames
+# the most RAM it holds (Tiffin docs/ram.md)
+ram = 192K

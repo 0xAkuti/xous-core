@@ -1617,7 +1617,7 @@ impl Builder {
     /// Signs every detached app that has an `apps-dabao/<name>/tiffin.app` description with the
     /// developer key in `$TIFFIN_DEV_KEY`, and returns `name=manifest` arguments for
     /// `xous-create-detached-app`. Apps without a description get no identity. See Tiffin
-    /// `docs/app-identity.md`.
+    /// `docs/app-identity.md`. A described app with no key to sign it with is an error.
     fn sign_tiffin_apps(&self, inif: &[String], out_dir: &std::path::Path) -> Result<Vec<String>, DynError> {
         let mut out = Vec::new();
         for elf in inif {
@@ -1625,10 +1625,8 @@ impl Builder {
             let name = std::path::Path::new(elf).file_stem().and_then(|s| s.to_str()).unwrap_or_default();
             let desc_path = project_root().join("apps-dabao").join(name).join("tiffin.app");
             let Ok(desc) = std::fs::read_to_string(&desc_path) else { continue };
-            let Ok(key) = std::env::var("TIFFIN_DEV_KEY") else {
-                println!("warning: {} exists but TIFFIN_DEV_KEY is not set; {} gets no identity", desc_path.display(), name);
-                continue;
-            };
+            let key = std::env::var("TIFFIN_DEV_KEY")
+                .map_err(|_| format!("{} needs TIFFIN_DEV_KEY to sign {}", desc_path.display(), name))?;
             let field = |k: &str| -> Result<String, DynError> {
                 desc.lines()
                     .filter_map(|l| l.split_once('='))
@@ -1640,7 +1638,7 @@ impl Builder {
             let status = cargo(&self.cargo_configs)
                 .current_dir(project_root())
                 .args(["run", "--package", "xous-tools", "--features", "bao1x", "--bin", "tiffin-sign-app", "--"])
-                .args(["sign", &key, elf, &field("id")?, &field("version")?, &field("permissions")?])
+                .args(["sign", &key, elf, &field("id")?, &field("version")?, &field("permissions")?, &field("ram")?])
                 .arg(&manifest)
                 .status()?;
             if !status.success() {
