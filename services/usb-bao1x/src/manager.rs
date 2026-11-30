@@ -115,9 +115,6 @@ pub const WHY_OUT_OF_MEMORY: u8 = 3;
 pub const WHY_KILLED: u8 = 4;
 /// Free pages the kernel keeps for the services (`tiffin_ram::RESERVE_PAGES`).
 const KERNEL_RESERVE: usize = 16 * PAGE;
-/// For an app whose manifest doesn't say how much RAM it needs: free RAM besides its code, for
-/// its stack and heap and for everyone else's growth.
-const RESERVE: usize = 128 * 1024;
 /// A kept app that crashes or runs out of RAM is started again after these delays (ms); after
 /// that many failures within `FAILURE_WINDOW_MS` it stays stopped (`tiffin list` says why).
 const RESTART_DELAYS_MS: [u64; 3] = [2_000, 10_000, 60_000];
@@ -226,7 +223,7 @@ pub(crate) struct Stopped {
 /// RAM limits of the running apps, and the apps that ended (`Router::app_watch`).
 #[derive(Default)]
 pub(crate) struct AppWatch {
-    /// (pid, limit in bytes) of running apps whose manifest declares their RAM.
+    /// (pid, limit in bytes) of the apps the manager started.
     pub limits: Vec<(u8, usize)>,
     pub stopped: Vec<Stopped>,
     /// (identity, failures, time of the first) of kept apps that crashed or ran out of RAM.
@@ -415,14 +412,12 @@ impl Router {
         if span > MAX_SPAN {
             return Err(ST_TOO_LARGE);
         }
-        // the RAM the app may take: what its manifest declares (the kernel holds it to that), or
-        // its code and a reserve
-        let declared = m.ram_bytes();
-        if declared.map_or(false, |d| d < span + 2 * PAGE) {
-            log::warn!("manager: manifest declares {} k of RAM, less than the app's code", declared.unwrap() / 1024);
+        // the RAM the app may take: what its manifest declares (the kernel holds it to that)
+        let need = m.ram_bytes();
+        if need < span + 2 * PAGE {
+            log::warn!("manager: manifest declares {} k of RAM, less than the app's code", need / 1024);
             return Err(ST_BAD_IMAGE);
         }
-        let need = declared.unwrap_or(span + RESERVE);
         // what running apps may still take up to their limits
         let promised: usize = self
             .watch
@@ -480,12 +475,10 @@ impl Router {
             }
         };
         // the process waits in the trampoline: give it its limit and its identity before it runs
-        if let Some(limit) = declared {
-            if !set_ram_limit(pid, limit) {
-                log::warn!("manager: the kernel refused a RAM limit for PID {}", pid);
-                kill(pid);
-                return Err(ST_NO_MEMORY);
-            }
+        if !set_ram_limit(pid, need) {
+            log::warn!("manager: the kernel refused a RAM limit for PID {}", pid);
+            kill(pid);
+            return Err(ST_NO_MEMORY);
         }
         let identity = match self.keystore_register(pid, &hash, manifest) {
             Ok(id) => id,
@@ -500,12 +493,10 @@ impl Router {
         }
         unsafe { xous::disconnect(cid).ok() };
         self.reload_apps();
-        if let Some(limit) = declared {
-            self.watch.limits.push((pid, limit));
-        }
+        self.watch.limits.push((pid, need));
         // running again: no longer listed as stopped
         self.watch.stopped.retain(|s| s.identity != identity);
-        log::info!("manager: loaded PID {} (RAM {} k{})", pid, need / 1024, if declared.is_some() { ", its limit" } else { "" });
+        log::info!("manager: loaded PID {} (RAM limit {} k)", pid, need / 1024);
         Ok((pid, identity))
     }
 
