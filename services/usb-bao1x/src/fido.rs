@@ -144,15 +144,15 @@ impl FidoPort {
         let Some(env) = msg_opt.as_mut() else { return };
         let Some(p) = msg_page(env) else { return };
         let timeout = page::arg(p) as u64;
-        match self.presence.wait(pid, now, timeout) {
+        match self.presence.wait(pid, now, timeout, false) {
             Some(a) => page::write(p, code(a), None),
             None => self.presence_wait = msg_opt.take(),
         }
     }
 
-    /// Development console: as if PROG was pressed.
-    pub fn simulate_press(&mut self, now: u64) {
-        if let Some(a) = self.presence.simulate(now) {
+    /// Development console: as if PROG was pressed (`hold`: as if PB1 was held).
+    pub fn simulate_press(&mut self, now: u64, hold: bool) {
+        if let Some(a) = self.presence.simulate(now, hold) {
             self.answer_presence(a);
         }
     }
@@ -166,10 +166,10 @@ impl FidoPort {
         }
     }
 
-    /// usb-bao1x waits for a touch itself (at most `presence::MAX_WAIT_MS`). `Some`: answered
-    /// now (a grant, or `Busy`); `None`: `take_self_answer` has it later.
-    pub fn presence_wait_self(&mut self, now: u64) -> Option<Answer> {
-        let a = self.presence.wait(SELF_PID, now, crate::presence::MAX_WAIT_MS);
+    /// usb-bao1x waits for a touch (`hold`: a hold) itself, at most `presence::MAX_WAIT_MS`.
+    /// `Some`: answered now (a grant, or `Busy`); `None`: `take_self_answer` has it later.
+    pub fn presence_wait_self(&mut self, now: u64, hold: bool) -> Option<Answer> {
+        let a = self.presence.wait(SELF_PID, now, crate::presence::MAX_WAIT_MS, hold);
         self.self_wait = a.is_none();
         a
     }

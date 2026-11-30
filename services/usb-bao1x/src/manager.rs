@@ -26,22 +26,25 @@ use keystore_api::tiffin::{STORE_CHUNK, STORE_LIST_ENTRY, StoreResult, store_op}
 
 use crate::router::Router;
 
+/// begin an upload: total length u32 (image, then its host part), image length u32
 pub const OP_BEGIN: u8 = 0x10;
 pub const OP_CHUNK: u8 = 0x11;
 pub const OP_COMMIT: u8 = 0x12;
 pub const OP_UNLOAD: u8 = 0x13;
-/// App store (docs/app-store.md, keystore `appstore.rs`); the owner signs persist and forget.
-/// persist: owner signature (64), manifest (240); stores the uploaded image (keeps the upload)
+/// App store (docs/app-store.md, keystore `appstore.rs`); a paired computer signs persist and
+/// forget. persist: owner signature (64), manifest (240); stores the upload, image and host part
+/// (and keeps it for the commit that starts the app)
 pub const OP_PERSIST: u8 = 0x14;
 /// -> challenge (32), single use, for the next persist or forget
 pub const OP_CHALLENGE: u8 = 0x15;
 /// forget: identity (32), owner signature (64)
 pub const OP_FORGET: u8 = 0x16;
-/// -> text, one line per stored app: `slot app_id version identity(full) dev_key(prefix) bytes`
+/// -> text, one line per stored app: `slot app_id version identity(full) dev_key(prefix) image_bytes
+/// host_bytes`
 pub const OP_STORE_LIST: u8 = 0x17;
-/// enroll: owner public key (32); only while none is enrolled
-pub const OP_ENROLL: u8 = 0x18;
-/// -> enrolled u8, owner public key (32)
+/// pair a computer, after a hold of PB1: its public key (32)
+pub const OP_PAIR: u8 = 0x18;
+/// -> paired computers u8, then their public keys (32 each)
 pub const OP_OWNER: u8 = 0x19;
 /// Device setup (Tiffin docs/recovery.md, keystore `setup.rs`).
 /// -> origin u8 (keystore_api::tiffin::setup::origin)
@@ -66,8 +69,12 @@ pub const OP_BACKUP_READ: u8 = 0x21;
 pub const OP_RESTORE_BEGIN: u8 = 0x22;
 /// restore chunk, in order: index u16, sealed chunk (1040)
 pub const OP_RESTORE_WRITE: u8 = 0x23;
-/// restore commit, after a touch: owner signature (64) over the whole file
+/// restore commit, after a hold of PB1: owner signature (64) over the whole file
 pub const OP_RESTORE_COMMIT: u8 = 0x24;
+/// unpair a computer: its public key (32), owner signature (64) with the store challenge
+pub const OP_UNPAIR: u8 = 0x25;
+/// read a stored app's bytes: slot u8, offset u32 (into image || host part) -> data (up to 3072)
+pub const OP_STORE_READ: u8 = 0x26;
 
 pub const ST_OK: u8 = 0;
 pub const ST_BAD_REQUEST: u8 = 1;
@@ -85,13 +92,21 @@ pub const ST_TOUCH_BUSY: u8 = 9;
 
 /// Whether a manager request needs a touch before it runs (`Router::router_request`).
 pub fn needs_touch(p: &[u8]) -> bool {
-    matches!((p.first(), p.len()), (Some(&OP_SETUP), SETUP_LEN) | (Some(&OP_RESET), 65) | (Some(&OP_RESTORE_COMMIT), 65))
+    matches!(
+        (p.first(), p.len()),
+        (Some(&OP_SETUP), SETUP_LEN) | (Some(&OP_RESET), 65) | (Some(&OP_RESTORE_COMMIT), 65) | (Some(&OP_PAIR), 33)
+    )
 }
+
+/// Whether that touch must be a hold (`presence::HOLD_MS`): what gives a computer control,
+/// erases, or replaces data. A quick tap meant for something else can't approve these.
+pub fn needs_hold(p: &[u8]) -> bool { matches!(p.first(), Some(&OP_PAIR) | Some(&OP_RESET) | Some(&OP_RESTORE_COMMIT)) }
 
 pub fn touch_op_name(p: &[u8]) -> &'static str {
     match p.first() {
         Some(&OP_RESET) => "reset",
         Some(&OP_RESTORE_COMMIT) => "restore",
+        Some(&OP_PAIR) => "pairing",
         _ => "setup",
     }
 }
@@ -127,14 +142,19 @@ pub struct Upload {
     mem: xous::MemoryRange,
     total: usize,
     len: usize,
+    /// The runtime image's length; the host part follows it.
+    image_len: usize,
 }
 
 impl Upload {
-    fn new(total: usize) -> Option<Upload> {
+    fn new(total: usize, image_len: usize) -> Option<Upload> {
         let size = (total.max(1) + PAGE - 1) & !(PAGE - 1);
         let mem = xous::map_memory(None, None, size, xous::MemoryFlags::R | xous::MemoryFlags::W).ok()?;
-        Some(Upload { mem, total, len: 0 })
+        Some(Upload { mem, total, len: 0, image_len: image_len.min(total) })
     }
+
+    /// The runtime image (without the host part).
+    fn image(&self) -> &[u8] { &self.bytes()[..self.image_len.min(self.len)] }
 
     fn complete(&self) -> bool { self.len == self.total }
 
@@ -289,13 +309,14 @@ impl Router {
     /// A manager request (router target `-`, first byte 0x10..=0x13).
     pub fn manager_request(&mut self, p: &[u8]) -> Vec<u8> {
         match p.first() {
-            Some(&OP_BEGIN) if p.len() == 5 => {
+            Some(&OP_BEGIN) if p.len() == 9 => {
                 let total = u32::from_le_bytes(p[1..5].try_into().unwrap()) as usize;
-                if total > MAX_IMAGE {
+                let image = u32::from_le_bytes(p[5..9].try_into().unwrap()) as usize;
+                if image > MAX_IMAGE || total < image || total - image > keystore_api::tiffin::MAX_HOST_PART {
                     return status(ST_TOO_LARGE);
                 }
                 self.upload = None;
-                match Upload::new(total) {
+                match Upload::new(total, image) {
                     Some(up) => {
                         self.upload = Some(up);
                         status(ST_OK)
@@ -317,8 +338,18 @@ impl Router {
             },
             Some(&OP_UNLOAD) if p.len() == 2 => status(self.unload(p[1])),
             Some(&OP_CHALLENGE) if p.len() == 1 => self.store_simple(store_op::CHALLENGE, &[], 8, 32),
-            Some(&OP_OWNER) if p.len() == 1 => self.store_simple(store_op::OWNER, &[], 8, 36),
-            Some(&OP_ENROLL) if p.len() == 33 => self.store_simple(store_op::ENROLL, &p[1..], 0, 0),
+            Some(&OP_OWNER) if p.len() == 1 => self.store_simple(store_op::OWNER, &[], 8, 4 + 32 * keystore_api::tiffin::MAX_OWNERS),
+            Some(&OP_UNPAIR) if p.len() == 97 => self.store_simple(store_op::UNPAIR, &p[1..], 0, 0),
+            Some(&OP_STORE_READ) if p.len() == 6 => match self.keystore_store(store_op::READ, |pg| {
+                pg[8] = p[1];
+                pg[12..16].copy_from_slice(&p[2..6]);
+            }) {
+                Ok(pg) => {
+                    let n = (u32::from_le_bytes(pg[16..20].try_into().unwrap()) as usize).min(STORE_CHUNK);
+                    [&[ST_OK][..], &pg[20..20 + n]].concat()
+                }
+                Err(r) => store_status(r),
+            },
             Some(&OP_FORGET) if p.len() == 97 => self.store_simple(store_op::REMOVE, &p[1..], 0, 0),
             Some(&OP_PERSIST) if p.len() == 1 + 64 + 240 => self.persist(&p[1..65], &p[65..]),
             Some(&OP_STORE_LIST) if p.len() == 1 => self.store_list(),
@@ -373,6 +404,7 @@ impl Router {
                 }
             }
             OP_RESTORE_COMMIT => self.store_simple(store_op::RESTORE_COMMIT, &p[1..65], 0, 0),
+            OP_PAIR => self.store_simple(store_op::PAIR, &p[1..33], 0, 0),
             _ => self.store_simple(store_op::RESET, &p[1..65], 0, 0),
         }
     }
@@ -390,7 +422,7 @@ impl Router {
     pub(crate) fn start_app(&mut self, image: Upload, manifest: &[u8]) -> Result<(u8, [u8; 32]), u8> {
         // apps that ended are cleaned up first: their PIDs may be handed out again here
         self.reap();
-        let Some((entry, sections, data)) = parse_image(image.bytes()) else { return Err(ST_BAD_IMAGE) };
+        let Some((entry, sections, data)) = parse_image(image.image()) else { return Err(ST_BAD_IMAGE) };
         let hash = tiffin_manifest::code_hash::<sha2::Sha512>(entry, sections.iter().copied(), data);
         // cheap checks first; the key service checks again, with the signature
         let m = tiffin_manifest::Manifest::parse(manifest).map_err(|_| ST_BAD_IMAGE)?;
@@ -531,29 +563,31 @@ impl Router {
     /// Stores the upload, which stays for the commit that starts it.
     fn persist(&mut self, sig: &[u8], manifest: &[u8]) -> Vec<u8> {
         let Some(up) = self.upload.take() else { return status(ST_BAD_REQUEST) };
-        let r = if up.complete() { self.persist_image(up.bytes(), sig, manifest) } else { status(ST_BAD_REQUEST) };
+        let r = if up.complete() { self.persist_image(up.bytes(), up.image_len, sig, manifest) } else { status(ST_BAD_REQUEST) };
         self.upload = Some(up);
         r
     }
 
-    fn persist_image(&mut self, image: &[u8], sig: &[u8], manifest: &[u8]) -> Vec<u8> {
+    /// Stores `bytes` (the image, its first `image_len` bytes, then the host part).
+    fn persist_image(&mut self, bytes: &[u8], image_len: usize, sig: &[u8], manifest: &[u8]) -> Vec<u8> {
         let hash: [u8; 64] = {
             use sha2::Digest;
             let mut h = sha2::Sha512::new();
             h.update(manifest);
-            h.update(image);
+            h.update(bytes);
             h.finalize().into()
         };
         let begun = self.keystore_store(store_op::BEGIN, |pg| {
             pg[8..248].copy_from_slice(manifest);
-            pg[248..252].copy_from_slice(&(image.len() as u32).to_le_bytes());
-            pg[252..316].copy_from_slice(&hash);
-            pg[316..380].copy_from_slice(sig);
+            pg[248..252].copy_from_slice(&(image_len as u32).to_le_bytes());
+            pg[252..256].copy_from_slice(&((bytes.len() - image_len) as u32).to_le_bytes());
+            pg[256..320].copy_from_slice(&hash);
+            pg[320..384].copy_from_slice(sig);
         });
         if let Err(r) = begun {
             return store_status(r);
         }
-        for (k, chunk) in image.chunks(STORE_CHUNK).enumerate() {
+        for (k, chunk) in bytes.chunks(STORE_CHUNK).enumerate() {
             let w = self.keystore_store(store_op::WRITE, |pg| {
                 pg[8..12].copy_from_slice(&((k * STORE_CHUNK) as u32).to_le_bytes());
                 pg[12..16].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
@@ -569,35 +603,40 @@ impl Router {
         }
     }
 
-    /// (slot, image length, manifest) of every stored app.
-    fn stored(&mut self) -> Vec<(u8, usize, [u8; 240])> {
+    /// (slot, image length, host part length, manifest) of every stored app.
+    fn stored_ex(&mut self) -> Vec<(u8, usize, usize, [u8; 240])> {
         let Ok(pg) = self.keystore_store(store_op::LIST, |_| {}) else { return Vec::new() };
         let n = u32::from_le_bytes(pg[8..12].try_into().unwrap()) as usize;
+        let word = |e: &[u8], at: usize| u32::from_le_bytes(e[at..at + 4].try_into().unwrap()) as usize;
         (0..n.min(8))
             .filter_map(|i| {
                 let e = &pg[12 + i * STORE_LIST_ENTRY..12 + (i + 1) * STORE_LIST_ENTRY];
-                (e[0] == 1).then(|| {
-                    (i as u8, u32::from_le_bytes(e[4..8].try_into().unwrap()) as usize, e[8..248].try_into().unwrap())
-                })
+                (e[0] == 1).then(|| (i as u8, word(e, 4), word(e, 8), e[12..252].try_into().unwrap()))
             })
             .collect()
+    }
+
+    /// (slot, image length, manifest) of every stored app.
+    fn stored(&mut self) -> Vec<(u8, usize, [u8; 240])> {
+        self.stored_ex().into_iter().map(|(slot, image, _, m)| (slot, image, m)).collect()
     }
 
     fn store_list(&mut self) -> Vec<u8> {
         use core::fmt::Write;
         let mut text = String::new();
-        for (slot, len, manifest) in self.stored() {
+        for (slot, len, host, manifest) in self.stored_ex() {
             if let Ok(m) = tiffin_manifest::Manifest::parse(&manifest) {
                 let hex = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
                 writeln!(
                     text,
-                    "{} {} {} {} {} {}",
+                    "{} {} {} {} {} {} {}",
                     slot,
                     core::str::from_utf8(m.app_id()).unwrap_or("?"),
                     m.app_version,
                     hex(&m.identity::<sha2::Sha512>()),
-                    hex(&m.dev_pubkey[..8]),
-                    len
+                    hex(&m.dev_pubkey),
+                    len,
+                    host
                 )
                 .ok();
             }
@@ -614,7 +653,7 @@ impl Router {
 
     /// Starts the app stored in `slot`. True if it runs.
     fn start_stored(&mut self, slot: u8, len: usize, manifest: &[u8; 240]) -> bool {
-        let Some(mut image) = Upload::new(len) else {
+        let Some(mut image) = Upload::new(len, len) else {
             log::warn!("manager: no memory for stored app in slot {}", slot);
             return false;
         };

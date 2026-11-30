@@ -342,8 +342,13 @@ impl Router {
             if self.touch_op.is_some() {
                 return Some(ok_reply(req.seq, &[crate::manager::ST_TOUCH_BUSY]));
             }
-            log::info!("manager: {} waits for a touch", crate::manager::touch_op_name(&req.payload));
-            return match self.fido.presence_wait_self(now) {
+            let hold = crate::manager::needs_hold(&req.payload);
+            log::info!(
+                "manager: {} waits for a {}",
+                crate::manager::touch_op_name(&req.payload),
+                if hold { "hold of PB1" } else { "touch" }
+            );
+            return match self.fido.presence_wait_self(now, hold) {
                 Some(a) => Some(ok_reply(req.seq, &self.manager_touched(&req.payload, a))),
                 None => {
                     self.touch_op = Some((req.seq, req.payload.clone()));

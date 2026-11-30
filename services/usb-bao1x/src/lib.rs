@@ -348,11 +348,11 @@ impl UsbHid {
     }
 
     /// Development console (needs `host-console`): as if PROG was pressed for the user-presence
-    /// check (dabao).
-    pub fn simulate_press(&self) -> Result<(), xous::Error> {
+    /// check (dabao); `hold`: as if PB1 was held (what pairing, reset and restore need).
+    pub fn simulate_press(&self, hold: bool) -> Result<(), xous::Error> {
         send_message(
             self.conn,
-            Message::new_scalar(Opcode::PresenceSimulate.to_usize().unwrap(), 0, 0, 0, 0),
+            Message::new_scalar(Opcode::PresenceSimulate.to_usize().unwrap(), hold as usize, 0, 0, 0),
         )
         .map(|_| ())
     }
