@@ -492,6 +492,21 @@ mod tests {
     }
 
     #[test]
+    fn backup_header() {
+        let h = backup::header(&[7; 16], 64);
+        assert_eq!(backup::parse(&h, 64 * backup::CHUNK), Some(([7; 16], 64)));
+        assert_eq!(backup::parse(&h, 32 * backup::CHUNK), None);
+        let mut bad = h;
+        bad[0] = b'X';
+        assert_eq!(backup::parse(&bad, 64 * backup::CHUNK), None);
+        assert_eq!(backup::nonce(&[7; 16], 3), [7, 7, 7, 7, 7, 7, 7, 7, 3, 0, 0, 0]);
+        assert_eq!(&backup::aad(&h, 258)[backup::HEADER_LEN..], &[2, 1]);
+        for r in [StoreResult::NoMaster, StoreResult::WrongDevice] {
+            assert_eq!(StoreResult::from_u32(r as u32), r);
+        }
+    }
+
+    #[test]
     fn identity_page_round_trip() {
         let id = Identity::new(STATUS_VERIFIED, 1, 1, [0xaa; 32], [0xbb; 64], [0xcc; 32], b"io.github.0xakuti.tiffin.probe");
         let mut page = [0u8; 4096];
@@ -558,6 +573,8 @@ pub const OWNER_OP_REMOVE: u8 = 2; // hash = SHA-512(identity)
 pub const OWNER_OP_SETUP: u8 = 3; // hash = SHA-512 of setup::signed_parts
 pub const OWNER_OP_RESET: u8 = 4; // hash = SHA-512(RESET_DOMAIN)
 pub const RESET_DOMAIN: &[u8] = b"tiffin.reset.v1";
+pub const OWNER_OP_BACKUP: u8 = 5; // hash = SHA-512(backup::DOMAIN)
+pub const OWNER_OP_RESTORE: u8 = 6; // hash = SHA-512 of the backup file (header and chunks)
 
 pub fn owner_message(op: u8, challenge: &[u8; 32], hash: &[u8; 64]) -> [u8; OWNER_MESSAGE_LEN] {
     const D: usize = OWNER_DOMAIN.len();
@@ -608,6 +625,70 @@ pub mod store_op {
     /// in: owner signature [64] at 8 over `OWNER_OP_RESET`. Erases the master and all app data.
     /// The caller has seen a touch.
     pub const RESET: u8 = 14;
+    /// App data backup (module `backup`). The owner signs with the `SETUP_START` challenge.
+    /// in: owner signature [64] at 8 over `OWNER_OP_BACKUP`. out: header [HEADER_LEN] at 8. Seals
+    /// a snapshot of all app data for `BACKUP_READ`.
+    pub const BACKUP_BEGIN: u8 = 15;
+    /// in: chunk index u16 at 8. out: sealed chunk [SEALED_CHUNK] at 12.
+    pub const BACKUP_READ: u8 = 16;
+    /// in: header [HEADER_LEN] at 8.
+    pub const RESTORE_BEGIN: u8 = 17;
+    /// in: chunk index u16 at 8 (in order), sealed chunk [SEALED_CHUNK] at 10.
+    pub const RESTORE_WRITE: u8 = 18;
+    /// in: owner signature [64] at 8 over `OWNER_OP_RESTORE`. Replaces all app data with the
+    /// backup's. The caller has seen a touch.
+    pub const RESTORE_COMMIT: u8 = 19;
+}
+
+/// App data backup: the whole app data region, sealed in chunks under a key only a device with
+/// the same master can derive (Tiffin docs/recovery.md). File = header || sealed chunks.
+pub mod backup {
+    pub const DOMAIN: &[u8] = b"tiffin.backup.v1";
+    pub const MAGIC: &[u8; 4] = b"TFNB";
+    pub const VERSION: u16 = 1;
+    /// magic, version u16, chunk count u16, chunk length u16, zero u16, backup id [16]
+    pub const HEADER_LEN: usize = 28;
+    pub const CHUNK: usize = 1024;
+    pub const SEALED_CHUNK: usize = CHUNK + 16;
+
+    pub fn header(id: &[u8; 16], count: usize) -> [u8; HEADER_LEN] {
+        let mut h = [0u8; HEADER_LEN];
+        h[..4].copy_from_slice(MAGIC);
+        h[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        h[6..8].copy_from_slice(&(count as u16).to_le_bytes());
+        h[8..10].copy_from_slice(&(CHUNK as u16).to_le_bytes());
+        h[12..28].copy_from_slice(id);
+        h
+    }
+
+    /// (id, chunk count) of a header this version reads, for a region of `region_len` bytes.
+    pub fn parse(h: &[u8], region_len: usize) -> Option<([u8; 16], usize)> {
+        let u16_at = |i: usize| u16::from_le_bytes([h[i], h[i + 1]]) as usize;
+        let ok = h.len() >= HEADER_LEN
+            && &h[..4] == MAGIC
+            && u16_at(4) == VERSION as usize
+            && u16_at(6) * CHUNK == region_len
+            && u16_at(8) == CHUNK
+            && u16_at(10) == 0;
+        ok.then(|| (h[12..28].try_into().unwrap(), u16_at(6)))
+    }
+
+    /// AES-256-GCM-SIV nonce of chunk `i`: id[..8] || i (u32 le).
+    pub fn nonce(id: &[u8; 16], i: usize) -> [u8; 12] {
+        let mut n = [0u8; 12];
+        n[..8].copy_from_slice(&id[..8]);
+        n[8..].copy_from_slice(&(i as u32).to_le_bytes());
+        n
+    }
+
+    /// Associated data of chunk `i`: the header and the index, so chunks can't be moved, mixed
+    /// between backups, or dropped (the count is in the header).
+    pub fn aad(header: &[u8; HEADER_LEN], i: usize) -> [u8; HEADER_LEN + 2] {
+        let mut a = [0u8; HEADER_LEN + 2];
+        a[..HEADER_LEN].copy_from_slice(header);
+        a[HEADER_LEN..].copy_from_slice(&(i as u16).to_le_bytes());
+        a
+    }
 }
 
 /// Device setup: the master secret comes from a BIP39 phrase the board makes (shown once) or the
@@ -700,6 +781,10 @@ pub enum StoreResult {
     AlreadySetUp = 12,
     /// Setup: nothing to confirm, or the proof is wrong.
     NotConfirmed = 13,
+    /// Backup: the device has no master (not set up).
+    NoMaster = 14,
+    /// Restore: a chunk doesn't open: the backup is from another device or setup, or damaged.
+    WrongDevice = 15,
     NoAnswer = 0xffff_ffff,
 }
 
@@ -721,6 +806,8 @@ impl StoreResult {
             NotFound,
             AlreadySetUp,
             NotConfirmed,
+            NoMaster,
+            WrongDevice,
         ]
             .into_iter()
             .find(|r| *r as u32 == v)

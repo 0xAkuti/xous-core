@@ -61,6 +61,26 @@ impl AppData {
         Some(AppData { mem, store: DataStore::new(TIFFIN_DATA_LEN) })
     }
 
+    /// The whole region as stored (sealed records; `backup.rs`).
+    pub fn bytes(&self) -> &[u8] { unsafe { self.mem.as_slice() } }
+
+    /// Replaces the whole region with `image` (a restored backup, `backup.rs`), writing only the
+    /// parts that differ. True if all writes worked.
+    pub fn restore(&mut self, rram: &mut Reram, image: &[u8]) -> bool {
+        const STEP: usize = 1024;
+        if image.len() < TIFFIN_DATA_LEN {
+            return false;
+        }
+        let mut ok = true;
+        for off in (0..TIFFIN_DATA_LEN).step_by(STEP) {
+            let new = &image[off..off + STEP];
+            if self.bytes()[off..off + STEP] != *new {
+                ok &= rram.write_slice(rram_offset(TIFFIN_DATA_START + off), new).is_ok();
+            }
+        }
+        ok && self.bytes()[..TIFFIN_DATA_LEN] == image[..TIFFIN_DATA_LEN]
+    }
+
     /// Erases every record (device reset, `setup.rs`). True if all writes worked.
     pub fn wipe(&mut self, rram: &mut Reram) -> bool {
         const STEP: usize = 1024;

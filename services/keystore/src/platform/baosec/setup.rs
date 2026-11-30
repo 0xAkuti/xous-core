@@ -60,6 +60,13 @@ fn verify_owner(owner: Option<[u8; 32]>, op: u8, challenge: &[u8; 32], hash: &[u
 impl Setup {
     pub const fn new() -> Self { Setup { session: None, pending: None } }
 
+    /// The `SETUP_START` challenge, for an owner-signed backup or restore (`backup.rs`). Single
+    /// use: the session ends.
+    pub fn take_challenge(&mut self) -> Option<[u8; 32]> {
+        self.pending = None;
+        self.session.take().map(|s| s.challenge)
+    }
+
     /// Handles a setup `TiffinStore` page. `current`: the device's origin now; `random` fills
     /// bytes from the TRNG; `write` stores a master and its origin, or erases the master and all
     /// app data (`None`), returning whether it worked. Returns true if the master changed.

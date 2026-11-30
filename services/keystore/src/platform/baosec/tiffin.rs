@@ -196,6 +196,16 @@ impl KeyService {
         Some(out)
     }
 
+    /// The key sealing app data backups (`backup.rs`): `HKDF-SHA256(ikm = master,
+    /// salt = "tiffin.backup.v1\0" || dev_mode)`, apart from every app key.
+    pub fn backup_key(&self) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        let master = self.master.as_ref()?;
+        let salt = [&b"tiffin.backup.v1\0"[..], &[self.dev_mode as u8]].concat();
+        let mut out = zeroize::Zeroizing::new([0u8; 32]);
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), &master[..]).expand(&[], &mut out[..]).ok()?;
+        Some(out)
+    }
+
     /// The key sealing `identity`'s records on the device (`appdata.rs`).
     pub fn data_key(&self, identity: &[u8; 32]) -> Option<zeroize::Zeroizing<[u8; 32]>> {
         self.derive(identity, b"data", b"")

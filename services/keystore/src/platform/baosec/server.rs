@@ -50,6 +50,8 @@ pub fn keystore(sid: SID) -> ! {
     #[cfg(feature = "board-dabao")]
     let mut setup = super::setup::Setup::new();
     #[cfg(feature = "board-dabao")]
+    let mut backup = super::backup::Backup::new();
+    #[cfg(feature = "board-dabao")]
     for (pid, id) in tiffin_apps.iter() {
         log::info!("app PID {}: {} v{} status {}", pid, id.app_id(), id.app_version, id.status);
     }
@@ -334,6 +336,25 @@ pub fn keystore(sid: SID) -> ! {
                         };
                         if setup.handle(page, current, owner, &mut random, &mut write) {
                             tiffin_keys = super::tiffin::KeyService::new(store.tiffin_master_secret(), store.is_developer());
+                        }
+                    } else if page.len() >= 4096 && (store_op::BACKUP_BEGIN..=store_op::RESTORE_COMMIT).contains(&page[4]) {
+                        let owner = store.tiffin_owner_key();
+                        let mut random = |b: &mut [u8]| {
+                            let xns = xous_names::XousNames::new().unwrap();
+                            let mut trng = bao1x_hal_service::trng::Trng::new(&xns).unwrap();
+                            rand::RngCore::fill_bytes(&mut trng, b);
+                        };
+                        match app_data.as_mut() {
+                            Some(d) => backup.handle(
+                                page,
+                                &tiffin_keys,
+                                owner,
+                                || setup.take_challenge(),
+                                d,
+                                &mut rram,
+                                &mut random,
+                            ),
+                            None => keystore_api::tiffin::store_answer(page, keystore_api::tiffin::StoreResult::NoAnswer),
                         }
                     } else if page.len() >= 4096 {
                         let owner = store.tiffin_owner_key();
