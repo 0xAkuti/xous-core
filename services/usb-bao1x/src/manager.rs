@@ -43,6 +43,19 @@ pub const OP_STORE_LIST: u8 = 0x17;
 pub const OP_ENROLL: u8 = 0x18;
 /// -> enrolled u8, owner public key (32)
 pub const OP_OWNER: u8 = 0x19;
+/// Device setup (Tiffin docs/recovery.md, keystore `setup.rs`).
+/// -> origin u8 (keystore_api::tiffin::setup::origin)
+pub const OP_SETUP_STATUS: u8 = 0x1a;
+/// -> challenge (32), the device's one-time X25519 key (32); for the next setup or reset
+pub const OP_SETUP_START: u8 = 0x1b;
+/// setup, after a touch: mode u8, entropy length u8, host one-time key (32), sealed entropy (48,
+/// import only), owner signature (64) -> generate: entropy length u8, sealed entropy (len + 16)
+pub const OP_SETUP: u8 = 0x1c;
+/// confirm a generated phrase: proof (32)
+pub const OP_SETUP_CONFIRM: u8 = 0x1d;
+/// reset, after a touch: owner signature (64). Erases the master and all app data.
+pub const OP_RESET: u8 = 0x1e;
+const SETUP_LEN: usize = 1 + 1 + 1 + 32 + 48 + 64;
 
 pub const ST_OK: u8 = 0;
 pub const ST_BAD_REQUEST: u8 = 1;
@@ -53,6 +66,17 @@ pub const ST_NO_MEMORY: u8 = 5;
 pub const ST_NOT_RUNTIME: u8 = 6;
 /// The key service's store answer follows as u32le (keystore_api::tiffin::StoreResult).
 pub const ST_STORE: u8 = 7;
+/// Nobody touched the device in time.
+pub const ST_NO_TOUCH: u8 = 8;
+/// Something else waits for a touch now.
+pub const ST_TOUCH_BUSY: u8 = 9;
+
+/// Whether a manager request needs a touch before it runs (`Router::router_request`).
+pub fn needs_touch(p: &[u8]) -> bool {
+    matches!((p.first(), p.len()), (Some(&OP_SETUP), SETUP_LEN) | (Some(&OP_RESET), 65))
+}
+
+pub fn touch_op_name(p: &[u8]) -> &'static str { if p.first() == Some(&OP_RESET) { "reset" } else { "setup" } }
 
 const MAX_IMAGE: usize = 256 * 1024;
 const MAX_SPAN: usize = 512 * 1024;
@@ -208,7 +232,45 @@ impl Router {
             Some(&OP_FORGET) if p.len() == 97 => self.store_simple(store_op::REMOVE, &p[1..], 0, 0),
             Some(&OP_PERSIST) if p.len() == 1 + 64 + 240 => self.persist(&p[1..65], &p[65..]),
             Some(&OP_STORE_LIST) if p.len() == 1 => self.store_list(),
+            Some(&OP_SETUP_STATUS) if p.len() == 1 => self.store_simple(store_op::SETUP_STATUS, &[], 8, 1),
+            Some(&OP_SETUP_START) if p.len() == 1 => self.store_simple(store_op::SETUP_START, &[], 8, 64),
+            Some(&OP_SETUP_CONFIRM) if p.len() == 33 => self.store_simple(store_op::SETUP_CONFIRM, &p[1..], 0, 0),
             _ => status(ST_BAD_REQUEST),
+        }
+    }
+
+    /// A request that waited for a touch (`needs_touch`), with the answer it got.
+    pub(crate) fn manager_touched(&mut self, p: &[u8], a: crate::presence::Answer) -> Vec<u8> {
+        use crate::presence::Answer;
+        use keystore_api::tiffin::setup::request;
+        match a {
+            Answer::Pressed => {}
+            Answer::Timeout => return status(ST_NO_TOUCH),
+            Answer::Busy => return status(ST_TOUCH_BUSY),
+        }
+        log::info!("manager: touched; {} goes ahead", touch_op_name(p));
+        match p[0] {
+            OP_SETUP => {
+                let r = self.keystore_store(store_op::SETUP, |pg| {
+                    pg[request::MODE] = p[1];
+                    pg[request::LEN] = p[2];
+                    pg[request::HOST_KEY..request::HOST_KEY + 32].copy_from_slice(&p[3..35]);
+                    pg[request::SEALED..request::SEALED + 48].copy_from_slice(&p[35..83]);
+                    pg[request::SIGNATURE..request::SIGNATURE + 64].copy_from_slice(&p[83..147]);
+                });
+                match r {
+                    Ok(pg) => {
+                        let len = pg[8] as usize;
+                        if keystore_api::tiffin::setup::entropy_len_ok(len) {
+                            [&[ST_OK, pg[8]][..], &pg[12..12 + len + 16]].concat()
+                        } else {
+                            status(ST_OK)
+                        }
+                    }
+                    Err(r) => store_status(r),
+                }
+            }
+            _ => self.store_simple(store_op::RESET, &p[1..65], 0, 0),
         }
     }
 

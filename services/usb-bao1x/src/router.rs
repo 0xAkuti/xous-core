@@ -43,6 +43,8 @@ pub struct Router {
     pub(crate) upload: Option<crate::manager::Upload>,
     /// FIDO HID interface and user presence for apps (fido.rs).
     pub(crate) fido: crate::fido::FidoPort,
+    /// A manager request waiting for a touch (device setup or reset): (seq, payload).
+    touch_op: Option<(u32, Vec<u8>)>,
 }
 
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{:02x}", x)).collect() }
@@ -63,6 +65,7 @@ impl Router {
             outstanding: Vec::new(),
             upload: None,
             fido: crate::fido::FidoPort::new(),
+            touch_op: None,
         }
     }
 
@@ -269,8 +272,8 @@ impl Router {
         Some(if status == page::REPLY_OK { ok_reply(seq, payload) } else { err_reply(seq, reason::APP) })
     }
 
-    /// A frame from the host. Returns the frame to send back now, if any.
-    pub fn host_frame(&mut self, d: Decoded) -> Option<Vec<u8>> {
+    /// A frame from the host at `now` (ms). Returns the frame to send back now, if any.
+    pub fn host_frame(&mut self, d: Decoded, now: u64) -> Option<Vec<u8>> {
         let req = match d {
             Decoded::Bad { seq, reason } => return Some(err_reply(seq, reason)),
             Decoded::Frame(f) => match tiffin_frames::request(f) {
@@ -279,12 +282,13 @@ impl Router {
             },
         };
         let seq_in_use = self.outstanding.iter().any(|(s, _)| *s == req.seq)
-            || self.listeners.iter().any(|l| l.queue.iter().any(|f| f.seq == req.seq));
+            || self.listeners.iter().any(|l| l.queue.iter().any(|f| f.seq == req.seq))
+            || self.touch_op.as_ref().map_or(false, |(s, _)| *s == req.seq);
         if seq_in_use {
             return Some(err_reply(req.seq, reason::BUSY));
         }
         if req.app_id == tiffin_frames::ROUTER {
-            return Some(self.router_request(&req));
+            return self.router_request(&req, now);
         }
         let Some(apps) = self.load_apps() else { return Some(err_reply(req.seq, reason::NOT_READY)) };
         let matches: Vec<u8> = apps
@@ -316,14 +320,27 @@ impl Router {
     /// Requests to the router itself (target `-`). `apps`: the app table as text, one line
     /// per app: `pid status app_id version perms identity dev_key boot|runtime` (hex
     /// prefixes). Bytes 0x10-0x19 first: the app manager and app store (manager.rs).
-    fn router_request(&mut self, req: &Request) -> Vec<u8> {
-        if matches!(req.payload.first(), Some(0x10..=0x19)) {
-            return ok_reply(req.seq, &self.manager_request(&req.payload));
+    fn router_request(&mut self, req: &Request, now: u64) -> Option<Vec<u8>> {
+        if matches!(req.payload.first(), Some(0x10..=0x1f)) {
+            if !crate::manager::needs_touch(&req.payload) {
+                return Some(ok_reply(req.seq, &self.manager_request(&req.payload)));
+            }
+            if self.touch_op.is_some() {
+                return Some(ok_reply(req.seq, &[crate::manager::ST_TOUCH_BUSY]));
+            }
+            log::info!("manager: {} waits for a touch", crate::manager::touch_op_name(&req.payload));
+            return match self.fido.presence_wait_self(now) {
+                Some(a) => Some(ok_reply(req.seq, &self.manager_touched(&req.payload, a))),
+                None => {
+                    self.touch_op = Some((req.seq, req.payload.clone()));
+                    None
+                }
+            };
         }
         if req.payload != b"apps" {
-            return err_reply(req.seq, reason::BAD_FRAME);
+            return Some(err_reply(req.seq, reason::BAD_FRAME));
         }
-        let Some(apps) = self.load_apps() else { return err_reply(req.seq, reason::NOT_READY) };
+        let Some(apps) = self.load_apps() else { return Some(err_reply(req.seq, reason::NOT_READY)) };
         let mut text = String::new();
         for (pid, id, runtime) in apps {
             let status = match id.status {
@@ -349,6 +366,14 @@ impl Router {
         }
         // 16 apps fit easily; never let the encoder's limit assert in this service
         text.truncate(tiffin_frames::MAX_PAYLOAD);
-        ok_reply(req.seq, text.as_bytes())
+        Some(ok_reply(req.seq, text.as_bytes()))
+    }
+
+    /// The reply to a manager request that waited for a touch, once the touch (or the timeout)
+    /// came. Call after presence ticks.
+    pub fn touch_answered(&mut self) -> Option<Vec<u8>> {
+        let a = self.fido.take_self_answer()?;
+        let (seq, payload) = self.touch_op.take()?;
+        Some(ok_reply(seq, &self.manager_touched(&payload, a)))
     }
 }

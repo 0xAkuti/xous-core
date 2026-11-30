@@ -68,7 +68,13 @@ pub struct FidoPort {
     rx_queue: VecDeque<[u8; 64]>,
     presence: Presence,
     presence_wait: Option<xous::MessageEnvelope>,
+    /// usb-bao1x itself waits for a touch (an app manager request, `manager.rs`), and its answer.
+    self_wait: bool,
+    self_answer: Option<Answer>,
 }
+
+/// The waiter id usb-bao1x uses for its own waits (no app has PID 0).
+const SELF_PID: u8 = 0;
 
 impl FidoPort {
     pub fn new() -> Self {
@@ -78,6 +84,8 @@ impl FidoPort {
             rx_queue: VecDeque::new(),
             presence: Presence::new(),
             presence_wait: None,
+            self_wait: false,
+            self_answer: None,
         }
     }
 
@@ -152,8 +160,22 @@ impl FidoPort {
     fn answer_presence(&mut self, a: Answer) {
         if let Some(env) = self.presence_wait.take() {
             answer(env, code(a), None);
+        } else if self.self_wait {
+            self.self_wait = false;
+            self.self_answer = Some(a);
         }
     }
+
+    /// usb-bao1x waits for a touch itself (at most `presence::MAX_WAIT_MS`). `Some`: answered
+    /// now (a grant, or `Busy`); `None`: `take_self_answer` has it later.
+    pub fn presence_wait_self(&mut self, now: u64) -> Option<Answer> {
+        let a = self.presence.wait(SELF_PID, now, crate::presence::MAX_WAIT_MS);
+        self.self_wait = a.is_none();
+        a
+    }
+
+    /// The answer to usb-bao1x's own wait, once there is one.
+    pub fn take_self_answer(&mut self) -> Option<Answer> { self.self_answer.take() }
 
     /// Called every `presence::TICK_MS` while `active()`. `pin_low` samples PROG and `touch`
     /// the touch pad (both only called while presence needs them); `resets` counts USB bus

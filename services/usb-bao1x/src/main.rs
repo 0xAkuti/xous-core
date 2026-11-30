@@ -622,6 +622,9 @@ pub(crate) fn main_hw() -> ! {
             Opcode::PresenceSimulate => {
                 log::info!("presence: simulated PROG press");
                 router.fido.simulate_press(tt.elapsed_ms());
+                if let Some(reply) = router.touch_answered() {
+                    send_frame(&mut cu, &reply);
+                }
                 set_ticking(router.fido.active());
             }
             #[cfg(feature = "board-dabao")]
@@ -634,6 +637,9 @@ pub(crate) fn main_hw() -> ! {
                     || touch_pad.sample(now),
                     resets,
                 );
+                if let Some(reply) = router.touch_answered() {
+                    send_frame(&mut cu, &reply);
+                }
                 set_ticking(router.fido.active());
             }
             Opcode::SendKeyCode => {
@@ -1016,10 +1022,11 @@ pub(crate) fn main_hw() -> ! {
                 let mut decoded = Vec::new();
                 frame_decoder.push(&bytes, &mut decoded);
                 for d in decoded {
-                    if let Some(reply) = router.host_frame(d) {
+                    if let Some(reply) = router.host_frame(d, tt.elapsed_ms()) {
                         send_frame(&mut cu, &reply);
                     }
                 }
+                set_ticking(router.fido.active());
             }
             #[cfg(feature = "board-dabao")]
             Opcode::StoreBoot => {
