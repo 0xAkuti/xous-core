@@ -8,7 +8,7 @@
 //! becomes valid (its header is written last) only if what was written is what the owner signed
 //! and the developer manifest verifies against the image's code hash. System permissions and
 //! older versions than the stored one are refused. Pairing a computer is the app manager's to
-//! approve (a touch, soon after the device starts); this side only records the key.
+//! approve (a 2-second hold of PB1); this side only records the key.
 
 use tiffin_manifest::Manifest;
 use bao1x_api::offsets::dabao::{TIFFIN_STORE_LEN, TIFFIN_STORE_SLOT_LEN, TIFFIN_STORE_SLOTS, TIFFIN_STORE_START};
