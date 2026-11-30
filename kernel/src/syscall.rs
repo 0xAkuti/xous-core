@@ -1422,8 +1422,9 @@ pub fn handle_inner(pid: PID, tid: TID, in_irq: bool, call: SysCall) -> SysCallR
                         .filter(|t| SystemServices::with(|ss| ss.get_process(*t).is_ok()))
                         .ok_or(xous_kernel::Error::ProcessNotFound)?;
                     if PlatformCallAbi::from(op) == PlatformCallAbi::RamUsedBy {
-                        return Ok(xous_kernel::Result::Scalar1(
+                        return Ok(xous_kernel::Result::Scalar2(
                             crate::mem::MemoryManager::with(|mm| mm.ram_used_by(target)),
+                            crate::tiffin_ram::peak(target),
                         ));
                     }
                     if crate::services::is_boot_pid(target) {

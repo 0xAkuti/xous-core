@@ -91,7 +91,8 @@ pub enum PlatformCallAbi {
     /// Tiffin app manager (dabao): the oldest record of an app that ended, removed: Scalar5(pid
     /// (0: none), why, bytes held, exit code, 0). Services only.
     TakeExit = 0x103,
-    /// Tiffin app manager (dabao): RAM held by PID a2, in bytes (Scalar1). Services only.
+    /// Tiffin app manager (dabao): RAM held by PID a2 and the most it held at once, in bytes
+    /// (Scalar2; the most is 0 for boot processes). Services only.
     RamUsedBy = 0x104,
 }
 

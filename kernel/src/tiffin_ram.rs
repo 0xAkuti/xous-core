@@ -36,6 +36,8 @@ pub enum Why {
 
 /// Limit per PID, in pages; 0 = none.
 static LIMIT: [AtomicU16; MAX_PROCESS_COUNT] = [const { AtomicU16::new(0) }; MAX_PROCESS_COUNT];
+/// Most pages the PID held at once (apps only), for choosing a manifest's `ram`.
+static PEAK: [AtomicU16; MAX_PROCESS_COUNT] = [const { AtomicU16::new(0) }; MAX_PROCESS_COUNT];
 /// Set when a page was refused to the PID; makes its exit an `OutOfMemory`.
 static REFUSED: [AtomicBool; MAX_PROCESS_COUNT] = [const { AtomicBool::new(false) }; MAX_PROCESS_COUNT];
 /// Set while the kernel serves a page fault it took itself: a refusal there would stop the
@@ -46,19 +48,25 @@ fn idx(pid: PID) -> usize { pid.get() as usize - 1 }
 
 pub fn set_limit(pid: PID, pages: usize) { LIMIT[idx(pid)].store(pages.min(u16::MAX as usize) as u16, Ordering::Relaxed); }
 
-/// Whether `pid` may take one more page, with `free` pages free; `used` counts its pages
-/// (called only when it has a limit). Remembers a refusal.
+/// Whether `pid` may take one more page, with `free` pages free; `used` counts its pages.
+/// Remembers a refusal, and the most pages an app held.
 pub fn admit(pid: PID, free: usize, used: impl FnOnce() -> usize) -> bool {
-    if KERNEL_FAULT.load(Ordering::Relaxed) || crate::services::is_boot_pid(pid) {
+    if crate::services::is_boot_pid(pid) {
         return true;
     }
+    let used = used();
     let limit = LIMIT[idx(pid)].load(Ordering::Relaxed) as usize;
-    let ok = free > RESERVE_PAGES && (limit == 0 || used() < limit);
-    if !ok {
+    let ok = KERNEL_FAULT.load(Ordering::Relaxed) || (free > RESERVE_PAGES && (limit == 0 || used < limit));
+    if ok {
+        PEAK[idx(pid)].fetch_max((used + 1).min(u16::MAX as usize) as u16, Ordering::Relaxed);
+    } else {
         REFUSED[idx(pid)].store(true, Ordering::Relaxed);
     }
     ok
 }
+
+/// Most bytes `pid` held at once (0 for boot processes).
+pub fn peak(pid: PID) -> usize { PEAK[idx(pid)].load(Ordering::Relaxed) as usize * xous_kernel::arch::PAGE_SIZE }
 
 /// Remembers that a page was refused to `pid` (no RAM at all).
 pub fn refused(pid: PID) { REFUSED[idx(pid)].store(true, Ordering::Relaxed); }
@@ -84,6 +92,7 @@ pub fn record(pid: PID, why: Why, bytes: usize, code: u32) {
     let i = idx(pid);
     let why = if REFUSED[i].swap(false, Ordering::Relaxed) && why != Why::Killed { Why::OutOfMemory } else { why };
     LIMIT[i].store(0, Ordering::Relaxed);
+    PEAK[i].store(0, Ordering::Relaxed);
     if crate::services::is_boot_pid(pid) {
         return;
     }
