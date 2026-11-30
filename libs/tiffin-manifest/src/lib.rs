@@ -15,8 +15,13 @@ pub const TAG: [u8; 4] = *b"TfnA";
 pub const LEN: usize = 240;
 /// Size of the tag data: the app index, then the manifest.
 pub const TAG_LEN: usize = 4 + LEN;
-/// The only manifest format defined so far.
+/// Manifest format 1: permissions are a u32 at offset 8.
 pub const FORMAT: u32 = 1;
+/// Manifest format 2: permissions are a u16 at offset 8, then the most RAM the app holds, in
+/// 4 KiB pages (u16, nonzero): code, data, stack and heap (Tiffin `docs/ram.md`).
+pub const FORMAT_RAM: u32 = 2;
+/// RAM page size for [`Manifest::ram_bytes`].
+pub const RAM_PAGE: usize = 4096;
 /// Longest app id.
 pub const MAX_APP_ID: usize = 64;
 /// Size of an app identity.
@@ -74,8 +79,10 @@ pub mod perm {
 pub enum Error {
     /// Not `LEN` (or `TAG_LEN`) bytes.
     Length,
-    /// `format` is not [`FORMAT`].
+    /// `format` is neither [`FORMAT`] nor [`FORMAT_RAM`].
     Format,
+    /// Format 2 with no RAM, or permissions that don't fit 16 bits.
+    Ram,
     /// The app id is empty, too long, or uses characters outside `[a-z0-9.-]`.
     AppId,
 }
@@ -85,6 +92,8 @@ pub struct Manifest {
     pub format: u32,
     pub app_version: u32,
     pub permissions: u32,
+    /// Format 2: the most RAM the app may hold, in 4 KiB pages; 0 in format 1 (not declared).
+    pub ram_pages: u16,
     app_id_len: u32,
     app_id: [u8; MAX_APP_ID],
     pub dev_pubkey: [u8; 32],
@@ -98,6 +107,7 @@ impl core::fmt::Debug for Manifest {
             .field("app_id", &core::str::from_utf8(self.app_id()).unwrap_or("?"))
             .field("app_version", &self.app_version)
             .field("permissions", &self.permissions)
+            .field("ram_pages", &self.ram_pages)
             .finish_non_exhaustive()
     }
 }
@@ -129,6 +139,7 @@ impl Manifest {
             format: FORMAT,
             app_version,
             permissions,
+            ram_pages: 0,
             app_id_len: app_id.len() as u32,
             app_id: id,
             dev_pubkey,
@@ -143,9 +154,17 @@ impl Manifest {
             return Err(Error::Length);
         }
         let format = u32_at(b, 0);
-        if format != FORMAT {
-            return Err(Error::Format);
-        }
+        let (permissions, ram_pages) = match format {
+            FORMAT => (u32_at(b, 8), 0),
+            FORMAT_RAM => {
+                let ram = u16::from_le_bytes([b[10], b[11]]);
+                if ram == 0 {
+                    return Err(Error::Ram);
+                }
+                (u16::from_le_bytes([b[8], b[9]]) as u32, ram)
+            }
+            _ => return Err(Error::Format),
+        };
         let app_id_len = u32_at(b, 12);
         if app_id_len as usize > MAX_APP_ID {
             return Err(Error::AppId);
@@ -160,7 +179,8 @@ impl Manifest {
         let mut m = Manifest {
             format,
             app_version: u32_at(b, 4),
-            permissions: u32_at(b, 8),
+            permissions,
+            ram_pages,
             app_id_len,
             app_id,
             dev_pubkey: [0u8; 32],
@@ -185,7 +205,7 @@ impl Manifest {
         let mut b = [0u8; LEN];
         b[0..4].copy_from_slice(&self.format.to_le_bytes());
         b[4..8].copy_from_slice(&self.app_version.to_le_bytes());
-        b[8..12].copy_from_slice(&self.permissions.to_le_bytes());
+        b[8..12].copy_from_slice(&self.perm_word().to_le_bytes());
         b[12..16].copy_from_slice(&self.app_id_len.to_le_bytes());
         b[16..80].copy_from_slice(&self.app_id);
         b[80..112].copy_from_slice(&self.dev_pubkey);
@@ -203,6 +223,27 @@ impl Manifest {
 
     pub fn app_id(&self) -> &[u8] { &self.app_id[..self.app_id_len as usize] }
 
+    /// The same manifest in format 2, declaring that the app holds at most `bytes` of RAM
+    /// (rounded up to pages). Errors if that is 0 or over 256 MiB, or the permissions need more
+    /// than 16 bits.
+    pub fn with_ram(mut self, bytes: usize) -> Result<Self, Error> {
+        let pages = bytes.div_ceil(RAM_PAGE);
+        if pages == 0 || pages > u16::MAX as usize || self.permissions > u16::MAX as u32 {
+            return Err(Error::Ram);
+        }
+        self.format = FORMAT_RAM;
+        self.ram_pages = pages as u16;
+        Ok(self)
+    }
+
+    /// The most RAM the app may hold, if the manifest says (format 2).
+    pub fn ram_bytes(&self) -> Option<usize> { (self.ram_pages != 0).then(|| self.ram_pages as usize * RAM_PAGE) }
+
+    /// The word at offset 8: the permissions, and in format 2 the RAM pages above them.
+    fn perm_word(&self) -> u32 {
+        if self.format == FORMAT_RAM { self.permissions | (self.ram_pages as u32) << 16 } else { self.permissions }
+    }
+
     /// The bytes the developer signs. Returns the buffer and the used length.
     pub fn signed_message(&self) -> ([u8; MAX_MESSAGE], usize) {
         let mut m = [0u8; MAX_MESSAGE];
@@ -214,7 +255,7 @@ impl Manifest {
         put(MSG_DOMAIN);
         put(&self.format.to_le_bytes());
         put(&self.app_version.to_le_bytes());
-        put(&self.permissions.to_le_bytes());
+        put(&self.perm_word().to_le_bytes());
         put(&self.app_id_len.to_le_bytes());
         put(self.app_id());
         put(&self.dev_pubkey);
@@ -291,8 +332,11 @@ mod tests {
     #[test]
     fn rejects_bad_fields() {
         let mut b = sample().to_bytes();
-        b[0] = 2;
+        b[0] = 3;
         assert_eq!(Manifest::parse(&b), Err(Error::Format));
+        let mut b = sample().to_bytes();
+        b[0] = 2; // format 2 needs a RAM size
+        assert_eq!(Manifest::parse(&b), Err(Error::Ram));
         let mut b = sample().to_bytes();
         b[16] = b'A';
         assert_eq!(Manifest::parse(&b), Err(Error::AppId));
@@ -304,6 +348,24 @@ mod tests {
         assert_eq!(Manifest::parse(&b), Err(Error::AppId));
         assert_eq!(Manifest::parse(&b[..239]), Err(Error::Length));
         assert!(Manifest::new(b"", 0, 0, [0; 32], [0; 64]).is_err());
+    }
+
+    #[test]
+    fn ram_round_trip_and_signed() {
+        let m = sample().with_ram(300 * 1024 + 1).unwrap();
+        assert_eq!((m.format, m.ram_pages, m.ram_bytes()), (FORMAT_RAM, 76, Some(76 * RAM_PAGE)));
+        assert_eq!(Manifest::parse(&m.to_bytes()).unwrap(), m);
+        assert_eq!(sample().ram_bytes(), None);
+        // format 1 bytes are unchanged; the RAM and the format are signed
+        assert_eq!(&sample().to_bytes()[8..12], &perm::KEYS.to_le_bytes());
+        let (a, n) = sample().signed_message();
+        let (b, k) = m.signed_message();
+        assert_ne!(&a[..n], &b[..k]);
+        let (c, j) = sample().with_ram(400 * 1024).unwrap().signed_message();
+        assert_ne!(&b[..k], &c[..j]);
+        assert_eq!(sample().with_ram(0), Err(Error::Ram));
+        let big = Manifest { permissions: 1 << 16, ..sample() };
+        assert_eq!(big.with_ram(4096), Err(Error::Ram));
     }
 
     #[test]
