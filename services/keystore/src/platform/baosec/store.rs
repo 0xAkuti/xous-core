@@ -463,23 +463,23 @@ impl KeyStore {
     }
 
     #[cfg(feature = "board-dabao")]
-    /// The app store owner's ed25519 public key (app-key slot `OWNER_APP_KEY`), if enrolled.
-    pub fn tiffin_owner_key(&self) -> Option<[u8; 32]> {
-        use bao1x_api::{PartitionAccess, RwPerms, SlotIndex};
-        let index = keystore_api::tiffin::OWNER_APP_KEY + bao1x_api::common::APPLICATION.get_base();
-        let slot = SlotIndex::Data(index, PartitionAccess::Open, RwPerms::ReadWrite);
-        let v = self.slot_mgr.read(&slot).ok()?;
-        if v.iter().all(|&b| b == 0) || v.iter().all(|&b| b == 0xff) {
-            return None;
-        }
-        v.try_into().ok()
+    /// The paired computers' ed25519 public keys (app-key slots `OWNER_APP_KEYS`), by place:
+    /// `None` for a free place.
+    pub fn tiffin_owners(&self) -> [Option<[u8; 32]>; keystore_api::tiffin::MAX_OWNERS] {
+        core::array::from_fn(|i| {
+            let v = self.slot_mgr.read(&Self::tiffin_slot(keystore_api::tiffin::OWNER_APP_KEYS[i])).ok()?;
+            if v.iter().all(|&b| b == 0) || v.iter().all(|&b| b == 0xff) {
+                return None;
+            }
+            v.try_into().ok()
+        })
     }
 
-    pub fn set_tiffin_owner_key(&self, rram: &mut Reram, key: &[u8; 32]) -> bool {
-        use bao1x_api::{PartitionAccess, RwPerms, SlotIndex};
-        let index = keystore_api::tiffin::OWNER_APP_KEY + bao1x_api::common::APPLICATION.get_base();
-        let slot = SlotIndex::Data(index, PartitionAccess::Open, RwPerms::ReadWrite);
-        self.slot_mgr.write(rram, &slot, key).is_ok() && self.tiffin_owner_key().as_ref() == Some(key)
+    #[cfg(feature = "board-dabao")]
+    /// Puts `key` in owner place `i` (`None` frees it). True if it reads back.
+    pub fn set_tiffin_owner(&self, rram: &mut Reram, i: usize, key: Option<&[u8; 32]>) -> bool {
+        let slot = Self::tiffin_slot(keystore_api::tiffin::OWNER_APP_KEYS[i]);
+        self.slot_mgr.write(rram, &slot, key.unwrap_or(&[0u8; 32])).is_ok() && self.tiffin_owners()[i].as_ref() == key
     }
 
     #[cfg(feature = "board-dabao")]

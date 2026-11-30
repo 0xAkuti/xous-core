@@ -12,10 +12,11 @@ use aes_gcm_siv::{AeadInPlace, Aes256GcmSiv, Nonce, Tag};
 use bao1x_api::offsets::dabao::TIFFIN_DATA_LEN;
 use bao1x_hal::rram::Reram;
 use keystore_api::tiffin::backup::{self, CHUNK, HEADER_LEN, SEALED_CHUNK};
-use keystore_api::tiffin::{OWNER_OP_BACKUP, OWNER_OP_RESTORE, StoreResult, owner_message, store_answer, store_op};
+use keystore_api::tiffin::{OWNER_OP_BACKUP, OWNER_OP_RESTORE, StoreResult, store_answer, store_op};
 use sha2::{Digest, Sha512};
 
 use super::appdata::AppData;
+use super::appstore::verify_owner;
 use super::tiffin::KeyService;
 
 const COUNT: usize = TIFFIN_DATA_LEN / CHUNK;
@@ -59,13 +60,6 @@ pub struct Backup {
     import: Option<Import>,
 }
 
-fn verify_owner(owner: Option<[u8; 32]>, op: u8, challenge: Option<[u8; 32]>, hash: &[u8; 64], sig: &[u8]) -> Result<(), StoreResult> {
-    let owner = owner.ok_or(StoreResult::NotEnrolled)?;
-    let challenge = challenge.ok_or(StoreResult::Sequence)?;
-    let vk = ed25519_dalek::VerifyingKey::from_bytes(&owner).map_err(|_| StoreResult::NotEnrolled)?;
-    let sig = ed25519_dalek::Signature::from_bytes(sig.try_into().map_err(|_| StoreResult::BadInput)?);
-    vk.verify_strict(&owner_message(op, &challenge, hash), &sig).map_err(|_| StoreResult::BadSignature)
-}
 
 impl Backup {
     pub const fn new() -> Self { Backup { export: None, import: None } }
@@ -77,18 +71,18 @@ impl Backup {
         &mut self,
         page: &mut [u8],
         keys: &KeyService,
-        owner: Option<[u8; 32]>,
+        owners: &super::appstore::Owners,
         challenge: impl FnOnce() -> Option<[u8; 32]>,
         data: &mut AppData,
         rram: &mut Reram,
         random: &mut dyn FnMut(&mut [u8]),
     ) {
         let r = match page[4] {
-            store_op::BACKUP_BEGIN => self.begin(page, keys, owner, challenge, data, random),
+            store_op::BACKUP_BEGIN => self.begin(page, keys, owners, challenge, data, random),
             store_op::BACKUP_READ => self.read(page),
             store_op::RESTORE_BEGIN => self.restore_begin(page, keys),
             store_op::RESTORE_WRITE => self.restore_write(page, keys),
-            store_op::RESTORE_COMMIT => self.restore_commit(page, owner, challenge, data, rram),
+            store_op::RESTORE_COMMIT => self.restore_commit(page, owners, challenge, data, rram),
             _ => Err(StoreResult::BadInput),
         };
         store_answer(page, r.err().unwrap_or(StoreResult::Ok));
@@ -98,7 +92,7 @@ impl Backup {
         &mut self,
         page: &mut [u8],
         keys: &KeyService,
-        owner: Option<[u8; 32]>,
+        owners: &super::appstore::Owners,
         challenge: impl FnOnce() -> Option<[u8; 32]>,
         data: &AppData,
         random: &mut dyn FnMut(&mut [u8]),
@@ -106,7 +100,8 @@ impl Backup {
         self.export = None;
         self.import = None;
         let hash: [u8; 64] = Sha512::digest(backup::DOMAIN).into();
-        verify_owner(owner, OWNER_OP_BACKUP, challenge(), &hash, &page[8..72])?;
+        let challenge = challenge().ok_or(StoreResult::Sequence)?;
+        verify_owner(owners, OWNER_OP_BACKUP, &challenge, &hash, &page[8..72])?;
         let key = keys.backup_key().ok_or(StoreResult::NoMaster)?;
         let aead = Aes256GcmSiv::new((&*key).into());
         let mut id = [0u8; 16];
@@ -186,7 +181,7 @@ impl Backup {
     fn restore_commit(
         &mut self,
         page: &[u8],
-        owner: Option<[u8; 32]>,
+        owners: &super::appstore::Owners,
         challenge: impl FnOnce() -> Option<[u8; 32]>,
         data: &mut AppData,
         rram: &mut Reram,
@@ -196,7 +191,8 @@ impl Backup {
             return Err(StoreResult::Sequence);
         }
         let hash: [u8; 64] = m.hash.finalize_reset().into();
-        verify_owner(owner, OWNER_OP_RESTORE, challenge(), &hash, &page[8..72])?;
+        let challenge = challenge().ok_or(StoreResult::Sequence)?;
+        verify_owner(owners, OWNER_OP_RESTORE, &challenge, &hash, &page[8..72])?;
         if data.restore(rram, m.plain.bytes()) {
             log::info!("restore: app data replaced from a backup");
             Ok(())

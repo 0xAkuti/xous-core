@@ -555,15 +555,22 @@ mod tests {
 
 // ---- Tiffin app store (Tiffin docs/app-store.md) ----
 
-/// App-key index of the owner's ed25519 public key (inside `RESERVED_APP_KEYS`).
-pub const OWNER_APP_KEY: usize = 1501;
-/// Largest image chunk per `TiffinStore` write or read.
+/// App-key indexes (inside `RESERVED_APP_KEYS`) of the paired computers' ed25519 public keys:
+/// the owners, any of whom may change the store and sign setup, reset, backup and restore.
+pub const OWNER_APP_KEYS: [usize; MAX_OWNERS] = [1501, 1503, 1504, 1505];
+pub const MAX_OWNERS: usize = 4;
+/// Largest chunk per `TiffinStore` write or read.
 pub const STORE_CHUNK: usize = 3072;
-/// Slot header in RRAM: "TFNS", format u32, image length u32, SHA-512(manifest || image),
-/// manifest. The image follows at `STORE_IMAGE_OFFSET`.
+/// Slot header in RRAM: "TFNS", format u32 (`STORE_FORMAT`), image length u32, host part length
+/// u32, SHA-512(manifest || image || host part), manifest. The image follows at
+/// `STORE_IMAGE_OFFSET`, then the host part: the app's signed description for computers (Tiffin
+/// `docs/app-commands.md`), opaque here.
 pub const STORE_MAGIC: &[u8; 4] = b"TFNS";
-pub const STORE_HEADER_LEN: usize = 4 + 4 + 4 + 64 + 240;
+pub const STORE_FORMAT: u32 = 2;
+pub const STORE_HEADER_LEN: usize = 4 + 4 + 4 + 4 + 64 + 240;
 pub const STORE_IMAGE_OFFSET: usize = 4096;
+/// Largest host part.
+pub const MAX_HOST_PART: usize = 8192;
 
 /// What the owner signs (ed25519) for a store change: domain, op, the device's single-use
 /// challenge, and a hash of what the op is about.
@@ -575,6 +582,7 @@ pub const OWNER_OP_RESET: u8 = 4; // hash = SHA-512(RESET_DOMAIN)
 pub const RESET_DOMAIN: &[u8] = b"tiffin.reset.v1";
 pub const OWNER_OP_BACKUP: u8 = 5; // hash = SHA-512(backup::DOMAIN)
 pub const OWNER_OP_RESTORE: u8 = 6; // hash = SHA-512 of the backup file (header and chunks)
+pub const OWNER_OP_UNPAIR: u8 = 7; // hash = SHA-512(the key unpaired)
 
 pub fn owner_message(op: u8, challenge: &[u8; 32], hash: &[u8; 64]) -> [u8; OWNER_MESSAGE_LEN] {
     const D: usize = OWNER_DOMAIN.len();
@@ -593,22 +601,23 @@ pub const OWNER_MESSAGE_LEN: usize = OWNER_DOMAIN.len() + 1 + 32 + 64;
 pub mod store_op {
     /// out: challenge[32] at 8 (single use; the next one replaces it)
     pub const CHALLENGE: u8 = 1;
-    /// out: enrolled u8 at 8, owner public key [32] at 12
+    /// out: paired computers u8 at 8, their public keys [32] each from 12
     pub const OWNER: u8 = 2;
-    /// in: public key [32] at 8. Only while no owner is enrolled.
-    pub const ENROLL: u8 = 3;
-    /// in: manifest [240] at 8, image length u32 at 248, SHA-512(manifest || image) [64] at 252,
-    /// owner signature [64] at 316. out: slot u8 at 8
+    /// in: public key [32] at 8. Pairs a computer; the caller (the app manager) saw a touch in the
+    /// pairing window. A key already paired is Ok; a full list is `NoSlot`.
+    pub const PAIR: u8 = 3;
+    /// in: manifest [240] at 8, image length u32 at 248, host part length u32 at 252,
+    /// SHA-512(manifest || image || host part) [64] at 256, owner signature [64] at 320.
     pub const BEGIN: u8 = 4;
     /// in: offset u32 at 8, length u32 at 12, data at 16 (at most STORE_CHUNK)
     pub const WRITE: u8 = 5;
     pub const COMMIT: u8 = 6;
     /// in: identity [32] at 8, owner signature [64] at 40
     pub const REMOVE: u8 = 7;
-    /// out: count u32 at 8, then per slot (248 bytes from 12): valid u8, 3 zero, image length
-    /// u32, manifest [240]
+    /// out: count u32 at 8, then per slot (`STORE_LIST_ENTRY` bytes from 12): valid u8, 3 zero,
+    /// image length u32, host part length u32, manifest [240]
     pub const LIST: u8 = 8;
-    /// in: slot u8 at 8, offset u32 at 12. out: length u32 at 16, data at 20
+    /// in: slot u8 at 8, offset u32 at 12 (into image || host part). out: length u32 at 16, data at 20
     pub const READ: u8 = 9;
     /// Device setup (Tiffin docs/recovery.md, module `setup` below).
     /// out: origin u8 at 8 (`setup::origin`)
@@ -638,6 +647,9 @@ pub mod store_op {
     /// in: owner signature [64] at 8 over `OWNER_OP_RESTORE`. Replaces all app data with the
     /// backup's. The caller has seen a touch.
     pub const RESTORE_COMMIT: u8 = 19;
+    /// in: public key [32] at 8, owner signature [64] at 40 over `OWNER_OP_UNPAIR`. Unpairs a
+    /// computer (any paired computer may unpair any, itself included).
+    pub const UNPAIR: u8 = 20;
 }
 
 /// App data backup: the whole app data region, sealed in chunks under a key only a device with
@@ -813,7 +825,7 @@ impl StoreResult {
     }
 }
 
-pub const STORE_LIST_ENTRY: usize = 248;
+pub const STORE_LIST_ENTRY: usize = 252;
 
 pub fn store_result(page: &[u8]) -> StoreResult { StoreResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap())) }
 

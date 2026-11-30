@@ -318,7 +318,7 @@ pub fn keystore(sid: SID) -> ! {
                 if let (Some(mem), Some(app_store)) = (msg.body.memory_message_mut(), app_store.as_mut()) {
                     let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
                     if page.len() >= 4096 && (store_op::SETUP_STATUS..=store_op::RESET).contains(&page[4]) {
-                        let owner = store.tiffin_owner_key();
+                        let owners = store.tiffin_owners();
                         let current = store.tiffin_origin();
                         let mut random = |b: &mut [u8]| {
                             let xns = xous_names::XousNames::new().unwrap();
@@ -334,11 +334,11 @@ pub fn keystore(sid: SID) -> ! {
                                 erased && wiped
                             }
                         };
-                        if setup.handle(page, current, owner, &mut random, &mut write) {
+                        if setup.handle(page, current, &owners, &mut random, &mut write) {
                             tiffin_keys = super::tiffin::KeyService::new(store.tiffin_master_secret(), store.is_developer());
                         }
                     } else if page.len() >= 4096 && (store_op::BACKUP_BEGIN..=store_op::RESTORE_COMMIT).contains(&page[4]) {
-                        let owner = store.tiffin_owner_key();
+                        let owners = store.tiffin_owners();
                         let mut random = |b: &mut [u8]| {
                             let xns = xous_names::XousNames::new().unwrap();
                             let mut trng = bao1x_hal_service::trng::Trng::new(&xns).unwrap();
@@ -348,7 +348,7 @@ pub fn keystore(sid: SID) -> ! {
                             Some(d) => backup.handle(
                                 page,
                                 &tiffin_keys,
-                                owner,
+                                &owners,
                                 || setup.take_challenge(),
                                 d,
                                 &mut rram,
@@ -357,8 +357,8 @@ pub fn keystore(sid: SID) -> ! {
                             None => keystore_api::tiffin::store_answer(page, keystore_api::tiffin::StoreResult::NoAnswer),
                         }
                     } else if page.len() >= 4096 {
-                        let owner = store.tiffin_owner_key();
-                        app_store.handle(page, &mut rram, owner, |rram, k| store.set_tiffin_owner_key(rram, k));
+                        let owners = store.tiffin_owners();
+                        app_store.handle(page, &mut rram, &owners, |rram, i, k| store.set_tiffin_owner(rram, i, k));
                     }
                 }
             }

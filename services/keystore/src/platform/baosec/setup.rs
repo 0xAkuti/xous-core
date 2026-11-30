@@ -15,10 +15,12 @@ use aes_gcm_siv::aead::KeyInit;
 use aes_gcm_siv::{AeadInPlace, Aes256GcmSiv, Nonce, Tag};
 use keystore_api::tiffin::setup::{self, mode, origin, request};
 use keystore_api::tiffin::{
-    OWNER_OP_RESET, OWNER_OP_SETUP, RESET_DOMAIN, StoreResult, owner_message, store_answer, store_op,
+    OWNER_OP_RESET, OWNER_OP_SETUP, RESET_DOMAIN, StoreResult, store_answer, store_op,
 };
 use sha2::{Digest, Sha256, Sha512};
 use zeroize::Zeroizing;
+
+use super::appstore::verify_owner;
 
 /// One `SETUP_START`: the challenge the owner signs and this side's one-time X25519 key.
 struct Session {
@@ -50,12 +52,6 @@ fn master(entropy: &[u8]) -> Zeroizing<[u8; 32]> { hkdf32(setup::MASTER_SALT, en
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0 }
 
-fn verify_owner(owner: Option<[u8; 32]>, op: u8, challenge: &[u8; 32], hash: &[u8; 64], sig: &[u8]) -> Result<(), StoreResult> {
-    let owner = owner.ok_or(StoreResult::NotEnrolled)?;
-    let vk = ed25519_dalek::VerifyingKey::from_bytes(&owner).map_err(|_| StoreResult::NotEnrolled)?;
-    let sig = ed25519_dalek::Signature::from_bytes(sig.try_into().map_err(|_| StoreResult::BadInput)?);
-    vk.verify_strict(&owner_message(op, challenge, hash), &sig).map_err(|_| StoreResult::BadSignature)
-}
 
 impl Setup {
     pub const fn new() -> Self { Setup { session: None, pending: None } }
@@ -74,7 +70,7 @@ impl Setup {
         &mut self,
         page: &mut [u8],
         current: u8,
-        owner: Option<[u8; 32]>,
+        owners: &super::appstore::Owners,
         random: &mut dyn FnMut(&mut [u8]),
         write: &mut dyn FnMut(Option<(&[u8; 32], u8)>) -> bool,
     ) -> bool {
@@ -96,9 +92,9 @@ impl Setup {
                 self.session = Some(Session { challenge, secret, public });
                 Ok(())
             }
-            store_op::SETUP => self.setup(page, current, owner, random, write, &mut changed),
+            store_op::SETUP => self.setup(page, current, owners, random, write, &mut changed),
             store_op::SETUP_CONFIRM => self.confirm(page, current, write, &mut changed),
-            store_op::RESET => self.reset(page, owner, write, &mut changed),
+            store_op::RESET => self.reset(page, owners, write, &mut changed),
             _ => Err(StoreResult::BadInput),
         };
         store_answer(page, r.err().unwrap_or(StoreResult::Ok));
@@ -109,7 +105,7 @@ impl Setup {
         &mut self,
         page: &mut [u8],
         current: u8,
-        owner: Option<[u8; 32]>,
+        owners: &super::appstore::Owners,
         random: &mut dyn FnMut(&mut [u8]),
         write: &mut dyn FnMut(Option<(&[u8; 32], u8)>) -> bool,
         changed: &mut bool,
@@ -125,7 +121,7 @@ impl Setup {
             h.finalize().into()
         };
         let sig = &page[request::SIGNATURE..request::SIGNATURE + 64];
-        if let Err(r) = verify_owner(owner, OWNER_OP_SETUP, &s.challenge, &hash, sig) {
+        if let Err(r) = verify_owner(owners, OWNER_OP_SETUP, &s.challenge, &hash, sig) {
             log::warn!("setup: not signed by the owner ({:?})", r);
             return Err(r);
         }
@@ -220,14 +216,14 @@ impl Setup {
     fn reset(
         &mut self,
         page: &[u8],
-        owner: Option<[u8; 32]>,
+        owners: &super::appstore::Owners,
         write: &mut dyn FnMut(Option<(&[u8; 32], u8)>) -> bool,
         changed: &mut bool,
     ) -> Result<(), StoreResult> {
         let s = self.session.take().ok_or(StoreResult::Sequence)?;
         self.pending = None;
         let hash: [u8; 64] = Sha512::digest(RESET_DOMAIN).into();
-        if let Err(r) = verify_owner(owner, OWNER_OP_RESET, &s.challenge, &hash, &page[8..72]) {
+        if let Err(r) = verify_owner(owners, OWNER_OP_RESET, &s.challenge, &hash, &page[8..72]) {
             log::warn!("reset: not signed by the owner ({:?})", r);
             return Err(r);
         }
