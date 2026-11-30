@@ -45,6 +45,8 @@ pub struct Router {
     pub(crate) fido: crate::fido::FidoPort,
     /// A manager request waiting for a touch (device setup or reset): (seq, payload).
     touch_op: Option<(u32, Vec<u8>)>,
+    /// RAM limits of running apps, and apps that ended (manager.rs).
+    pub(crate) watch: crate::manager::AppWatch,
 }
 
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{:02x}", x)).collect() }
@@ -66,6 +68,7 @@ impl Router {
             upload: None,
             fido: crate::fido::FidoPort::new(),
             touch_op: None,
+            watch: Default::default(),
         }
     }
 
@@ -340,6 +343,7 @@ impl Router {
         if req.payload != b"apps" {
             return Some(err_reply(req.seq, reason::BAD_FRAME));
         }
+        let limits = self.watch.limits.clone();
         let Some(apps) = self.load_apps() else { return Some(err_reply(req.seq, reason::NOT_READY)) };
         let mut text = String::new();
         for (pid, id, runtime) in apps {
@@ -361,6 +365,31 @@ impl Router {
                 hex(&id.identity[..8]),
                 hex(&id.dev_pubkey[..8]),
                 if *runtime { "runtime" } else { "boot" }
+            )
+            .ok();
+            // RAM held, and the app's limit (`-`: none declared), in bytes
+            if let Some(used) = crate::manager::ram_used_by(*pid) {
+                text.pop();
+                let limit = limits.iter().find(|(p, _)| p == pid).map(|(_, l)| l.to_string());
+                writeln!(text, " ram:{}:{}", used, limit.as_deref().unwrap_or("-")).ok();
+            }
+        }
+        // apps that ended by themselves: "- stopped id version why bytes code identity restart"
+        for s in &self.watch.stopped {
+            let restart = match s.restart_at {
+                Some(t) => format!("restart:{}", t.saturating_sub(self.watch.now) / 1000),
+                None => "-".into(),
+            };
+            writeln!(
+                text,
+                "- stopped {} {} {} {} {} {} {}",
+                s.app_id,
+                s.version,
+                crate::manager::why_name(s.why),
+                s.bytes,
+                s.code,
+                hex(&s.identity[..8]),
+                restart
             )
             .ok();
         }

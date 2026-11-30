@@ -87,6 +87,8 @@ pub enum Opcode {
     PresenceSimulate = 1286,
     /// Internal: the FIDO/presence ticker (every `presence::TICK_MS` while needed).
     FidoTick = 1287,
+    /// Internal: the app manager looks for apps that ended (every second, `manager.rs`).
+    AppWatch = 1288,
 
     /// Interrupt-context USB stack messages
     IrqFidoRx = 768,

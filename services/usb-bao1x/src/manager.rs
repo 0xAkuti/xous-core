@@ -102,12 +102,26 @@ const MAX_SECTIONS: usize = 32;
 const PAGE: usize = 4096;
 /// User code must stay below the stack and the kernel's fixed regions.
 const MAX_VIRT: u32 = 0x4000_0000;
-/// Kernel `PlatformCallAbi::KillProcess` and `FreeMemory` (kernel/src/platform/bao1x/mod.rs).
+/// Kernel `PlatformCallAbi` (kernel/src/platform/bao1x/mod.rs, `tiffin_ram.rs`).
 const PLATFORM_KILL_PROCESS: usize = 0x100;
 const PLATFORM_FREE_MEMORY: usize = 0x101;
-/// RAM left free for the new app's stack and heap and for everyone else's growth. Running out
-/// hangs the device (a page fault the kernel can't serve), so the manager refuses instead.
+const PLATFORM_SET_RAM_LIMIT: usize = 0x102;
+const PLATFORM_TAKE_EXIT: usize = 0x103;
+const PLATFORM_RAM_USED_BY: usize = 0x104;
+/// Kernel `tiffin_ram::Why`: why an app ended.
+pub const WHY_EXIT: u8 = 1;
+pub const WHY_CRASH: u8 = 2;
+pub const WHY_OUT_OF_MEMORY: u8 = 3;
+pub const WHY_KILLED: u8 = 4;
+/// Free pages the kernel keeps for the services (`tiffin_ram::RESERVE_PAGES`).
+const KERNEL_RESERVE: usize = 16 * PAGE;
+/// For an app whose manifest doesn't say how much RAM it needs: free RAM besides its code, for
+/// its stack and heap and for everyone else's growth.
 const RESERVE: usize = 128 * 1024;
+/// A kept app that crashes or runs out of RAM is started again after these delays (ms); after
+/// that many failures within `FAILURE_WINDOW_MS` it stays stopped (`tiffin list` says why).
+const RESTART_DELAYS_MS: [u64; 3] = [2_000, 10_000, 60_000];
+const FAILURE_WINDOW_MS: u64 = 10 * 60_000;
 const SYSCALL_RECEIVE_MESSAGE: u32 = 15;
 
 /// An app image being uploaded or read from the store. It has pages of its own, not the heap
@@ -158,6 +172,64 @@ fn free_memory() -> Option<usize> {
         Ok(xous::Result::Scalar1(n)) => Some(n),
         _ => None,
     }
+}
+
+/// RAM held by `pid`, in bytes.
+pub(crate) fn ram_used_by(pid: u8) -> Option<usize> {
+    match xous::rsyscall(xous::SysCall::PlatformSpecific(PLATFORM_RAM_USED_BY, pid as usize, 0, 0, 0, 0, 0)) {
+        Ok(xous::Result::Scalar1(n)) => Some(n),
+        _ => None,
+    }
+}
+
+fn set_ram_limit(pid: u8, bytes: usize) -> bool {
+    matches!(
+        xous::rsyscall(xous::SysCall::PlatformSpecific(PLATFORM_SET_RAM_LIMIT, pid as usize, bytes, 0, 0, 0, 0)),
+        Ok(xous::Result::Ok)
+    )
+}
+
+/// The oldest app exit the kernel recorded: (pid, why, bytes held, exit code).
+fn take_exit() -> Option<(u8, u8, usize, u32)> {
+    match xous::rsyscall(xous::SysCall::PlatformSpecific(PLATFORM_TAKE_EXIT, 0, 0, 0, 0, 0, 0)) {
+        Ok(xous::Result::Scalar5(pid, why, bytes, code, _)) if pid != 0 => Some((pid as u8, why as u8, bytes, code as u32)),
+        _ => None,
+    }
+}
+
+pub fn why_name(why: u8) -> &'static str {
+    match why {
+        WHY_EXIT => "exited",
+        WHY_CRASH => "crashed",
+        WHY_OUT_OF_MEMORY => "out-of-ram",
+        WHY_KILLED => "unloaded",
+        _ => "ended",
+    }
+}
+
+/// An app that ended by itself, for `tiffin list`, and its restart if it is kept.
+pub(crate) struct Stopped {
+    pub app_id: String,
+    pub version: u32,
+    pub identity: [u8; 32],
+    pub why: u8,
+    /// RAM it held when it ended.
+    pub bytes: usize,
+    pub code: u32,
+    /// When it starts again (ms, `elapsed_ms`); `None`: it stays stopped.
+    pub restart_at: Option<u64>,
+}
+
+/// RAM limits of the running apps, and the apps that ended (`Router::app_watch`).
+#[derive(Default)]
+pub(crate) struct AppWatch {
+    /// (pid, limit in bytes) of running apps whose manifest declares their RAM.
+    pub limits: Vec<(u8, usize)>,
+    pub stopped: Vec<Stopped>,
+    /// (identity, failures, time of the first) of kept apps that crashed or ran out of RAM.
+    failures: Vec<([u8; 32], usize, u64)>,
+    /// The last `app_watch` time (ms).
+    pub now: u64,
 }
 
 /// (entry point, sections, data) of a runtime image.
@@ -316,6 +388,8 @@ impl Router {
     /// Starts an app from its runtime image: the uploaded one, or one from the app store. The
     /// image's pages are given back before the app runs.
     pub(crate) fn start_app(&mut self, image: Upload, manifest: &[u8]) -> Result<(u8, [u8; 32]), u8> {
+        // apps that ended are cleaned up first: their PIDs may be handed out again here
+        self.reap();
         let Some((entry, sections, data)) = parse_image(image.bytes()) else { return Err(ST_BAD_IMAGE) };
         let hash = tiffin_manifest::code_hash::<sha2::Sha512>(entry, sections.iter().copied(), data);
         // cheap checks first; the key service checks again, with the signature
@@ -338,10 +412,30 @@ impl Router {
         if span > MAX_SPAN {
             return Err(ST_TOO_LARGE);
         }
+        // the RAM the app may take: what its manifest declares (the kernel holds it to that), or
+        // its code and a reserve
+        let declared = m.ram_bytes();
+        if declared.map_or(false, |d| d < span + 2 * PAGE) {
+            log::warn!("manager: manifest declares {} k of RAM, less than the app's code", declared.unwrap() / 1024);
+            return Err(ST_BAD_IMAGE);
+        }
+        let need = declared.unwrap_or(span + RESERVE);
+        // what running apps may still take up to their limits
+        let promised: usize = self
+            .watch
+            .limits
+            .iter()
+            .map(|&(p, limit)| limit.saturating_sub(ram_used_by(p).unwrap_or(limit)))
+            .sum();
         // the block is filled while the image is still here; then the image's pages go back
         if let Some(free) = free_memory() {
-            if free < span + 8 * PAGE || free + image.mem.len() < span + RESERVE {
-                log::warn!("manager: not enough RAM ({} k free, {} k needed)", free / 1024, (span + RESERVE) / 1024);
+            if free < span + 8 * PAGE || free + image.mem.len() < need + promised + KERNEL_RESERVE {
+                log::warn!(
+                    "manager: not enough RAM ({} k free, {} k needed, {} k promised to running apps)",
+                    free / 1024,
+                    need / 1024,
+                    promised / 1024
+                );
                 return Err(ST_NO_MEMORY);
             }
         }
@@ -382,7 +476,14 @@ impl Router {
                 return Err(ST_NO_MEMORY);
             }
         };
-        // the process waits in the trampoline: give it its identity before it runs
+        // the process waits in the trampoline: give it its limit and its identity before it runs
+        if let Some(limit) = declared {
+            if !set_ram_limit(pid, limit) {
+                log::warn!("manager: the kernel refused a RAM limit for PID {}", pid);
+                kill(pid);
+                return Err(ST_NO_MEMORY);
+            }
+        }
         let identity = match self.keystore_register(pid, &hash, manifest) {
             Ok(id) => id,
             Err(why) => {
@@ -396,7 +497,12 @@ impl Router {
         }
         unsafe { xous::disconnect(cid).ok() };
         self.reload_apps();
-        log::info!("manager: loaded PID {}", pid);
+        if let Some(limit) = declared {
+            self.watch.limits.push((pid, limit));
+        }
+        // running again: no longer listed as stopped
+        self.watch.stopped.retain(|s| s.identity != identity);
+        log::info!("manager: loaded PID {} (RAM {} k{})", pid, need / 1024, if declared.is_some() { ", its limit" } else { "" });
         Ok((pid, identity))
     }
 
@@ -410,6 +516,7 @@ impl Router {
         let killed = kill(pid);
         self.keystore_unregister(pid);
         self.reload_apps();
+        self.watch.limits.retain(|&(p, _)| p != pid);
         log::info!("manager: unloaded PID {} (kill {})", pid, if killed { "ok" } else { "failed: already gone?" });
         ST_OK
     }
@@ -507,37 +614,146 @@ impl Router {
     /// At boot: starts every app in the store, through the same checks as `tiffin load`.
     pub fn boot_store(&mut self) {
         for (slot, len, manifest) in self.stored() {
-            let Some(mut image) = Upload::new(len) else {
-                log::warn!("manager: no memory for stored app in slot {}", slot);
-                continue;
-            };
-            let mut ok = true;
-            while !image.complete() {
-                let off = image.len;
-                match self.keystore_store(store_op::READ, |pg| {
-                    pg[8] = slot;
-                    pg[12..16].copy_from_slice(&(off as u32).to_le_bytes());
-                }) {
-                    Ok(pg) => {
-                        let n = u32::from_le_bytes(pg[16..20].try_into().unwrap()) as usize;
-                        if n == 0 || n > STORE_CHUNK || !image.put(off, &pg[20..20 + n]) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        ok = false;
-                        break;
-                    }
+            self.start_stored(slot, len, &manifest);
+        }
+    }
+
+    /// Starts the app stored in `slot`. True if it runs.
+    fn start_stored(&mut self, slot: u8, len: usize, manifest: &[u8; 240]) -> bool {
+        let Some(mut image) = Upload::new(len) else {
+            log::warn!("manager: no memory for stored app in slot {}", slot);
+            return false;
+        };
+        while !image.complete() {
+            let off = image.len;
+            let read = self.keystore_store(store_op::READ, |pg| {
+                pg[8] = slot;
+                pg[12..16].copy_from_slice(&(off as u32).to_le_bytes());
+            });
+            let ok = match read {
+                Ok(pg) => {
+                    let n = u32::from_le_bytes(pg[16..20].try_into().unwrap()) as usize;
+                    n != 0 && n <= STORE_CHUNK && image.put(off, &pg[20..20 + n])
                 }
-            }
+                Err(_) => false,
+            };
             if !ok {
                 log::warn!("manager: can't read stored app in slot {}", slot);
-                continue;
+                return false;
             }
-            match self.start_app(image, &manifest) {
-                Ok((pid, _)) => log::info!("manager: started stored app from slot {} as PID {}", slot, pid),
-                Err(e) => log::warn!("manager: stored app in slot {} didn't start (status {})", slot, e),
+        }
+        match self.start_app(image, manifest) {
+            Ok((pid, _)) => {
+                log::info!("manager: started stored app from slot {} as PID {}", slot, pid);
+                true
+            }
+            Err(e) => {
+                log::warn!("manager: stored app in slot {} didn't start (status {})", slot, e);
+                false
+            }
+        }
+    }
+
+    /// Every second: apps that ended are cleaned up and reported, and kept apps due for a
+    /// restart are started again.
+    pub fn app_watch(&mut self, now: u64) {
+        self.watch.now = now;
+        self.reap();
+        let due: Vec<[u8; 32]> = self
+            .watch
+            .stopped
+            .iter()
+            .filter(|s| s.restart_at.map_or(false, |t| t <= now))
+            .map(|s| s.identity)
+            .collect();
+        for identity in due {
+            let found = self.stored().into_iter().find(|(_, _, m)| {
+                tiffin_manifest::Manifest::parse(m).map_or(false, |m| m.identity::<sha2::Sha512>() == identity)
+            });
+            let started = match found {
+                Some((slot, len, manifest)) => self.start_stored(slot, len, &manifest),
+                None => false,
+            };
+            if !started {
+                // no longer kept, or it doesn't start: it stays stopped
+                if let Some(s) = self.watch.stopped.iter_mut().find(|s| s.identity == identity) {
+                    s.restart_at = None;
+                }
+            }
+        }
+    }
+
+    /// Takes the kernel's records of apps that ended by themselves: drops their router and key
+    /// service state, and lists them as stopped (a kept app that crashed or ran out of RAM gets
+    /// a restart, `RESTART_DELAYS_MS`).
+    pub(crate) fn reap(&mut self) {
+        while let Some((pid, why, bytes, code)) = take_exit() {
+            self.watch.limits.retain(|&(p, _)| p != pid);
+            if why == WHY_KILLED {
+                continue; // the manager ended it and cleaned up already
+            }
+            let app = self
+                .app_table_ex()
+                .and_then(|t| t.iter().find(|(p, _, rt)| *p == pid && *rt).map(|(_, id, _)| id.clone()));
+            self.forget(pid);
+            self.keystore_unregister(pid);
+            self.reload_apps();
+            let Some(id) = app else {
+                log::warn!("manager: PID {} ended ({}), not a known app", pid, why_name(why));
+                continue;
+            };
+            let now = self.watch.now;
+            let failed = why == WHY_CRASH || why == WHY_OUT_OF_MEMORY;
+            let failures = if failed {
+                let f = &mut self.watch.failures;
+                match f.iter_mut().find(|(i, _, _)| *i == id.identity) {
+                    Some(e) if now.saturating_sub(e.2) <= FAILURE_WINDOW_MS => {
+                        e.1 += 1;
+                        e.1
+                    }
+                    Some(e) => {
+                        *e = (id.identity, 1, now);
+                        1
+                    }
+                    None => {
+                        f.push((id.identity, 1, now));
+                        1
+                    }
+                }
+            } else {
+                0
+            };
+            let kept = self.stored().iter().any(|(_, _, m)| {
+                tiffin_manifest::Manifest::parse(m).map_or(false, |m| m.identity::<sha2::Sha512>() == id.identity)
+            });
+            let restart_at = (failed && kept && failures <= RESTART_DELAYS_MS.len())
+                .then(|| now + RESTART_DELAYS_MS[failures - 1]);
+            log::warn!(
+                "manager: PID {} ({}) {} holding {} k (code {}){}",
+                pid,
+                id.app_id(),
+                why_name(why),
+                bytes / 1024,
+                code,
+                match restart_at {
+                    Some(t) => format!("; restart in {} s", (t - now) / 1000),
+                    None if failed && kept => "; failed too often, stays stopped".into(),
+                    None => String::new(),
+                }
+            );
+            self.watch.stopped.retain(|s| s.identity != id.identity);
+            self.watch.stopped.push(Stopped {
+                app_id: id.app_id().into(),
+                version: id.app_version,
+                identity: id.identity,
+                why,
+                bytes,
+                code,
+                restart_at,
+            });
+            // a short list: the oldest go first
+            if self.watch.stopped.len() > 8 {
+                self.watch.stopped.remove(0);
             }
         }
     }

@@ -320,6 +320,12 @@ pub(crate) fn main_hw() -> ! {
         let tt = ticktimer::Ticktimer::new().unwrap();
         tt.sleep_ms(3000).ok();
         xous::send_message(cid, xous::Message::new_scalar(Opcode::StoreBoot.to_usize().unwrap(), 0, 0, 0, 0)).ok();
+        // then, every second: apps that ended are reported and restarted (manager.rs)
+        loop {
+            tt.sleep_ms(1000).ok();
+            xous::try_send_message(cid, xous::Message::new_scalar(Opcode::AppWatch.to_usize().unwrap(), 0, 0, 0, 0))
+                .ok();
+        }
     });
     // the presence touch pad (touch.rs), started on first use
     #[cfg(feature = "board-dabao")]
@@ -1033,6 +1039,12 @@ pub(crate) fn main_hw() -> ! {
                 // only from this process (the boot timer thread)
                 if msg.sender.pid().map(|p| p.get() as u32) == Some(xous::process::id() as u32) {
                     router.boot_store();
+                }
+            }
+            #[cfg(feature = "board-dabao")]
+            Opcode::AppWatch => {
+                if msg.sender.pid().map(|p| p.get() as u32) == Some(xous::process::id() as u32) {
+                    router.app_watch(tt.elapsed_ms());
                 }
             }
             #[cfg(feature = "board-dabao")]
