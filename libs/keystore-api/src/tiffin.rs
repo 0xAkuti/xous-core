@@ -703,8 +703,6 @@ pub mod setup {
     pub mod origin {
         /// No master: key operations answer `NotReady` until setup.
         pub const NONE: u8 = 0;
-        /// A master made before setup existed (random, no words).
-        pub const LEGACY: u8 = 1;
         /// Made by the board; the words were shown once and confirmed.
         pub const GENERATED: u8 = 2;
         /// From words the owner brought.

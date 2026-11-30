@@ -496,8 +496,13 @@ impl KeyStore {
     /// lockdown, and `AppKeyOp` refusing the reserved slots to everyone. The slot's hardware ACL
     /// stays `Open`: once boot1 has sealed the RRAM controller, ACL writes from here fail
     /// (tried on the board: `WriteError`), so a Fw0-only ACL needs a boot1 provisioning step.
+    ///
+    /// A master counts only with its origin record (`tiffin_origin`), which setup writes first.
     #[cfg(feature = "board-dabao")]
     pub fn tiffin_master_secret(&self) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        if self.tiffin_origin_record().is_none() {
+            return None;
+        }
         match self.slot_mgr.read(&Self::tiffin_slot(keystore_api::tiffin::MASTER_APP_KEY)) {
             Ok(v) if !(v.iter().all(|&b| b == 0) || v.iter().all(|&b| b == 0xff)) => {
                 let mut m = zeroize::Zeroizing::new([0u8; 32]);
@@ -513,15 +518,20 @@ impl KeyStore {
     }
 
     #[cfg(feature = "board-dabao")]
-    /// How the master was made (`keystore_api::tiffin::setup::origin`).
+    /// How the master was made (`keystore_api::tiffin::setup::origin`); `NONE` without one.
     pub fn tiffin_origin(&self) -> u8 {
-        use keystore_api::tiffin::setup::{MAGIC, ORIGIN_APP_KEY, origin};
         if self.tiffin_master_secret().is_none() {
-            return origin::NONE;
+            return keystore_api::tiffin::setup::origin::NONE;
         }
+        self.tiffin_origin_record().unwrap_or(keystore_api::tiffin::setup::origin::NONE)
+    }
+
+    #[cfg(feature = "board-dabao")]
+    fn tiffin_origin_record(&self) -> Option<u8> {
+        use keystore_api::tiffin::setup::{MAGIC, ORIGIN_APP_KEY, origin};
         match self.slot_mgr.read(&Self::tiffin_slot(ORIGIN_APP_KEY)) {
-            Ok(v) if &v[..4] == MAGIC && (origin::GENERATED..=origin::NO_WORDS).contains(&v[4]) => v[4],
-            _ => origin::LEGACY,
+            Ok(v) if &v[..4] == MAGIC && (origin::GENERATED..=origin::NO_WORDS).contains(&v[4]) => Some(v[4]),
+            _ => None,
         }
     }
 
