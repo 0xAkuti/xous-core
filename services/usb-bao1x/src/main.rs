@@ -1032,6 +1032,10 @@ pub(crate) fn main_hw() -> ! {
                         send_frame(&mut cu, &reply);
                     }
                 }
+                // an unload, or an app found ended when another started
+                for reply in router.take_ended_replies() {
+                    send_frame(&mut cu, &reply);
+                }
                 set_ticking(router.fido.active());
             }
             #[cfg(feature = "board-dabao")]
@@ -1045,6 +1049,9 @@ pub(crate) fn main_hw() -> ! {
             Opcode::AppWatch => {
                 if msg.sender.pid().map(|p| p.get() as u32) == Some(xous::process::id() as u32) {
                     router.app_watch(tt.elapsed_ms());
+                    for reply in router.take_ended_replies() {
+                        send_frame(&mut cu, &reply);
+                    }
                 }
             }
             #[cfg(feature = "board-dabao")]

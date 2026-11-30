@@ -47,6 +47,8 @@ pub struct Router {
     touch_op: Option<(u32, Vec<u8>)>,
     /// RAM limits of running apps, and apps that ended (manager.rs).
     pub(crate) watch: crate::manager::AppWatch,
+    /// Error replies for requests to an app that ended, for the host (`take_ended_replies`).
+    ended_replies: Vec<Vec<u8>>,
 }
 
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{:02x}", x)).collect() }
@@ -69,6 +71,7 @@ impl Router {
             fido: crate::fido::FidoPort::new(),
             touch_op: None,
             watch: Default::default(),
+            ended_replies: Vec::new(),
         }
     }
 
@@ -127,6 +130,8 @@ impl Router {
     /// Drops all router state for `pid`: a frame listen it is blocked in is handed back
     /// (status `REFUSED`), queued and unanswered frames are forgotten, and it gives up the FIDO
     /// interface and any wait for a press.
+    /// The host gets an error reply (`app`) for each request the app had not answered, so it
+    /// doesn't wait for one or send it again.
     pub(crate) fn forget(&mut self, pid: u8) {
         if let Some(i) = self.listeners.iter().position(|l| l.pid == pid) {
             let mut l = self.listeners.swap_remove(i);
@@ -135,10 +140,16 @@ impl Router {
                     page::write(unsafe { mem.buf.as_slice_mut() }, page::REFUSED, 0, &[]);
                 }
             }
+            self.ended_replies.extend(l.queue.iter().map(|f| err_reply(f.seq, reason::APP)));
         }
+        let ended = self.outstanding.iter().filter(|(_, p)| *p == pid).map(|(s, _)| err_reply(*s, reason::APP));
+        self.ended_replies.extend(ended);
         self.outstanding.retain(|(_, p)| *p != pid);
         self.fido.forget(pid);
     }
+
+    /// Replies for requests to apps that ended or were unloaded (`forget`), to send to the host.
+    pub fn take_ended_replies(&mut self) -> Vec<Vec<u8>> { core::mem::take(&mut self.ended_replies) }
 
     pub(crate) fn keystore_register(
         &mut self,
@@ -367,11 +378,11 @@ impl Router {
                 if *runtime { "runtime" } else { "boot" }
             )
             .ok();
-            // RAM held, and the app's limit (`-`: none declared), in bytes
-            if let Some(used) = crate::manager::ram_used_by(*pid) {
+            // RAM held, the app's limit (`-`: none declared) and the most it held, in bytes
+            if let Some((used, peak)) = crate::manager::ram_of(*pid) {
                 text.pop();
                 let limit = limits.iter().find(|(p, _)| p == pid).map(|(_, l)| l.to_string());
-                writeln!(text, " ram:{}:{}", used, limit.as_deref().unwrap_or("-")).ok();
+                writeln!(text, " ram:{}:{}:{}", used, limit.as_deref().unwrap_or("-"), peak).ok();
             }
         }
         // apps that ended by themselves: "- stopped id version why bytes code identity restart"

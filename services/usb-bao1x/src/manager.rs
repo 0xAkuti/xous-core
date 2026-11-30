@@ -175,9 +175,12 @@ fn free_memory() -> Option<usize> {
 }
 
 /// RAM held by `pid`, in bytes.
-pub(crate) fn ram_used_by(pid: u8) -> Option<usize> {
+pub(crate) fn ram_used_by(pid: u8) -> Option<usize> { ram_of(pid).map(|(used, _)| used) }
+
+/// (RAM held by `pid`, the most it held at once), in bytes.
+pub(crate) fn ram_of(pid: u8) -> Option<(usize, usize)> {
     match xous::rsyscall(xous::SysCall::PlatformSpecific(PLATFORM_RAM_USED_BY, pid as usize, 0, 0, 0, 0, 0)) {
-        Ok(xous::Result::Scalar1(n)) => Some(n),
+        Ok(xous::Result::Scalar2(used, peak)) => Some((used, peak)),
         _ => None,
     }
 }
