@@ -36,8 +36,9 @@ fn usb_send_str(conn: xous::CID, s: &str) {
     let serializer = UsbString { s: String::from(s), sent: None };
     match xous_ipc::Buffer::into_buf(serializer) {
         Ok(buf) => {
-            // failures to send are silent & ignored; also, this API doesn't block.
-            buf.send(conn, 8192 /* LogString */).ok();
+            // failures to send are silent & ignored, and it must not block: the USB service logs
+            // through this server, so waiting on its full queue would deadlock both.
+            buf.try_send(conn, 8192 /* LogString */).ok();
         }
         _ => {} // dont block on errors
     }
