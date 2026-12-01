@@ -2,9 +2,9 @@
 //!
 //! RRAM ranges at `TIFFIN_STORE_RANGES` (reserved for this process by the loader) hold apps an
 //! owner approved to start at every boot, each with its host part (the app's signed description
-//! for computers, opaque here). A directory page lists the entries; each entry is whole pages: a
-//! header page, then the runtime image (placed so its read-only pages can run in place), then
-//! the host part. Every change is signed by a paired computer's ed25519 key (an owner, up to
+//! for computers, opaque here). A directory page lists the entries; each entry is whole pages, in
+//! up to `MAX_RUNS` runs (so free space never needs moving entries): a header page, then the
+//! runtime image (placed so its read-only pages can run in place), then the host part. Every change is signed by a paired computer's ed25519 key (an owner, up to
 //! `MAX_OWNERS`) over a single-use challenge from here. Before anything is written the
 //! signature is checked; while the image is written its hashes are computed here, and the entry
 //! becomes valid (its header, then its directory entry, are written last) only if what was
@@ -53,7 +53,12 @@ pub fn verify_owner(owners: &Owners, op: u8, challenge: &[u8; 32], hash: &[u8; 6
     Err(if any { StoreResult::BadSignature } else { StoreResult::NotEnrolled })
 }
 
-/// A stored app: its pages, from its header page.
+/// Most runs of pages an entry may take.
+const MAX_RUNS: usize = 7;
+/// Directory version: entries list runs of pages.
+const DIR_VERSION: u32 = 2;
+
+/// A run of store pages, within one range.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Extent {
     first: usize,
@@ -64,9 +69,23 @@ impl Extent {
     fn overlaps(&self, o: &Extent) -> bool { self.first < o.first + o.pages && o.first < self.first + self.pages }
 }
 
+/// The store page holding page `lp` of an entry made of `runs` (its pages in order: the header
+/// page, then the data).
+fn phys(runs: &[Extent], mut lp: usize) -> Option<usize> {
+    for r in runs {
+        if lp < r.pages {
+            return Some(r.first + lp);
+        }
+        lp -= r.pages;
+    }
+    None
+}
+
+fn total(runs: &[Extent]) -> usize { runs.iter().map(|r| r.pages).sum() }
+
 /// A valid entry.
 struct Entry {
-    at: Extent,
+    runs: Vec<Extent>,
     image: usize,
     host: usize,
     pad: usize,
@@ -76,7 +95,7 @@ struct Entry {
 struct Session {
     /// directory entry
     slot: usize,
-    at: Extent,
+    runs: Vec<Extent>,
     pad: usize,
     /// image length; the host part follows it
     image: usize,
@@ -104,8 +123,8 @@ pub struct AppStore {
     mems: Vec<xous::MemoryRange>,
     challenge: Option<[u8; 32]>,
     session: Option<Session>,
-    /// (pid, extent) of apps running from the store.
-    pinned: Vec<(u8, Extent)>,
+    /// (pid, runs) of apps running from the store.
+    pinned: Vec<(u8, Vec<Extent>)>,
 }
 
 fn rram_offset(addr: usize) -> usize { addr - utralib::HW_RERAM_MEM }
@@ -129,10 +148,10 @@ fn page_addr(p: usize) -> usize {
     TIFFIN_STORE_RANGES[r].0 + i * PAGE
 }
 
-/// True if the extent lies in one range and not on the directory page.
+/// True if the run lies in one range and not on the directory page.
 fn fits(at: &Extent) -> bool {
     at.first >= 1
-        && at.pages >= 2
+        && at.pages >= 1
         && matches!((locate(at.first), locate(at.first + at.pages - 1)), (Some((a, _)), Some((b, _))) if a == b)
 }
 
@@ -157,10 +176,10 @@ impl AppStore {
             mems.push(mem);
         }
         let store = AppStore { mems, challenge: None, session: None, pinned: Vec::new() };
-        if &store.page(0)[0..4] != STORE_DIR_MAGIC || store.page(0)[4..8] != 1u32.to_le_bytes() {
+        if &store.page(0)[0..4] != STORE_DIR_MAGIC || store.page(0)[4..8] != DIR_VERSION.to_le_bytes() {
             let mut dir = [0u8; 32 + MAX_STORED_APPS * STORE_DIR_ENTRY];
             dir[0..4].copy_from_slice(STORE_DIR_MAGIC);
-            dir[4..8].copy_from_slice(&1u32.to_le_bytes());
+            dir[4..8].copy_from_slice(&DIR_VERSION.to_le_bytes());
             if rram.write_slice(rram_offset(page_addr(0)), &dir).is_err() {
                 log::error!("app store: can't write the directory");
                 return None;
@@ -180,38 +199,75 @@ impl AppStore {
         &all[i * PAGE..i * PAGE + len]
     }
 
-    /// The directory's record of entry `i`.
-    fn dir_extent(&self, i: usize) -> Option<Extent> {
+    /// The directory's record of entry `i`: its runs, in order, apart from each other.
+    fn dir_runs(&self, i: usize) -> Option<Vec<Extent>> {
         let e = &self.page(0)[32 + i * STORE_DIR_ENTRY..32 + (i + 1) * STORE_DIR_ENTRY];
         if &e[0..4] != STORE_ENTRY_MAGIC {
             return None;
         }
-        let word = |at: usize| u32::from_le_bytes(e[at..at + 4].try_into().unwrap()) as usize;
-        let at = Extent { first: word(4), pages: word(8) };
-        fits(&at).then_some(at)
+        let half = |at: usize| u16::from_le_bytes(e[at..at + 2].try_into().unwrap()) as usize;
+        let runs: Vec<Extent> = (0..MAX_RUNS)
+            .map(|k| Extent { first: half(4 + 4 * k), pages: half(6 + 4 * k) })
+            .take_while(|r| r.pages != 0)
+            .collect();
+        let apart = runs.iter().enumerate().all(|(a, x)| runs[a + 1..].iter().all(|y| !x.overlaps(y)));
+        (runs.iter().all(fits) && apart && total(&runs) >= 2).then_some(runs)
     }
 
     /// Entry `i`, if the directory lists it and its header is complete.
     fn entry(&self, i: usize) -> Option<Entry> {
-        let at = self.dir_extent(i)?;
-        let h = self.page(at.first);
+        let runs = self.dir_runs(i)?;
+        let h = self.page(runs[0].first);
         if &h[0..4] != STORE_MAGIC || u32::from_le_bytes(h[4..8].try_into().unwrap()) != STORE_FORMAT {
             return None;
         }
         let word = |at: usize| u32::from_le_bytes(h[at..at + 4].try_into().unwrap()) as usize;
         let (image, host, pad) = (word(8), word(12), word(320));
-        if host > MAX_HOST_PART || pad >= PAGE || image < 12 || pages_for(pad, image, host) > at.pages {
+        if host > MAX_HOST_PART || pad >= PAGE || image < 12 || pages_for(pad, image, host) > total(&runs) {
             return None;
         }
         let manifest = Manifest::parse(&h[80..320]).ok()?;
-        Some(Entry { at, image, host, pad, manifest })
+        Some(Entry { runs, image, host, pad, manifest })
+    }
+
+    /// This process's address of page `lp` of an entry.
+    fn page_va(&self, runs: &[Extent], lp: usize) -> Option<usize> {
+        phys(runs, lp).map(|p| self.page(p).as_ptr() as usize)
+    }
+
+    /// Calls `f` with the stored bytes of an entry from byte `at` of its pages (the header page
+    /// is page 0), `len` of them, a page at most at a time.
+    fn each_part(&self, runs: &[Extent], mut at: usize, mut len: usize, mut f: impl FnMut(&[u8])) {
+        while len > 0 {
+            let (lp, within) = (at / PAGE, at % PAGE);
+            let n = len.min(PAGE - within);
+            let p = phys(runs, lp).expect("within the entry");
+            f(&self.page(p)[within..within + n]);
+            at += n;
+            len -= n;
+        }
     }
 
     /// `len` bytes of entry `e`'s image and host part from `off`.
-    fn stored(&self, e: &Entry, off: usize, len: usize) -> &[u8] {
-        let all = self.bytes(e.at.first, e.at.pages * PAGE);
-        let at = STORE_IMAGE_OFFSET + e.pad + off;
-        &all[at..at + len]
+    fn stored(&self, e: &Entry, off: usize, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        self.each_part(&e.runs, STORE_IMAGE_OFFSET + e.pad + off, len, |b| out.extend_from_slice(b));
+        out
+    }
+
+    /// Writes `data` into an entry's pages from byte `at` (page 0 is the header page).
+    fn write_at(rram: &mut Reram, runs: &[Extent], mut at: usize, mut data: &[u8]) -> bool {
+        while !data.is_empty() {
+            let (lp, within) = (at / PAGE, at % PAGE);
+            let n = data.len().min(PAGE - within);
+            let Some(p) = phys(runs, lp) else { return false };
+            if rram.write_slice(rram_offset(page_addr(p) + within), &data[..n]).is_err() {
+                return false;
+            }
+            at += n;
+            data = &data[n..];
+        }
+        true
     }
 
     fn entries(&self) -> impl Iterator<Item = (usize, Entry)> + '_ {
@@ -223,23 +279,53 @@ impl AppStore {
         rram.write_slice(rram_offset(page_addr(0) + 32 + i * STORE_DIR_ENTRY), &[0u8; STORE_DIR_ENTRY]).is_ok()
     }
 
-    /// The first free run of `pages` pages: not the directory, no listed entry, no pinned one.
-    fn find_room(&self, pages: usize) -> Option<Extent> {
-        let used: Vec<Extent> = self.entries().map(|(_, e)| e.at).chain(self.pinned.iter().map(|(_, x)| *x)).collect();
-        let mut first = 1;
-        while first + pages <= total_pages() {
-            let at = Extent { first, pages };
-            if !fits(&at) {
-                // move to the next range
-                let (r, _) = locate(first)?;
-                first = range_first(r + 1).max(first + 1);
-                continue;
-            }
-            match used.iter().filter(|u| u.overlaps(&at)).map(|u| u.first + u.pages).max() {
-                Some(next) => first = next,
-                None => return Some(at),
+    /// Runs of free pages, (first, pages): not the directory, no listed entry, no pinned one,
+    /// each within one range.
+    fn free_runs(&self) -> Vec<Extent> {
+        let used: Vec<Extent> =
+            self.entries().flat_map(|(_, e)| e.runs).chain(self.pinned.iter().flat_map(|(_, x)| x.iter().copied())).collect();
+        let mut runs = Vec::new();
+        for r in 0..TIFFIN_STORE_RANGES.len() {
+            let (lo, hi) = (range_first(r).max(1), range_first(r + 1));
+            let mut p = lo;
+            while p < hi {
+                match used.iter().find(|u| u.first <= p && p < u.first + u.pages) {
+                    Some(u) => p = u.first + u.pages,
+                    None => {
+                        let next = used.iter().filter(|u| u.first > p).map(|u| u.first).min().unwrap_or(hi).min(hi);
+                        runs.push(Extent { first: p, pages: next - p });
+                        p = next;
+                    }
+                }
             }
         }
+        runs
+    }
+
+    /// Room for `pages` pages: the smallest free run that holds them all (best fit, keeping large
+    /// runs for large apps), else the largest runs, up to `MAX_RUNS` of them.
+    fn find_room(&self, pages: usize) -> Option<Vec<Extent>> {
+        let mut runs = self.free_runs();
+        if let Some(r) = runs.iter().filter(|r| r.pages >= pages).min_by_key(|r| r.pages) {
+            return Some(vec![Extent { first: r.first, pages }]);
+        }
+        runs.sort_by_key(|r| core::cmp::Reverse(r.pages));
+        let mut chosen = Vec::new();
+        let mut left = pages;
+        for r in runs.iter().take(MAX_RUNS) {
+            let n = r.pages.min(left);
+            chosen.push(Extent { first: r.first, pages: n });
+            left -= n;
+            if left == 0 {
+                return Some(chosen);
+            }
+        }
+        log::warn!(
+            "app store: no room for {} pages (free: {} in runs of {:?})",
+            pages,
+            runs.iter().map(|r| r.pages).sum::<usize>(),
+            runs.iter().map(|r| r.pages).collect::<Vec<_>>()
+        );
         None
     }
 
@@ -316,7 +402,7 @@ impl AppStore {
                         page[e] = 1;
                         page[e + 4..e + 8].copy_from_slice(&(entry.image as u32).to_le_bytes());
                         page[e + 8..e + 12].copy_from_slice(&(entry.host as u32).to_le_bytes());
-                        page[e + 12..e + 252].copy_from_slice(&self.page(entry.at.first)[80..320]);
+                        page[e + 12..e + 252].copy_from_slice(&self.page(entry.runs[0].first)[80..320]);
                     }
                 }
                 StoreResult::Ok
@@ -327,7 +413,7 @@ impl AppStore {
                 match (i < MAX_STORED_APPS).then(|| self.entry(i)).flatten() {
                     Some(e) if off <= e.image + e.host => {
                         let n = (e.image + e.host - off).min(STORE_CHUNK);
-                        let data = self.stored(&e, off, n).to_vec();
+                        let data = self.stored(&e, off, n);
                         page[16..20].copy_from_slice(&(n as u32).to_le_bytes());
                         page[20..20 + n].copy_from_slice(&data);
                         StoreResult::Ok
@@ -372,18 +458,18 @@ impl AppStore {
         }
         // a free directory entry and free pages; the old version is removed at commit, or now
         // if there is no room beside it (its pages stay unused while it runs)
-        let mut room = (0..MAX_STORED_APPS).find(|&i| self.dir_extent(i).is_none()).zip(self.find_room(pages));
+        let mut room = (0..MAX_STORED_APPS).find(|&i| self.dir_runs(i).is_none()).zip(self.find_room(pages));
         if room.is_none() && !same.is_empty() {
             for (i, _) in &same {
                 if !self.remove_entry(rram, *i) {
                     return StoreResult::WriteError;
                 }
             }
-            room = (0..MAX_STORED_APPS).find(|&i| self.dir_extent(i).is_none()).zip(self.find_room(pages));
+            room = (0..MAX_STORED_APPS).find(|&i| self.dir_runs(i).is_none()).zip(self.find_room(pages));
         }
-        let Some((slot, at)) = room else { return StoreResult::NoSlot };
+        let Some((slot, runs)) = room else { return StoreResult::NoSlot };
         // the bytes before the image in its first page are mapped into the app with it
-        if pad > 0 && rram.write_slice(rram_offset(page_addr(at.first) + STORE_IMAGE_OFFSET), &vec![0u8; pad]).is_err() {
+        if pad > 0 && !Self::write_at(rram, &runs, STORE_IMAGE_OFFSET, &vec![0u8; pad]) {
             return StoreResult::WriteError;
         }
         let mut outer = Sha512::new();
@@ -392,7 +478,7 @@ impl AppStore {
         code.update(tiffin_manifest::CODE_DOMAIN);
         self.session = Some(Session {
             slot,
-            at,
+            runs,
             pad,
             image,
             len: image + host,
@@ -415,8 +501,7 @@ impl AppStore {
             return StoreResult::Sequence;
         }
         let data = &page[16..16 + n];
-        let dst = page_addr(s.at.first) + STORE_IMAGE_OFFSET + s.pad + off;
-        if rram.write_slice(rram_offset(dst), data).is_err() {
+        if !Self::write_at(rram, &s.runs, STORE_IMAGE_OFFSET + s.pad + off, data) {
             self.session = None;
             return StoreResult::WriteError;
         }
@@ -462,9 +547,11 @@ impl AppStore {
         header[320..324].copy_from_slice(&(s.pad as u32).to_le_bytes());
         let mut dir = [0u8; STORE_DIR_ENTRY];
         dir[0..4].copy_from_slice(STORE_ENTRY_MAGIC);
-        dir[4..8].copy_from_slice(&(s.at.first as u32).to_le_bytes());
-        dir[8..12].copy_from_slice(&(s.at.pages as u32).to_le_bytes());
-        if rram.write_slice(rram_offset(page_addr(s.at.first)), &header).is_err()
+        for (k, r) in s.runs.iter().enumerate() {
+            dir[4 + 4 * k..6 + 4 * k].copy_from_slice(&(r.first as u16).to_le_bytes());
+            dir[6 + 4 * k..8 + 4 * k].copy_from_slice(&(r.pages as u16).to_le_bytes());
+        }
+        if rram.write_slice(rram_offset(page_addr(s.runs[0].first)), &header).is_err()
             || rram.write_slice(rram_offset(page_addr(0) + 32 + s.slot * STORE_DIR_ENTRY), &dir).is_err()
         {
             return StoreResult::WriteError;
@@ -480,12 +567,11 @@ impl AppStore {
             self.remove_entry(rram, i);
         }
         log::info!(
-            "app store: entry {} holds {} v{} ({} pages from {})",
+            "app store: entry {} holds {} v{} (pages {:?})",
             s.slot,
             core::str::from_utf8(m.app_id()).unwrap_or("?"),
             m.app_version,
-            s.at.pages,
-            s.at.first
+            s.runs.iter().map(|r| (r.first, r.pages)).collect::<Vec<_>>()
         );
         StoreResult::Ok
     }
@@ -512,18 +598,18 @@ impl AppStore {
         let (slot, pid) = (page[8] as usize, page[9]);
         let ram_from = u32::from_le_bytes(page[12..16].try_into().unwrap());
         let e = (slot < MAX_STORED_APPS).then(|| self.entry(slot)).flatten().ok_or(StoreResult::NotFound)?;
-        let image = self.stored(&e, 0, e.image);
-        let (_, sections, _) = parse_image(image).ok_or(StoreResult::BadInput)?;
-        let (_, end) = tiffin_manifest::stored_pages(sections.iter().copied(), image.as_ptr() as usize);
+        let head = self.stored(&e, 0, e.image.min(12 + 8 * MAX_SECTIONS));
+        let sections = parse_head(&head, e.image).ok_or(StoreResult::BadInput)?;
+        let (_, end) = tiffin_manifest::stored_pages(sections.iter().copied(), STORE_IMAGE_OFFSET + e.pad);
         if end != ram_from {
             log::warn!("app store: the app manager maps up to {:08x}, the store {:08x}", ram_from, end);
             return Err(StoreResult::BadInput);
         }
         let mut h = Sha512::new();
         h.update(tiffin_manifest::CODE_DOMAIN);
-        h.update(&image[4..]);
+        self.each_part(&e.runs, STORE_IMAGE_OFFSET + e.pad + 4, e.image - 4, |b| h.update(b));
         let mut manifest = [0u8; 240];
-        manifest.copy_from_slice(&self.page(e.at.first)[80..320]);
+        manifest.copy_from_slice(&self.page(e.runs[0].first)[80..320]);
         // a stale pin of this PID (an app that ended without being unregistered)
         self.unpin(pid);
         Ok(Start { pid, code_hash: h.finalize().into(), manifest, slot })
@@ -534,22 +620,25 @@ impl AppStore {
     /// mapped that the caller must undo beyond ending the process.
     pub fn start_map(&mut self, start: &Start) -> Result<usize, StoreResult> {
         let e = self.entry(start.slot).ok_or(StoreResult::NotFound)?;
-        let image = self.stored(&e, 0, e.image);
-        let (_, sections, _) = parse_image(image).ok_or(StoreResult::BadInput)?;
-        let image_addr = image.as_ptr() as usize;
-        let (lo, end) = tiffin_manifest::stored_pages(sections.iter().copied(), image_addr);
-        // where this process maps the entry, and the part the app may see: after the header
-        let entry_va = self.bytes(e.at.first, PAGE).as_ptr() as usize;
-        let (allowed_lo, allowed_hi) = (entry_va + PAGE, entry_va + e.at.pages * PAGE);
-        // runs of pages stored one after the other, with the same permissions
+        let head = self.stored(&e, 0, e.image.min(12 + 8 * MAX_SECTIONS));
+        let sections = parse_head(&head, e.image).ok_or(StoreResult::BadInput)?;
+        // addresses here are offsets into the entry's pages (page 0 is the header page)
+        let image_at = STORE_IMAGE_OFFSET + e.pad;
+        let (lo, end) = tiffin_manifest::stored_pages(sections.iter().copied(), image_at);
+        // runs of pages that sit one after the other in this process, with the same permissions
         let mut runs: Vec<(u32, usize, usize, bool)> = Vec::new(); // (virt, source, len, exec)
         let mut virt = lo;
         while virt < end {
-            if let PageSource::Stored(src, exec) = tiffin_manifest::page_source(sections.iter().copied(), image_addr, virt) {
-                if src < allowed_lo || src + PAGE > allowed_hi {
-                    log::warn!("app store: entry {} maps outside itself", start.slot);
-                    return Err(StoreResult::BadInput);
-                }
+            if let PageSource::Stored(at, exec) = tiffin_manifest::page_source(sections.iter().copied(), image_at, virt) {
+                // never the header page, never outside the entry
+                let lp = at / PAGE;
+                let src = match (at % PAGE == 0 && lp >= 1).then(|| self.page_va(&e.runs, lp)).flatten() {
+                    Some(src) => src,
+                    None => {
+                        log::warn!("app store: entry {} maps outside itself", start.slot);
+                        return Err(StoreResult::BadInput);
+                    }
+                };
                 match runs.last_mut() {
                     Some((v, s, len, x)) if *x == exec && *v as usize + *len == virt as usize && *s + *len == src => *len += PAGE,
                     _ => runs.push((virt, src, PAGE, exec)),
@@ -574,26 +663,31 @@ impl AppStore {
             }
             mapped += len;
         }
-        self.pinned.push((start.pid, e.at));
-        log::info!("app store: PID {} runs {} KiB from entry {}", start.pid, mapped / 1024, start.slot);
+        self.pinned.push((start.pid, e.runs.clone()));
+        log::info!(
+            "app store: PID {} runs {} KiB from entry {} (pages {:?})",
+            start.pid,
+            mapped / 1024,
+            start.slot,
+            e.runs.iter().map(|r| (r.first, r.pages)).collect::<Vec<_>>()
+        );
         Ok(mapped)
     }
 }
 
-/// The section table of a runtime image, checked as the app manager checks it: (entry point,
-/// sections, data).
-fn parse_image(img: &[u8]) -> Option<(u32, Vec<(u32, u32)>, &[u8])> {
-    let word = |i: usize| img.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
-    if img.get(..4)? != b"TFNI" {
+/// The section table at the head of a runtime image of `len` bytes, checked as the app manager
+/// checks it.
+fn parse_head(head: &[u8], len: usize) -> Option<Vec<(u32, u32)>> {
+    let word = |i: usize| head.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    if head.get(..4)? != b"TFNI" {
         return None;
     }
-    let (entry, n) = (word(4)?, word(8)? as usize);
+    let n = word(8)? as usize;
     if n == 0 || n > MAX_SECTIONS {
         return None;
     }
     let sections: Vec<(u32, u32)> = (0..n).map(|k| Some((word(12 + 8 * k)?, word(16 + 8 * k)?))).collect::<Option<_>>()?;
-    let data = img.get(12 + 8 * n..)?;
-    if tiffin_manifest::data_len(sections.iter().copied()) != data.len() {
+    if 12 + 8 * n + tiffin_manifest::data_len(sections.iter().copied()) != len {
         return None;
     }
     let mut end = 0u32;
@@ -604,5 +698,5 @@ fn parse_image(img: &[u8]) -> Option<(u32, Vec<(u32, u32)>, &[u8])> {
         }
         end = virt + len;
     }
-    Some((entry, sections, data))
+    Some(sections)
 }

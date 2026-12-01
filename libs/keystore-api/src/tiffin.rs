@@ -562,13 +562,14 @@ pub const MAX_OWNERS: usize = 4;
 /// Largest chunk per `TiffinStore` write or read.
 pub const STORE_CHUNK: usize = 3072;
 /// The store (format 3, Tiffin `docs/app-store.md`): a directory page, then entries of whole
-/// pages, each a header page and then the runtime image and its host part. The image starts
-/// `pad` bytes into its first page so that its read-only pages can be mapped into the app
-/// straight from RRAM (`tiffin_manifest::store_pad`).
+/// pages, each a header page and then the runtime image and its host part, in up to seven runs
+/// of pages. The image starts `pad` bytes into its first page so that its read-only pages can be
+/// mapped into the app straight from RRAM (`tiffin_manifest::store_pad`).
 ///
-/// Directory: "TFSD", version u32 (1), 24 zero bytes, then `MAX_STORED_APPS` entries of
-/// `STORE_DIR_ENTRY` bytes: "TFSE", first page u32 (of the store, counted from the directory),
-/// pages u32, zeros. An entry is cleared to remove the app.
+/// Directory: "TFSD", version u32 (2), 24 zero bytes, then `MAX_STORED_APPS` entries of
+/// `STORE_DIR_ENTRY` bytes: "TFSE", then up to seven runs (first page u16, counted from the
+/// directory; pages u16), in the order of the entry's pages, a zero run ending them early. An
+/// entry is cleared to remove the app.
 pub const STORE_DIR_MAGIC: &[u8; 4] = b"TFSD";
 pub const STORE_ENTRY_MAGIC: &[u8; 4] = b"TFSE";
 pub const STORE_DIR_ENTRY: usize = 32;
