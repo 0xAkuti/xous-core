@@ -13,12 +13,22 @@
 use std::collections::VecDeque;
 use std::fmt::Write;
 
-use tiffin_frames::{Decoded, Request, err_reply, ok_reply, page, reason};
+use tiffin_frames::{Decoded, MAX_PAYLOAD, Request, err_reply, ok_reply, page, reason};
 use keystore_api::tiffin::{Identity, STATUS_BAD_MANIFEST, STATUS_NO_MANIFEST, STATUS_VERIFIED};
 use num_traits::ToPrimitive;
 
 /// Frames queued per app while it is busy.
 const MAX_QUEUE: usize = 4;
+
+/// The router's own reply. A payload larger than a frame takes is a bug on this side: answer
+/// `toolarge` instead of panicking in the encoder, which would take USB down with it.
+fn own_reply(seq: u32, payload: &[u8]) -> Vec<u8> {
+    if payload.len() > MAX_PAYLOAD {
+        log::error!("router: a {}-byte reply doesn't fit in a frame", payload.len());
+        return err_reply(seq, reason::TOO_LARGE);
+    }
+    ok_reply(seq, payload)
+}
 
 struct Pending {
     seq: u32,
@@ -337,7 +347,7 @@ impl Router {
     fn router_request(&mut self, req: &Request, now: u64) -> Option<Vec<u8>> {
         if matches!(req.payload.first(), Some(0x10..=0x2f)) {
             if !crate::manager::needs_touch(&req.payload) {
-                return Some(ok_reply(req.seq, &self.manager_request(&req.payload)));
+                return Some(own_reply(req.seq, &self.manager_request(&req.payload)));
             }
             if self.touch_op.is_some() {
                 return Some(ok_reply(req.seq, &[crate::manager::ST_TOUCH_BUSY]));
@@ -349,7 +359,7 @@ impl Router {
                 if hold { "hold of PB1" } else { "touch" }
             );
             return match self.fido.presence_wait_self(now, hold) {
-                Some(a) => Some(ok_reply(req.seq, &self.manager_touched(&req.payload, a))),
+                Some(a) => Some(own_reply(req.seq, &self.manager_touched(&req.payload, a))),
                 None => {
                     self.touch_op = Some((req.seq, req.payload.clone()));
                     None
@@ -411,7 +421,7 @@ impl Router {
         }
         // 16 apps fit easily; never let the encoder's limit assert in this service
         text.truncate(tiffin_frames::MAX_PAYLOAD);
-        Some(ok_reply(req.seq, text.as_bytes()))
+        Some(own_reply(req.seq, text.as_bytes()))
     }
 
     /// The reply to a manager request that waited for a touch, once the touch (or the timeout)
@@ -419,6 +429,6 @@ impl Router {
     pub fn touch_answered(&mut self) -> Option<Vec<u8>> {
         let a = self.fido.take_self_answer()?;
         let (seq, payload) = self.touch_op.take()?;
-        Some(ok_reply(seq, &self.manager_touched(&payload, a)))
+        Some(own_reply(seq, &self.manager_touched(&payload, a)))
     }
 }

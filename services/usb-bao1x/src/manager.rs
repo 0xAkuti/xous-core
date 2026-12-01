@@ -75,6 +75,9 @@ pub const OP_RESTORE_COMMIT: u8 = 0x24;
 pub const OP_UNPAIR: u8 = 0x25;
 /// read a stored app's bytes: slot u8, offset u32 (into image || host part) -> data (up to 3072)
 pub const OP_STORE_READ: u8 = 0x26;
+/// Most bytes one `OP_STORE_READ` answers: with the status byte it must fit in a frame.
+pub const STORE_READ_MAX: usize = 1024;
+const _: () = assert!(1 + STORE_READ_MAX <= tiffin_frames::MAX_PAYLOAD);
 
 pub const ST_OK: u8 = 0;
 pub const ST_BAD_REQUEST: u8 = 1;
@@ -345,7 +348,7 @@ impl Router {
                 pg[12..16].copy_from_slice(&p[2..6]);
             }) {
                 Ok(pg) => {
-                    let n = (u32::from_le_bytes(pg[16..20].try_into().unwrap()) as usize).min(STORE_CHUNK);
+                    let n = (u32::from_le_bytes(pg[16..20].try_into().unwrap()) as usize).min(STORE_READ_MAX);
                     [&[ST_OK][..], &pg[20..20 + n]].concat()
                 }
                 Err(r) => store_status(r),
