@@ -300,7 +300,7 @@ impl<'a> Reram {
                 )
             };
             #[cfg(feature = "std")]
-            let dest_slice = self.array(offset)?;
+            let dest_slice = self.array(start_offset)?;
             // crate::println!("original data @ {:x}: {:x?}", start_offset, &dest_slice);
             // populate from old data first
             buffer.0.copy_from_slice(&dest_slice);
@@ -337,7 +337,7 @@ impl<'a> Reram {
                         )
                     };
                     #[cfg(feature = "std")]
-                    let dest_slice = self.array(offset)?;
+                    let dest_slice = self.array(cur_offset)?;
                     // read in the destination full contents
                     // crate::println!("original data @ {:x}: {:x?}", cur_offset, &dest_slice);
                     buffer.0.copy_from_slice(&dest_slice);
