@@ -95,24 +95,41 @@ pub fn register(apps: &mut Vec<(u8, Identity)>, runtime: &mut Vec<u8>, page: &mu
     let Some((pid, hash, mbytes)) = RegisterOp::parse(page) else {
         return RegisterOp::answer(page, RegisterResult::BadInput, None);
     };
+    let mbytes: [u8; 240] = mbytes.try_into().unwrap();
+    match register_app(apps, runtime, pid, &hash, &mbytes) {
+        Ok(id) => RegisterOp::answer(page, RegisterResult::Ok, Some(&id)),
+        Err(r) => RegisterOp::answer(page, r, None),
+    }
+}
+
+/// The checks and record of `TiffinRegisterApp`, also used for apps started from the store
+/// (`appstore.rs` `START`, with the hash computed here over the stored image).
+pub fn register_app(
+    apps: &mut Vec<(u8, Identity)>,
+    runtime: &mut Vec<u8>,
+    pid: u8,
+    hash: &[u8; 64],
+    mbytes: &[u8; 240],
+) -> Result<Identity, keystore_api::tiffin::RegisterResult> {
+    use keystore_api::tiffin::RegisterResult;
     let boot = apps.iter().any(|(p, _)| *p == pid) && !runtime.contains(&pid);
     if boot || pid as u32 <= bao1x_hal::board::LAST_SERVICE_PID {
         log::warn!("register: PID {} is not a runtime process", pid);
-        return RegisterOp::answer(page, RegisterResult::Refused, None);
+        return Err(RegisterResult::Refused);
     }
-    let Ok(m) = Manifest::parse(mbytes) else { return RegisterOp::answer(page, RegisterResult::BadManifest, None) };
-    if let Err(why) = check(&m, &hash) {
+    let Ok(m) = Manifest::parse(mbytes) else { return Err(RegisterResult::BadManifest) };
+    if let Err(why) = check(&m, hash) {
         log::warn!("register: PID {} manifest rejected ({})", pid, why);
-        return RegisterOp::answer(page, RegisterResult::BadManifest, None);
+        return Err(RegisterResult::BadManifest);
     }
     if m.permissions & 0xFF00 != 0 {
         log::warn!("register: {} asks for system permissions {:#x}; refused", core::str::from_utf8(m.app_id()).unwrap_or("?"), m.permissions);
-        return RegisterOp::answer(page, RegisterResult::Refused, None);
+        return Err(RegisterResult::Refused);
     }
-    let id = Identity::new(STATUS_VERIFIED, m.app_version, m.permissions, m.identity::<sha2::Sha512>(), hash, m.dev_pubkey, m.app_id());
+    let id = Identity::new(STATUS_VERIFIED, m.app_version, m.permissions, m.identity::<sha2::Sha512>(), *hash, m.dev_pubkey, m.app_id());
     if apps.iter().any(|(p, other)| *p != pid && other.verified() && other.identity == id.identity) {
         log::warn!("register: {} is already running", id.app_id());
-        return RegisterOp::answer(page, RegisterResult::Refused, None);
+        return Err(RegisterResult::Refused);
     }
     apps.retain(|(p, _)| *p != pid);
     apps.push((pid, id.clone()));
@@ -120,7 +137,7 @@ pub fn register(apps: &mut Vec<(u8, Identity)>, runtime: &mut Vec<u8>, page: &mu
         runtime.push(pid);
     }
     log::info!("register: PID {} is {} v{} (runtime)", pid, id.app_id(), id.app_version);
-    RegisterOp::answer(page, RegisterResult::Ok, Some(&id));
+    Ok(id)
 }
 
 /// `TiffinUnregisterApp`: forgets a runtime process's identity. Returns false if `pid` isn't one.

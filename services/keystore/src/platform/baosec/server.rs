@@ -356,6 +356,32 @@ pub fn keystore(sid: SID) -> ! {
                             ),
                             None => keystore_api::tiffin::store_answer(page, keystore_api::tiffin::StoreResult::NoAnswer),
                         }
+                    } else if page.len() >= 4096 && page[4] == store_op::START {
+                        // a stored app the manager started: check it, register it, map its code
+                        use keystore_api::tiffin::{StoreResult, store_answer};
+                        let r = match app_store.start_check(page) {
+                            Err(r) => r,
+                            Ok(start) => match super::tiffin::register_app(
+                                &mut tiffin_apps,
+                                &mut tiffin_runtime,
+                                start.pid,
+                                &start.code_hash,
+                                &start.manifest,
+                            ) {
+                                Err(_) => StoreResult::Refused,
+                                Ok(id) => match app_store.start_map(&start) {
+                                    Ok(_) => {
+                                        id.write(&mut page[16..]);
+                                        StoreResult::Ok
+                                    }
+                                    Err(r) => {
+                                        super::tiffin::unregister(&mut tiffin_apps, &mut tiffin_runtime, start.pid);
+                                        r
+                                    }
+                                },
+                            },
+                        };
+                        store_answer(page, r);
                     } else if page.len() >= 4096 {
                         let owners = store.tiffin_owners();
                         app_store.handle(page, &mut rram, &owners, |rram, i, k| store.set_tiffin_owner(rram, i, k));
@@ -368,6 +394,10 @@ pub fn keystore(sid: SID) -> ! {
                     let pid = scalar.arg1;
                     let removed = pid <= u8::MAX as usize
                         && super::tiffin::unregister(&mut tiffin_apps, &mut tiffin_runtime, pid as u8);
+                    // its code no longer runs from the store
+                    if let (true, Some(app_store)) = (pid <= u8::MAX as usize, app_store.as_mut()) {
+                        app_store.unpin(pid as u8);
+                    }
                     scalar.arg1 = if removed { 0 } else { 1 };
                 }
             }

@@ -561,13 +561,26 @@ pub const OWNER_APP_KEYS: [usize; MAX_OWNERS] = [1501, 1503, 1504, 1505];
 pub const MAX_OWNERS: usize = 4;
 /// Largest chunk per `TiffinStore` write or read.
 pub const STORE_CHUNK: usize = 3072;
-/// Slot header in RRAM: "TFNS", format u32 (`STORE_FORMAT`), image length u32, host part length
-/// u32, SHA-512(manifest || image || host part), manifest. The image follows at
-/// `STORE_IMAGE_OFFSET`, then the host part: the app's signed description for computers (Tiffin
-/// `docs/app-commands.md`), opaque here.
+/// The store (format 3, Tiffin `docs/app-store.md`): a directory page, then entries of whole
+/// pages, each a header page and then the runtime image and its host part. The image starts
+/// `pad` bytes into its first page so that its read-only pages can be mapped into the app
+/// straight from RRAM (`tiffin_manifest::store_pad`).
+///
+/// Directory: "TFSD", version u32 (1), 24 zero bytes, then `MAX_STORED_APPS` entries of
+/// `STORE_DIR_ENTRY` bytes: "TFSE", first page u32 (of the store, counted from the directory),
+/// pages u32, zeros. An entry is cleared to remove the app.
+pub const STORE_DIR_MAGIC: &[u8; 4] = b"TFSD";
+pub const STORE_ENTRY_MAGIC: &[u8; 4] = b"TFSE";
+pub const STORE_DIR_ENTRY: usize = 32;
+/// Most apps the store keeps (the `LIST` page holds this many entries).
+pub const MAX_STORED_APPS: usize = 16;
+/// Entry header: "TFNS", format u32 (`STORE_FORMAT`), image length u32, host part length u32,
+/// SHA-512(manifest || image || host part), manifest [240], pad u32. The image follows at
+/// `STORE_IMAGE_OFFSET + pad`, then the host part: the app's signed description for computers
+/// (Tiffin `docs/app-commands.md`), opaque here.
 pub const STORE_MAGIC: &[u8; 4] = b"TFNS";
-pub const STORE_FORMAT: u32 = 2;
-pub const STORE_HEADER_LEN: usize = 4 + 4 + 4 + 4 + 64 + 240;
+pub const STORE_FORMAT: u32 = 3;
+pub const STORE_HEADER_LEN: usize = 4 + 4 + 4 + 4 + 64 + 240 + 4;
 pub const STORE_IMAGE_OFFSET: usize = 4096;
 /// Largest host part.
 pub const MAX_HOST_PART: usize = 8192;
@@ -607,14 +620,16 @@ pub mod store_op {
     /// pairing window. A key already paired is Ok; a full list is `NoSlot`.
     pub const PAIR: u8 = 3;
     /// in: manifest [240] at 8, image length u32 at 248, host part length u32 at 252,
-    /// SHA-512(manifest || image || host part) [64] at 256, owner signature [64] at 320.
+    /// SHA-512(manifest || image || host part) [64] at 256, owner signature [64] at 320, pad u32
+    /// at 384 (where the image starts in its page, below 4096).
     pub const BEGIN: u8 = 4;
     /// in: offset u32 at 8, length u32 at 12, data at 16 (at most STORE_CHUNK)
     pub const WRITE: u8 = 5;
     pub const COMMIT: u8 = 6;
     /// in: identity [32] at 8, owner signature [64] at 40
     pub const REMOVE: u8 = 7;
-    /// out: count u32 at 8, then per slot (`STORE_LIST_ENTRY` bytes from 12): valid u8, 3 zero,
+    /// out: count u32 at 8 (`MAX_STORED_APPS`), then per directory entry (`STORE_LIST_ENTRY` bytes
+    /// from 12): valid u8, 3 zero,
     /// image length u32, host part length u32, manifest [240]
     pub const LIST: u8 = 8;
     /// in: slot u8 at 8, offset u32 at 12 (into image || host part). out: length u32 at 16, data at 20
@@ -650,6 +665,13 @@ pub mod store_op {
     /// in: public key [32] at 8, owner signature [64] at 40 over `OWNER_OP_UNPAIR`. Unpairs a
     /// computer (any paired computer may unpair any, itself included).
     pub const UNPAIR: u8 = 20;
+    /// in: slot u8 at 8, pid u8 at 9, first page copied into RAM u32 at 12 (as the app manager
+    /// computed it, `tiffin_manifest::stored_pages`). The app manager created process `pid` for
+    /// the stored app; this checks the stored image (code hash, developer signature, as
+    /// `TiffinRegisterApp`), registers the identity and maps the app's read-only pages below that
+    /// page into the process from RRAM. The entry stays in place until `pid` is unregistered.
+    /// out: `Identity` layout at 16.
+    pub const START: u8 = 21;
 }
 
 /// App data backup: the whole app data region, sealed in chunks under a key only a device with

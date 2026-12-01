@@ -26,15 +26,16 @@ pub const APP_RRAM_OFFSET: usize = 0x30_0000;
 pub const APP_RRAM_START: usize = 0x6000_0000 + APP_RRAM_OFFSET - crate::signatures::SIGBLOCK_LEN;
 pub const APP_RRAM_LEN: usize = 0xD_A000 + crate::signatures::SIGBLOCK_LEN;
 
-/// Tiffin app store (Tiffin `docs/app-store.md`): apps the owner approved to stay across reboots, one
-/// per slot (4 KiB header, then the runtime image). At the end of the kernel region, below the
+/// Tiffin app store (Tiffin `docs/app-store.md`): apps the owner approved to stay across reboots,
+/// in entries of whole pages after a directory page. At the end of the kernel region, below the
 /// apps image; the kernel image must end before it (xtask checks), and the loader reserves it
 /// for the keystore (PID 3).
-pub const TIFFIN_STORE_SLOTS: usize = 3;
-pub const TIFFIN_STORE_SLOT_LEN: usize = 0x3_F000;
-pub const TIFFIN_STORE_LEN: usize = TIFFIN_STORE_SLOTS * TIFFIN_STORE_SLOT_LEN;
+pub const TIFFIN_STORE_LEN: usize = 0xB_D000;
 pub const TIFFIN_STORE_START: usize = (APP_RRAM_START & !0xFFF) - TIFFIN_STORE_LEN;
 const _: () = assert!(TIFFIN_STORE_START % 0x1000 == 0 && TIFFIN_STORE_START + TIFFIN_STORE_LEN <= APP_RRAM_START);
+/// The store's ranges of RRAM, `(start, length)`, page-aligned; the first starts with the
+/// directory. An entry never spans two ranges.
+pub const TIFFIN_STORE_RANGES: [(usize, usize); 1] = [(TIFFIN_STORE_START, TIFFIN_STORE_LEN)];
 
 /// Tiffin app data (Tiffin `docs/app-data.md`): small sealed records apps keep on the device,
 /// in 512-byte slots. Just below the app store; the kernel image must end before it (xtask
