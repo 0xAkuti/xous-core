@@ -83,7 +83,8 @@ pub enum Opcode {
     /// Wait for a PROG press (`presence.rs`). Lend-mutable page, `fido::page`; needs
     /// `user-presence`.
     PresenceWait = 1285,
-    /// Development console: as if PROG was pressed. Scalar; needs `host-console`.
+    /// Development console: as if PROG was pressed (arg1 0), PB1 held (1) or double-tapped (2,
+    /// refuses). Scalar; needs `host-console`.
     PresenceSimulate = 1286,
     /// Internal: the FIDO/presence ticker (every `presence::TICK_MS` while needed).
     FidoTick = 1287,

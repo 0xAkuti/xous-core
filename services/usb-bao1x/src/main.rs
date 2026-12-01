@@ -626,9 +626,14 @@ pub(crate) fn main_hw() -> ! {
             }
             #[cfg(feature = "board-dabao")]
             Opcode::PresenceSimulate => {
-                let hold = msg.body.scalar_message().map_or(false, |m| m.arg1 == 1);
-                log::info!("presence: simulated {}", if hold { "hold of PB1" } else { "PROG press" });
-                router.fido.simulate_press(tt.elapsed_ms(), hold);
+                use crate::presence::Simulated;
+                let what = match msg.body.scalar_message().map_or(0, |m| m.arg1) {
+                    1 => Simulated::Hold,
+                    2 => Simulated::DoubleTap,
+                    _ => Simulated::Press,
+                };
+                log::info!("presence: simulated {:?}", what);
+                router.fido.simulate_press(tt.elapsed_ms(), what);
                 if let Some(reply) = router.touch_answered() {
                     send_frame(&mut cu, &reply);
                 }

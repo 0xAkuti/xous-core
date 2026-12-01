@@ -93,6 +93,8 @@ pub const ST_STORE: u8 = 7;
 pub const ST_NO_TOUCH: u8 = 8;
 /// Something else waits for a touch now.
 pub const ST_TOUCH_BUSY: u8 = 9;
+/// Refused on the device (a double tap of PB1).
+pub const ST_TOUCH_REFUSED: u8 = 10;
 
 /// Whether a manager request needs a touch before it runs (`Router::router_request`).
 pub fn needs_touch(p: &[u8]) -> bool {
@@ -473,6 +475,7 @@ impl Router {
             Answer::Pressed => {}
             Answer::Timeout => return status(ST_NO_TOUCH),
             Answer::Busy => return status(ST_TOUCH_BUSY),
+            Answer::Refused => return status(ST_TOUCH_REFUSED),
         }
         log::info!("manager: touched; {} goes ahead", touch_op_name(p));
         match p[0] {

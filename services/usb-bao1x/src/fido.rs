@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 
-use crate::presence::{Answer, Presence};
+use crate::presence::{Answer, Presence, Simulated};
 
 /// Page of `FidoRecv`, `FidoSend` and `PresenceWait` (lend-mutable), little-endian:
 /// code u32 | arg u32 | data[64]. `arg` is the timeout in ms (`FidoRecv`: 0 returns at once,
@@ -26,6 +26,8 @@ pub mod page {
     pub const HANGUP: u32 = 4;
     /// Another app is waiting for a press.
     pub const BUSY: u32 = 5;
+    /// Refused on the device: a double tap (`PresenceWait`).
+    pub const REFUSED: u32 = 6;
     pub const DATA: usize = 8;
     pub const LEN: usize = DATA + 64;
 
@@ -151,8 +153,8 @@ impl FidoPort {
     }
 
     /// Development console: as if PROG was pressed (`hold`: as if PB1 was held).
-    pub fn simulate_press(&mut self, now: u64, hold: bool) {
-        if let Some(a) = self.presence.simulate(now, hold) {
+    pub fn simulate_press(&mut self, now: u64, what: Simulated) {
+        if let Some(a) = self.presence.simulate(now, what) {
             self.answer_presence(a);
         }
     }
@@ -227,6 +229,7 @@ impl FidoPort {
 fn code(a: Answer) -> u32 {
     match a {
         Answer::Pressed => page::OK,
+        Answer::Refused => page::REFUSED,
         Answer::Timeout => page::TIMEOUT,
         Answer::Busy => page::BUSY,
     }
