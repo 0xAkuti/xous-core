@@ -57,6 +57,9 @@ arbitrary-int = "1.2"
 bytemuck = "1.24.0"
 
 [features]
+# ten USB endpoint slots (EP1-EP5) instead of eight: room for one more interface (usb-bao1x
+# `ledger-compat`)
+usb-extra-endpoints = []
 camera-ov2640 = []
 camera-gc2145 = []
 display-sh1107 = []

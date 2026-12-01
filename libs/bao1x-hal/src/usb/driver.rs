@@ -39,7 +39,12 @@ const CRG_EVENT_RING_NUM: usize = 1;
 const CRG_ERST_SIZE: usize = 1;
 const CRG_EVENT_RING_SIZE: usize = 32;
 const CRG_EP0_TD_RING_SIZE: usize = 16;
+#[cfg(not(feature = "usb-extra-endpoints"))]
 pub const CRG_EP_NUM: usize = 8; // probably more accurately named CRG_PEI_NUM
+/// EP1-EP5 in and out: one more interface (Tiffin `ledger-compat`). The UDC memory still fits
+/// in `CRG_IFRAM_PAGES` (checked below) and the endpoint contexts in `CRG_UDC_EPCXSIZE`.
+#[cfg(feature = "usb-extra-endpoints")]
+pub const CRG_EP_NUM: usize = 10;
 const CRG_TD_RING_SIZE: usize = 64; // was 1280 in original code. not even sure we need ... 64?
 const CRG_UDC_MAX_BURST: u32 = 15;
 const CRG_UDC_ISO_INTERVAL: u8 = 3;
@@ -77,6 +82,8 @@ pub const CRG_UDC_EP_TR_OFFSET: usize = CRG_UDC_EP0_TR_OFFSET + CRG_UDC_EP0_TRSI
 pub const CRG_UDC_EP0_BUF_OFFSET: usize = CRG_UDC_EP_TR_OFFSET + CRG_UDC_EP_TRSIZE;
 pub const CRG_UDC_APP_BUFOFFSET: usize = CRG_UDC_EP0_BUF_OFFSET + CRG_UDC_EP0_REQBUFSIZE;
 pub const CRG_UDC_TOTAL_MEM_LEN: usize = CRG_UDC_APP_BUFOFFSET + CRG_UDC_APP_BUFSIZE;
+const _: () = assert!(CRG_UDC_TOTAL_MEM_LEN <= CRG_IFRAM_PAGES * 0x1000);
+const _: () = assert!((CRG_EP_NUM * 2 + 2) * 16 <= CRG_UDC_EPCXSIZE);
 
 const MAX_TRB_XFER_LEN: usize = 1024;
 
@@ -941,27 +948,7 @@ impl CorigineUsb {
             ifram_base_ptr,
             csr,
             irq_csr,
-            // is there a way to make this less shitty?
-            udc_ep: [
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-                UdcEp::default(),
-            ],
+            udc_ep: core::array::from_fn(|_| UdcEp::default()),
             p_epcx: AtomicPtr::new(core::ptr::null_mut()),
             p_epcx_len: 0,
             udc_event: UdcEvent::default(),
