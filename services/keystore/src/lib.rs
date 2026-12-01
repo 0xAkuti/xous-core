@@ -23,6 +23,9 @@ impl Keystore {
         Self { conn, domain: None }
     }
 
+    /// The connection to the key service (for requests this client has no call for).
+    pub fn cid(&self) -> CID { self.conn }
+
     pub fn new_key(xns: &xous_names::XousNames, key_type: &str) -> Self {
         REFCOUNT.fetch_add(1, Ordering::Relaxed);
         let conn = xns.request_connection_blocking(SERVER_NAME_KEYS).expect("Can't connect to Keys server");
