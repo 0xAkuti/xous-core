@@ -1471,6 +1471,16 @@ impl SystemServices {
                 })? as *mut usize;
             src_mapping.activate().expect("Couldn't switch back to source mapping");
 
+            // A page mapped into this process that another owns (app code mapped from the app
+            // store) can't move: the move below would fail half-way.
+            for offset in (0..usize_len).step_by(usize_page) {
+                if let Ok(phys) = crate::arch::mem::virt_to_phys(src_virt.wrapping_add(offset) as usize) {
+                    if mm.foreign_rom(phys, current_pid) {
+                        return Err(xous_kernel::Error::ShareViolation);
+                    }
+                }
+            }
+
             let mut error = None;
 
             // Move each subsequent page.
@@ -1581,6 +1591,16 @@ impl SystemServices {
                     e
                 })? as *mut usize;
             src_mapping.activate().unwrap();
+
+            // A page mapped into this process that another owns (app code mapped from the app
+            // store) can't be lent: the owner's mapping would be left behind if this process ends.
+            for offset in (0..usize_len).step_by(usize_page) {
+                if let Ok(phys) = crate::arch::mem::virt_to_phys(src_virt.wrapping_add(offset) as usize) {
+                    if mm.foreign_rom(phys, current_pid) {
+                        return Err(xous_kernel::Error::ShareViolation);
+                    }
+                }
+            }
 
             let mut error = None;
 

@@ -337,6 +337,31 @@ impl MemoryManager {
         }
     }
 
+    /// Owner of a tracked page outside main RAM (RRAM, peripherals), or `None` if it is free or
+    /// untracked.
+    #[cfg(baremetal)]
+    pub fn extra_owner(&self, phys: usize) -> Option<PID> {
+        let mut offset = 0;
+        unsafe {
+            for region in (&*(&raw const EXTRA_REGIONS)).iter() {
+                let (start, size) = (region.mem_start as usize, region.mem_size as usize);
+                if phys >= start && phys < start + size {
+                    return (&*(&raw const EXTRA_ALLOCATIONS)).get(offset + (phys - start) / PAGE_SIZE).copied().flatten();
+                }
+                offset += size / PAGE_SIZE;
+            }
+        }
+        None
+    }
+
+    /// A page outside main RAM that another process owns, mapped into `pid` without being
+    /// its own: Tiffin app code mapped from the app store (`tiffin_code.rs`). `pid` may run and
+    /// read it, but not lend or send it on.
+    #[cfg(baremetal)]
+    pub fn foreign_rom(&self, phys: usize, pid: PID) -> bool {
+        !self.is_main_memory(phys as *mut u8) && self.extra_owner(phys).is_some_and(|owner| owner != pid)
+    }
+
     /// Allocate a single page to the given process. DOES NOT ZERO THE PAGE!!!
     /// This function CANNOT zero the page, as it hasn't been mapped yet.
     #[cfg(baremetal)]
