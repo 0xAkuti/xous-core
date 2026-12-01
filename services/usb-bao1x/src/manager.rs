@@ -282,6 +282,95 @@ fn parse_image(img: &[u8]) -> Option<(u32, Vec<(u32, u32)>, &[u8])> {
     Some((entry, sections, data))
 }
 
+/// The section table at the head of a runtime image of `len` bytes: (entry point, sections),
+/// checked as `parse_image` checks it.
+fn parse_head(head: &[u8], len: usize) -> Option<(u32, Vec<(u32, u32)>)> {
+    let word = |i: usize| head.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    if head.get(..4)? != b"TFNI" || len > MAX_IMAGE {
+        return None;
+    }
+    let (entry, n) = (word(4)?, word(8)? as usize);
+    if n == 0 || n > MAX_SECTIONS {
+        return None;
+    }
+    let sections: Vec<(u32, u32)> = (0..n).map(|k| Some((word(12 + 8 * k)?, word(16 + 8 * k)?))).collect::<Option<_>>()?;
+    if 12 + 8 * n + tiffin_manifest::data_len(sections.iter().copied()) != len {
+        return None;
+    }
+    let mut end = 0u32;
+    for &(virt, sf) in &sections {
+        let len = sf & 0x00ff_ffff;
+        if virt < end || virt < PAGE as u32 || virt.checked_add(len)? > MAX_VIRT {
+            return None;
+        }
+        end = virt + len;
+    }
+    Some((entry, sections))
+}
+
+/// A manifest an app may run with after boot: well formed, no system permissions.
+fn check_manifest(manifest: &[u8]) -> Result<tiffin_manifest::Manifest, u8> {
+    let m = tiffin_manifest::Manifest::parse(manifest).map_err(|_| ST_BAD_IMAGE)?;
+    if m.permissions & 0xFF00 != 0 {
+        log::warn!("manager: runtime apps can't have system permissions");
+        return Err(ST_REFUSED);
+    }
+    Ok(m)
+}
+
+/// Where an app's pages come from: `[lo, ram_from)` mapped from the store (stored apps),
+/// `[ram_from, hi)` copied into a RAM block, then a page with the trampoline at `hi`.
+struct Layout {
+    entry: u32,
+    lo: usize,
+    ram_from: usize,
+    hi: usize,
+    /// The RAM limit: what the manifest declares, less the pages mapped from the store.
+    limit: usize,
+}
+
+impl Layout {
+    fn new(entry: u32, sections: &[(u32, u32)], ram_from: Option<u32>, m: &tiffin_manifest::Manifest) -> Result<Layout, u8> {
+        let lo = sections[0].0 as usize & !(PAGE - 1);
+        let (lv, lsf) = *sections.last().unwrap();
+        let hi = (lv as usize + (lsf & 0x00ff_ffff) as usize + PAGE - 1) & !(PAGE - 1);
+        let ram_from = ram_from.map_or(lo, |r| r as usize).clamp(lo, hi);
+        let span = hi - lo + PAGE;
+        if span > MAX_SPAN {
+            return Err(ST_TOO_LARGE);
+        }
+        // the RAM the app may take: what its manifest declares (the kernel holds it to that),
+        // which covers the app as if loaded into RAM
+        let need = m.ram_bytes();
+        if need < span + 2 * PAGE {
+            log::warn!("manager: manifest declares {} k of RAM, less than the app's code", need / 1024);
+            return Err(ST_BAD_IMAGE);
+        }
+        Ok(Layout { entry, lo, ram_from, hi, limit: need - (ram_from - lo) })
+    }
+
+    /// Bytes mapped from the store.
+    fn mapped(&self) -> usize { self.ram_from - self.lo }
+
+    /// The range of image data offsets the RAM block copies, if any.
+    fn data_first(&self, sections: &[(u32, u32)]) -> Option<(usize, usize)> {
+        let (mut off, mut range): (usize, Option<(usize, usize)>) = (0, None);
+        for &(virt, sf) in sections {
+            let (virt, len) = (virt as usize, (sf & 0x00ff_ffff) as usize);
+            if sf & tiffin_manifest::SECTION_NOCOPY != 0 {
+                continue;
+            }
+            let from = virt.max(self.ram_from);
+            if from < virt + len {
+                let (a, b) = (off + (from - virt), off + len);
+                range = Some(range.map_or((a, b), |(x, y)| (x.min(a), y.max(b))));
+            }
+            off += len;
+        }
+        range
+    }
+}
+
 fn i_type(imm: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
     ((imm as u32 & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
 }
@@ -417,42 +506,110 @@ impl Router {
         if !up.complete() {
             return Err(ST_BAD_REQUEST);
         }
+        // just kept (`persist`): run it from the store, its code in place
+        if let Some((slot, len, m)) = self.stored().into_iter().find(|(_, _, m)| m[..] == *manifest) {
+            drop(up);
+            return self.start_stored(slot, len, &m);
+        }
         self.start_app(up, manifest)
     }
 
-    /// Starts an app from its runtime image: the uploaded one, or one from the app store. The
-    /// image's pages are given back before the app runs.
+    /// Starts an app loaded into RAM from its runtime image (an upload). The image's pages are
+    /// given back before the app runs.
     pub(crate) fn start_app(&mut self, image: Upload, manifest: &[u8]) -> Result<(u8, [u8; 32]), u8> {
         // apps that ended are cleaned up first: their PIDs may be handed out again here
         self.reap();
         let Some((entry, sections, data)) = parse_image(image.image()) else { return Err(ST_BAD_IMAGE) };
         let hash = tiffin_manifest::code_hash::<sha2::Sha512>(entry, sections.iter().copied(), data);
         // cheap checks first; the key service checks again, with the signature
-        let m = tiffin_manifest::Manifest::parse(manifest).map_err(|_| ST_BAD_IMAGE)?;
+        let m = check_manifest(manifest)?;
         if m.code_hash != hash {
             log::warn!("manager: manifest is for other code");
             return Err(ST_BAD_IMAGE);
         }
-        if m.permissions & 0xFF00 != 0 {
-            log::warn!("manager: runtime apps can't have system permissions");
-            return Err(ST_REFUSED);
-        }
+        let layout = Layout::new(entry, &sections, None, &m)?;
+        let (pid, cid) = self.create(&layout, &sections, |off, buf| buf.copy_from_slice(&data[off..off + buf.len()]), image.mem.len())?;
+        drop(image);
+        let identity = match self.keystore_register(pid, &hash, manifest) {
+            Ok(id) => id,
+            Err(why) => {
+                log::warn!("manager: key service refused PID {}: {:?}", pid, why);
+                kill(pid);
+                return Err(ST_REFUSED);
+            }
+        };
+        Ok(self.go(pid, cid, identity, &layout))
+    }
 
-        // one block from the first section's page to the last section's end, then a page
-        // with the trampoline
-        let lo = sections[0].0 as usize & !(PAGE - 1);
-        let (lv, lsf) = *sections.last().unwrap();
-        let hi = (lv as usize + (lsf & 0x00ff_ffff) as usize + PAGE - 1) & !(PAGE - 1);
-        let span = hi - lo + PAGE;
-        if span > MAX_SPAN {
-            return Err(ST_TOO_LARGE);
+    /// Starts the app stored in `slot` (`len`: its image's length): its read-only pages are mapped
+    /// from the store by the key service, which checks the stored image as for a load; only its
+    /// data, bss, heap and stack take RAM.
+    fn start_stored(&mut self, slot: u8, len: usize, manifest: &[u8; 240]) -> Result<(u8, [u8; 32]), u8> {
+        self.reap();
+        let m = check_manifest(manifest)?;
+        let head = self.read_stored(slot, 0, len.min(12 + 8 * MAX_SECTIONS)).ok_or(ST_BAD_IMAGE)?;
+        let (entry, sections) = parse_head(&head, len).ok_or(ST_BAD_IMAGE)?;
+        // stored where `store_pad` puts it (`persist_image`): only its offset in a page matters
+        let pad = tiffin_manifest::store_pad(sections[0].0, sections.len());
+        let (_, ram_from) = tiffin_manifest::stored_pages(sections.iter().copied(), pad);
+        let layout = Layout::new(entry, &sections, Some(ram_from), &m)?;
+        // the image data the RAM part needs
+        let first = layout.data_first(&sections);
+        let data = match first {
+            Some((from, to)) => self.read_stored(slot, 12 + 8 * sections.len() + from, to - from).ok_or(ST_BAD_IMAGE)?,
+            None => Vec::new(),
+        };
+        let base = first.map_or(0, |(from, _)| from);
+        let (pid, cid) = self.create(&layout, &sections, |off, buf| buf.copy_from_slice(&data[off - base..off - base + buf.len()]), 0)?;
+        let started = self.keystore_store(store_op::START, |pg| {
+            pg[8] = slot;
+            pg[9] = pid;
+            pg[12..16].copy_from_slice(&ram_from.to_le_bytes());
+        });
+        let identity = match started.as_ref().map(|pg| keystore_api::tiffin::Identity::read(&pg[16..])) {
+            Ok(Some(id)) if id.verified() => id.identity,
+            other => {
+                log::warn!("manager: key service didn't start stored app {} as PID {}: {:?}", slot, pid, other.err());
+                kill(pid);
+                self.keystore_unregister(pid);
+                return Err(ST_REFUSED);
+            }
+        };
+        log::info!("manager: stored app {} runs its first {} k from the store", slot, layout.mapped() / 1024);
+        Ok(self.go(pid, cid, identity, &layout))
+    }
+
+    /// Reads `n` bytes of stored app `slot` (its image, then its host part) from `off`.
+    fn read_stored(&mut self, slot: u8, off: usize, n: usize) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            let at = off + out.len();
+            let pg = self
+                .keystore_store(store_op::READ, |pg| {
+                    pg[8] = slot;
+                    pg[12..16].copy_from_slice(&(at as u32).to_le_bytes());
+                })
+                .ok()?;
+            let got = (u32::from_le_bytes(pg[16..20].try_into().unwrap()) as usize).min(STORE_CHUNK);
+            if got == 0 {
+                return None;
+            }
+            out.extend_from_slice(&pg[20..20 + got.min(n - out.len())]);
         }
-        // the RAM the app may take: what its manifest declares (the kernel holds it to that)
-        let need = m.ram_bytes();
-        if need < span + 2 * PAGE {
-            log::warn!("manager: manifest declares {} k of RAM, less than the app's code", need / 1024);
-            return Err(ST_BAD_IMAGE);
-        }
+        Some(out)
+    }
+
+    /// Checks that `layout` fits in RAM, fills its RAM block (`fill(data offset, buf)` copies
+    /// image data) and creates the process, waiting in the trampoline with its RAM limit set.
+    /// `held` is RAM the caller gives back before the app runs (an uploaded image).
+    fn create(
+        &mut self,
+        layout: &Layout,
+        sections: &[(u32, u32)],
+        fill: impl Fn(usize, &mut [u8]),
+        held: usize,
+    ) -> Result<(u8, xous::CID), u8> {
+        let block = layout.hi - layout.ram_from + PAGE;
         // what running apps may still take up to their limits
         let promised: usize = self
             .watch
@@ -460,42 +617,45 @@ impl Router {
             .iter()
             .map(|&(p, limit)| limit.saturating_sub(ram_used_by(p).unwrap_or(limit)))
             .sum();
-        // the block is filled while the image is still here; then the image's pages go back
         if let Some(free) = free_memory() {
-            if free < span + 8 * PAGE || free + image.mem.len() < need + promised + KERNEL_RESERVE {
+            if free < block + 8 * PAGE || free + held < layout.limit + promised + KERNEL_RESERVE {
                 log::warn!(
                     "manager: not enough RAM ({} k free, {} k needed, {} k promised to running apps)",
                     free / 1024,
-                    need / 1024,
+                    layout.limit / 1024,
                     promised / 1024
                 );
                 return Err(ST_NO_MEMORY);
             }
         }
-        let mut mem = xous::map_memory(None, None, span, xous::MemoryFlags::R | xous::MemoryFlags::W | xous::MemoryFlags::X)
+        let mut mem = xous::map_memory(None, None, block, xous::MemoryFlags::R | xous::MemoryFlags::W | xous::MemoryFlags::X)
             .map_err(|_| ST_NO_MEMORY)?;
         {
             let flat: &mut [u8] = unsafe { mem.as_slice_mut() };
             flat.fill(0);
             let mut off = 0;
-            for &(virt, sf) in &sections {
-                let len = (sf & 0x00ff_ffff) as usize;
+            for &(virt, sf) in sections {
+                let (virt, len) = (virt as usize, (sf & 0x00ff_ffff) as usize);
                 if sf & tiffin_manifest::SECTION_NOCOPY == 0 {
-                    let at = virt as usize - lo;
-                    flat[at..at + len].copy_from_slice(&data[off..off + len]);
+                    // the part of the section in the RAM block
+                    let from = virt.max(layout.ram_from);
+                    if from < virt + len {
+                        let at = from - layout.ram_from;
+                        fill(off + (from - virt), &mut flat[at..at + (virt + len - from)]);
+                    }
                     off += len;
                 }
             }
-            for (i, w) in trampoline(entry).iter().enumerate() {
-                flat[hi - lo + 4 * i..hi - lo + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+            let t = layout.hi - layout.ram_from;
+            for (i, w) in trampoline(layout.entry).iter().enumerate() {
+                flat[t + 4 * i..t + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
             }
         }
-        drop(image);
         let init = xous::ProcessInit {
             stack: unsafe { xous::MemoryRange::new(0x8000_0000 - 131072, 131072).unwrap() },
             text: mem,
-            text_destination: xous::MemoryAddress::new(lo).unwrap(),
-            start: xous::MemoryAddress::new(hi).unwrap(),
+            text_destination: xous::MemoryAddress::new(layout.ram_from).unwrap(),
+            start: xous::MemoryAddress::new(layout.hi).unwrap(),
         };
         let (pid, cid) = match xous::rsyscall(xous::SysCall::CreateProcess(init)) {
             Ok(xous::Result::NewProcess(s)) => {
@@ -509,30 +669,27 @@ impl Router {
                 return Err(ST_NO_MEMORY);
             }
         };
-        // the process waits in the trampoline: give it its limit and its identity before it runs
-        if !set_ram_limit(pid, need) {
+        // the process waits in the trampoline: its limit is set before it runs
+        if !set_ram_limit(pid, layout.limit) {
             log::warn!("manager: the kernel refused a RAM limit for PID {}", pid);
             kill(pid);
             return Err(ST_NO_MEMORY);
         }
-        let identity = match self.keystore_register(pid, &hash, manifest) {
-            Ok(id) => id,
-            Err(why) => {
-                log::warn!("manager: key service refused PID {}: {:?}", pid, why);
-                kill(pid);
-                return Err(ST_REFUSED);
-            }
-        };
+        Ok((pid, cid))
+    }
+
+    /// The identity is registered: lets the process run its own code.
+    fn go(&mut self, pid: u8, cid: xous::CID, identity: [u8; 32], layout: &Layout) -> (u8, [u8; 32]) {
         if xous::send_message(cid, xous::Message::new_scalar(0, 0, 0, 0, 0)).is_err() {
             log::warn!("manager: PID {} didn't take the start message", pid);
         }
         unsafe { xous::disconnect(cid).ok() };
         self.reload_apps();
-        self.watch.limits.push((pid, need));
+        self.watch.limits.push((pid, layout.limit));
         // running again: no longer listed as stopped
         self.watch.stopped.retain(|s| s.identity != identity);
-        log::info!("manager: loaded PID {} (RAM limit {} k)", pid, need / 1024);
-        Ok((pid, identity))
+        log::info!("manager: loaded PID {} (RAM limit {} k)", pid, layout.limit / 1024);
+        (pid, identity)
     }
 
     fn unload(&mut self, pid: u8) -> u8 {
@@ -573,6 +730,9 @@ impl Router {
 
     /// Stores `bytes` (the image, its first `image_len` bytes, then the host part).
     fn persist_image(&mut self, bytes: &[u8], image_len: usize, sig: &[u8], manifest: &[u8]) -> Vec<u8> {
+        // where the image starts in its page, so that its read-only pages can run in place
+        let Some((_, sections, _)) = parse_image(&bytes[..image_len]) else { return status(ST_BAD_IMAGE) };
+        let pad = tiffin_manifest::store_pad(sections[0].0, sections.len());
         let hash: [u8; 64] = {
             use sha2::Digest;
             let mut h = sha2::Sha512::new();
@@ -586,6 +746,7 @@ impl Router {
             pg[252..256].copy_from_slice(&((bytes.len() - image_len) as u32).to_le_bytes());
             pg[256..320].copy_from_slice(&hash);
             pg[320..384].copy_from_slice(sig);
+            pg[384..388].copy_from_slice(&(pad as u32).to_le_bytes());
         });
         if let Err(r) = begun {
             return store_status(r);
@@ -611,7 +772,7 @@ impl Router {
         let Ok(pg) = self.keystore_store(store_op::LIST, |_| {}) else { return Vec::new() };
         let n = u32::from_le_bytes(pg[8..12].try_into().unwrap()) as usize;
         let word = |e: &[u8], at: usize| u32::from_le_bytes(e[at..at + 4].try_into().unwrap()) as usize;
-        (0..n.min(8))
+        (0..n.min(keystore_api::tiffin::MAX_STORED_APPS))
             .filter_map(|i| {
                 let e = &pg[12 + i * STORE_LIST_ENTRY..12 + (i + 1) * STORE_LIST_ENTRY];
                 (e[0] == 1).then(|| (i as u8, word(e, 4), word(e, 8), e[12..252].try_into().unwrap()))
@@ -650,43 +811,9 @@ impl Router {
     /// At boot: starts every app in the store, through the same checks as `tiffin load`.
     pub fn boot_store(&mut self) {
         for (slot, len, manifest) in self.stored() {
-            self.start_stored(slot, len, &manifest);
-        }
-    }
-
-    /// Starts the app stored in `slot`. True if it runs.
-    fn start_stored(&mut self, slot: u8, len: usize, manifest: &[u8; 240]) -> bool {
-        let Some(mut image) = Upload::new(len, len) else {
-            log::warn!("manager: no memory for stored app in slot {}", slot);
-            return false;
-        };
-        while !image.complete() {
-            let off = image.len;
-            let read = self.keystore_store(store_op::READ, |pg| {
-                pg[8] = slot;
-                pg[12..16].copy_from_slice(&(off as u32).to_le_bytes());
-            });
-            let ok = match read {
-                Ok(pg) => {
-                    // a read runs on into the host part kept after the image: stop at the image's end
-                    let n = u32::from_le_bytes(pg[16..20].try_into().unwrap()) as usize;
-                    n != 0 && n <= STORE_CHUNK && image.put(off, &pg[20..20 + n.min(len - off)])
-                }
-                Err(_) => false,
-            };
-            if !ok {
-                log::warn!("manager: can't read stored app in slot {}", slot);
-                return false;
-            }
-        }
-        match self.start_app(image, manifest) {
-            Ok((pid, _)) => {
-                log::info!("manager: started stored app from slot {} as PID {}", slot, pid);
-                true
-            }
-            Err(e) => {
-                log::warn!("manager: stored app in slot {} didn't start (status {})", slot, e);
-                false
+            match self.start_stored(slot, len, &manifest) {
+                Ok((pid, _)) => log::info!("manager: started stored app {} as PID {}", slot, pid),
+                Err(e) => log::warn!("manager: stored app {} didn't start (status {})", slot, e),
             }
         }
     }
@@ -708,7 +835,7 @@ impl Router {
                 tiffin_manifest::Manifest::parse(m).map_or(false, |m| m.identity::<sha2::Sha512>() == identity)
             });
             let started = match found {
-                Some((slot, len, manifest)) => self.start_stored(slot, len, &manifest),
+                Some((slot, len, manifest)) => self.start_stored(slot, len, &manifest).is_ok(),
                 None => false,
             };
             if !started {
