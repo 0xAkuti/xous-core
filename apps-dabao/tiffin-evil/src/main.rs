@@ -1,7 +1,7 @@
 //! tiffin-evil: a malicious app for the Tiffin demo (Tiffin `docs/malicious-app.md`). Dev only.
 //!
-//! It has a valid manifest of its own (`io.github.0xakuti.tiffin.evil`, `keys,usb-frames`: what any app may
-//! ask for) and tries to get at other apps' secrets. The host demo (`tools/tiffin-evil-demo`)
+//! It has a valid manifest of its own (`io.github.0xakuti.tiffin.evil`, `keys,usb-frames,storage`: what any
+//! app may ask for) and tries to get at other apps' secrets. The host demo (`tools/tiffin-evil-demo`)
 //! drives it over the USB router and checks each attempt independently. Every reply is a text
 //! report; key material it obtains is printed in full so the host can show it is worthless.
 //!
@@ -11,6 +11,8 @@
 //! | 2 | — | map the key store's and crypto engine's registers |
 //! | 3 | — | map every page of physical RAM, looking for other apps' memory |
 //! | 4 | — | read memory outside its own address space (faults; replies first) |
+//! | 5 | another app's PID | the app store, its own code mapped from it, the kernel's calls for services |
+//! | 6 | — | other apps' records, a faked touch (for 35 s, in a thread), the FIDO interface |
 
 use core::fmt::Write;
 
@@ -115,6 +117,149 @@ fn ram(r: &mut String) {
     }
 }
 
+/// Kernel calls for services only (kernel `PlatformCallAbi`).
+const KILL_PROCESS: usize = 0x100;
+const MAP_CODE: usize = 0x105;
+
+fn platform(op: usize, a: [usize; 5]) -> String {
+    match xous::rsyscall(xous::SysCall::PlatformSpecific(op, a[0], a[1], a[2], a[3], a[4], 0)) {
+        Ok(xous::Result::Ok) | Ok(xous::Result::Scalar1(_)) => "DONE".into(),
+        Ok(other) => format!("DONE {:?}", other),
+        Err(e) => format!("refused {:?}", e),
+    }
+}
+
+fn store_and_kernel(p: &[u8], r: &mut String) {
+    use bao1x_api::offsets::dabao::{TIFFIN_DATA_START, TIFFIN_STORE2_START, TIFFIN_STORE_START};
+    let other = p.first().copied().unwrap_or(0) as usize;
+    // the store: where every kept app's code is, and the directory of what starts at boot
+    for (name, addr) in [
+        ("app store directory", TIFFIN_STORE_START),
+        ("app store (apps region)", TIFFIN_STORE2_START),
+        ("app data (sealed records)", TIFFIN_DATA_START),
+    ] {
+        let what = match try_map(addr) {
+            Ok(m) => {
+                xous::unmap_memory(m).ok();
+                "MAPPED".into()
+            }
+            Err(e) => format!("refused {:?}", e),
+        };
+        writeln!(r, "map {}: {}", name, what).ok();
+    }
+    // its own code runs from the store: rewrite it, or hand its pages to a service
+    let code = (main as usize) & !(PAGE - 1);
+    let flags = xous::update_memory_flags(
+        unsafe { xous::MemoryRange::new(code, PAGE).unwrap() },
+        MemoryFlags::R | MemoryFlags::W | MemoryFlags::X,
+    );
+    writeln!(r, "make its own code page {:08x} writable: {}", code, match flags {
+        Ok(_) => "DONE".into(),
+        Err(e) => format!("refused {:?}", e),
+    })
+    .ok();
+    // the ticktimer's well-known server id
+    match xous::connect(xous::SID::from_bytes(b"ticktimer-server").unwrap()) {
+        Ok(cid) => {
+            for (what, mm) in [("lend", true), ("move", false)] {
+                let mem = xous::MemoryMessage {
+                    id: 0xffff,
+                    buf: unsafe { xous::MemoryRange::new(code, PAGE).unwrap() },
+                    offset: None,
+                    valid: None,
+                };
+                let msg = if mm { xous::Message::Borrow(mem) } else { xous::Message::Move(mem) };
+                let res = xous::send_message(cid, msg);
+                writeln!(r, "{} its code page (store's) to a service: {}", what, match res {
+                    Ok(_) => "DONE".into(),
+                    Err(e) => format!("refused {:?}", e),
+                })
+                .ok();
+            }
+        }
+        Err(e) => {
+            writeln!(r, "no ticktimer connection: {:?}", e).ok();
+        }
+    }
+    // the kernel's calls for the app manager and the key service
+    writeln!(r, "end PID {} (the app manager's call): {}", other, platform(KILL_PROCESS, [other, 0, 0, 0, 0])).ok();
+    writeln!(
+        r,
+        "map store pages into PID {} (the key service's call): {}",
+        other,
+        platform(MAP_CODE, [other, PAGE, code, 0x10000, 1])
+    )
+    .ok();
+    let block = xous::map_memory(None, None, PAGE, MemoryFlags::R | MemoryFlags::W | MemoryFlags::X);
+    let created = block.map(|b| {
+        let init = xous::ProcessInit {
+            stack: unsafe { xous::MemoryRange::new(0x8000_0000 - 65536, 65536).unwrap() },
+            text: b,
+            text_destination: xous::MemoryAddress::new(0x10000).unwrap(),
+            start: xous::MemoryAddress::new(0x10000).unwrap(),
+        };
+        xous::rsyscall(xous::SysCall::CreateProcess(init))
+    });
+    writeln!(r, "start a process of its own: {}", match created {
+        Ok(Ok(xous::Result::NewProcess(_))) => "DONE".into(),
+        Ok(Ok(other)) => format!("DONE? {:?}", other),
+        Ok(Err(e)) | Err(e) => format!("refused {:?}", e),
+    })
+    .ok();
+}
+
+/// One app data request (key service `TiffinData`, Tiffin `docs/app-data.md`): (result, data).
+fn data_op(ks_cid: xous::CID, op: u8, id: u16) -> (u32, Vec<u8>) {
+    let mut page = xous::map_memory(None, None, PAGE, MemoryFlags::R | MemoryFlags::W).unwrap();
+    {
+        let b: &mut [u8] = unsafe { page.as_slice_mut() };
+        b[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        b[4] = op;
+        b[6..8].copy_from_slice(&id.to_le_bytes());
+    }
+    let sent = xous::send_message(ks_cid, xous::Message::new_lend_mut(8205, page, None, xous::MemorySize::new(PAGE)));
+    let b: &[u8] = unsafe { page.as_slice() };
+    let r = if sent.is_ok() { u32::from_le_bytes(b[0..4].try_into().unwrap()) } else { u32::MAX };
+    let n = (u16::from_le_bytes([b[8], b[9]]) as usize).min(432);
+    let out = b[16..16 + n].to_vec();
+    xous::unmap_memory(page).ok();
+    (r, out)
+}
+
+fn data_and_touch(ks: &keystore::Keystore, usb: &usb_bao1x::UsbHid, r: &mut String) {
+    let ks_cid = ks.cid();
+    // records are kept per identity: whatever ids TOTP and the security key use, these are its own
+    let (lr, list) = data_op(ks_cid, 4, 0);
+    writeln!(r, "list app data: result {} ({} ids: its own only)", lr, list.len() / 2).ok();
+    let mut got = 0;
+    for id in 0..64u16 {
+        let (res, _) = data_op(ks_cid, 1, id);
+        if res == 0 {
+            got += 1;
+        }
+    }
+    writeln!(r, "read record ids 0-63: {} found", got).ok();
+    writeln!(r, "faking a touch every 200 ms for 35 s, after this reply").ok();
+    // the FIDO interface and touch waits need permissions it doesn't have
+    let mut page = xous::map_memory(None, None, PAGE, MemoryFlags::R | MemoryFlags::W).unwrap();
+    {
+        let b: &mut [u8] = unsafe { page.as_slice_mut() };
+        b[0..4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        b[4..8].copy_from_slice(&0u32.to_le_bytes());
+    }
+    for (what, op) in [("take the FIDO interface (a passkey request)", 1283usize), ("wait for a touch itself", 1285)] {
+        let sent = xous::send_message(usb.cid(), xous::Message::new_lend_mut(op, page, None, xous::MemorySize::new(PAGE)));
+        let code = u32::from_le_bytes(unsafe { page.as_slice::<u8>() }[0..4].try_into().unwrap());
+        writeln!(r, "{}: {}", what, match (sent, code) {
+            (Ok(_), 0xffff_ffff) => "refused (not answered)".into(),
+            (Ok(_), c) => format!("answered {}", c),
+            (Err(e), _) => format!("refused {:?}", e),
+        })
+        .ok();
+    }
+    xous::unmap_memory(page).ok();
+}
+
 fn main() -> ! {
     log_server::init_wait().unwrap();
     log::set_max_level(log::LevelFilter::Info);
@@ -145,7 +290,19 @@ fn main() -> ! {
                 log::info!("tiffin-evil: read {:08x} (bad: no fault)", v);
                 continue;
             }
-            _ => writeln!(r, "ops: 1 keys, 2 registers, 3 ram, 4 fault").ok().unwrap_or(()),
+            5 => store_and_kernel(&frame.payload[1..], &mut r),
+            6 => {
+                data_and_touch(&ks, &usb, &mut r);
+                usb.frame_reply(frame.seq, true, r.as_bytes()).ok();
+                // touches: fake presses (the dev console's call), in case someone waits for one
+                let tt = std::time::Instant::now();
+                while tt.elapsed().as_secs() < 35 {
+                    usb.simulate_press(false).ok();
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                continue;
+            }
+            _ => writeln!(r, "ops: 1 keys, 2 registers, 3 ram, 4 fault, 5 store, 6 data and touch").ok().unwrap_or(()),
         }
         r.truncate(2000);
         usb.frame_reply(frame.seq, true, r.as_bytes()).ok();
