@@ -35,17 +35,42 @@ pub const TIFFIN_REPORT_DESCRIPTOR: &[u8] = &[
     0xC0,             // End Collection
 ];
 
+/// Vendor usage page 0xFFA0, usage 1: the Ledger-compatible APDU interface (`ledger-compat`
+/// builds). The same 64-byte reports; the app does Ledger's HID framing (channel, tag 0x05,
+/// sequence) itself.
+#[rustfmt::skip]
+pub const LEDGER_REPORT_DESCRIPTOR: &[u8] = &[
+    0x06, 0xA0, 0xFF, // Usage Page (Vendor 0xFFA0)
+    0x09, 0x01,       // Usage (1)
+    0xA1, 0x01,       // Collection (Application)
+    0x09, 0x03,       //   Usage (Data In)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x26, 0xFF, 0x00, //   Logical Maximum (255)
+    0x75, 0x08,       //   Report Size (8)
+    0x95, 0x40,       //   Report Count (64)
+    0x81, 0x08,       //   Input (Data, Array, Absolute, Wrap)
+    0x09, 0x04,       //   Usage (Data Out)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x26, 0xFF, 0x00, //   Logical Maximum (255)
+    0x75, 0x08,       //   Report Size (8)
+    0x95, 0x40,       //   Report Count (64)
+    0x91, 0x08,       //   Output (Data, Array, Absolute, Wrap)
+    0xC0,             // End Collection
+];
+
 /// Reports the interface lets the controller hold at once. The driver's IN buffer is a ring of
 /// eight 64-byte slots with no overflow check (`bao1x-hal` `get_app_buf_ptr`), so more than
 /// eight unsent reports would overwrite each other; four leaves room for a missed completion.
 const MAX_IN_FLIGHT: usize = 4;
 
-/// The Tiffin frames interface: a vendor HID class written directly on `usb-device`, so it sees
-/// its IN completions (`endpoint_in_complete`) and paces reports by them. The xous-usb-hid
-/// classes don't expose completions.
+/// A raw vendor HID interface (the Tiffin frames interface, and the Ledger-compatible one):
+/// written directly on `usb-device`, so it sees its IN completions (`endpoint_in_complete`) and
+/// paces reports by them. The xous-usb-hid classes don't expose completions.
 pub struct RawTiffin<'a, B: UsbBus> {
     iface: InterfaceNumber,
     name: StringIndex,
+    label: &'static str,
+    descriptor: &'static [u8],
     ep_in: EndpointIn<'a, B>,
     ep_out: EndpointOut<'a, B>,
     in_flight: usize,
@@ -62,11 +87,17 @@ const SET_IDLE: u8 = 0x0A;
 const SET_PROTOCOL: u8 = 0x0B;
 
 impl<'a, B: UsbBus> RawTiffin<'a, B> {
-    /// Allocate before the other classes to get interface 0 (bridge/99-dabao.rules).
-    pub fn new(alloc: &'a UsbBusAllocator<B>) -> Self {
+    /// The Tiffin frames interface. Allocate before the other classes to get interface 0
+    /// (bridge/99-dabao.rules; in `ledger-compat` builds the Ledger interface comes first).
+    pub fn new(alloc: &'a UsbBusAllocator<B>) -> Self { Self::with(alloc, TIFFIN_REPORT_DESCRIPTOR, "Tiffin frames") }
+
+    /// Another raw HID interface with 64-byte reports.
+    pub fn with(alloc: &'a UsbBusAllocator<B>, descriptor: &'static [u8], label: &'static str) -> Self {
         RawTiffin {
             iface: alloc.interface(),
             name: alloc.string(),
+            label,
+            descriptor,
             ep_in: alloc.interrupt(REPORT_LEN as u16, 1),
             ep_out: alloc.interrupt(REPORT_LEN as u16, 1),
             in_flight: 0,
@@ -88,7 +119,7 @@ impl<'a, B: UsbBus> RawTiffin<'a, B> {
     }
 
     fn hid_descriptor(&self) -> [u8; 7] {
-        let n = TIFFIN_REPORT_DESCRIPTOR.len() as u16;
+        let n = self.descriptor.len() as u16;
         // bcdHID 1.11, no country, one report descriptor
         [0x11, 0x01, 0x00, 0x01, DESC_REPORT, n as u8, (n >> 8) as u8]
     }
@@ -107,7 +138,7 @@ impl<B: UsbBus> UsbClass<B> for RawTiffin<'_, B> {
     }
 
     fn get_string(&self, index: StringIndex, _lang_id: u16) -> Option<&str> {
-        (index == self.name).then_some("Tiffin frames")
+        (index == self.name).then_some(self.label)
     }
 
     fn reset(&mut self) { self.in_flight = 0; }
@@ -120,7 +151,7 @@ impl<B: UsbBus> UsbClass<B> for RawTiffin<'_, B> {
         match req.request_type {
             control::RequestType::Standard if req.request == control::Request::GET_DESCRIPTOR => {
                 match (req.value >> 8) as u8 {
-                    DESC_REPORT => xfer.accept_with_static(TIFFIN_REPORT_DESCRIPTOR).ok(),
+                    DESC_REPORT => xfer.accept_with_static(self.descriptor).ok(),
                     DESC_HID => xfer.accept_with(&self.hid_descriptor()).ok(),
                     _ => None,
                 };

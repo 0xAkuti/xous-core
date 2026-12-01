@@ -379,6 +379,7 @@ pub(crate) fn main_hw() -> ! {
         let needed = match opcode {
             Opcode::FrameListen | Opcode::FrameReply => tiffin_manifest::perm::USB_FRAMES,
             Opcode::FidoRecv | Opcode::FidoSend => tiffin_manifest::perm::FIDO,
+            Opcode::LedgerRecv | Opcode::LedgerSend => tiffin_manifest::perm::LEDGER_HID,
             Opcode::PresenceWait => tiffin_manifest::perm::USER_PRESENCE,
             _ => tiffin_manifest::perm::HOST_CONSOLE,
         };
@@ -590,7 +591,7 @@ pub(crate) fn main_hw() -> ! {
                     continue;
                 }
                 router.fido.recv(&mut msg_opt, tt.elapsed_ms());
-                set_ticking(router.fido.active());
+                set_ticking(router.ticking());
             }
             #[cfg(feature = "board-dabao")]
             Opcode::FidoSend => {
@@ -618,11 +619,49 @@ pub(crate) fn main_hw() -> ! {
                 cu.irq_serviced.store(false, Ordering::SeqCst);
                 fido::page::write(p, fido::page::OK, None);
             }
+            // Ledger-compatible interface (`ledger-compat`). The gate above checked `ledger-hid`.
+            #[cfg(feature = "board-dabao")]
+            Opcode::LedgerRecv => {
+                let pid = msg.sender.pid().map_or(0, |p| p.get());
+                if !cfg!(feature = "ledger-compat") || !router.ledger_claim(pid) {
+                    if let Some(p) = fido::msg_page(msg) {
+                        fido::page::write(p, fido::page::DENIED, None);
+                    }
+                    continue;
+                }
+                router.ledger.recv(&mut msg_opt, tt.elapsed_ms());
+                set_ticking(router.ticking());
+            }
+            #[cfg(feature = "board-dabao")]
+            Opcode::LedgerSend => {
+                let pid = msg.sender.pid().map_or(0, |p| p.get());
+                let claimed = cfg!(feature = "ledger-compat") && router.ledger_claim(pid);
+                let Some(p) = fido::msg_page(msg) else { continue };
+                if !claimed {
+                    fido::page::write(p, fido::page::DENIED, None);
+                    continue;
+                }
+                if cu.device.state() != usb_device::device::UsbDeviceState::Configured {
+                    fido::page::write(p, fido::page::HANGUP, None);
+                    continue;
+                }
+                #[cfg(feature = "ledger-compat")]
+                {
+                    let sent = cu.ledger_send(&[fido::page::data(p)]);
+                    fido::page::write(p, if sent { fido::page::OK } else { fido::page::BUSY }, None);
+                }
+            }
+            #[cfg(feature = "ledger-compat")]
+            Opcode::IrqLedgerRx => {
+                while let Some(r) = cu.ledger_take() {
+                    router.ledger.incoming(r);
+                }
+            }
             #[cfg(feature = "board-dabao")]
             Opcode::PresenceWait => {
                 let pid = msg.sender.pid().map_or(0, |p| p.get());
                 router.presence_wait(&mut msg_opt, pid, tt.elapsed_ms());
-                set_ticking(router.fido.active());
+                set_ticking(router.ticking());
             }
             #[cfg(feature = "board-dabao")]
             Opcode::PresenceSimulate => {
@@ -637,7 +676,7 @@ pub(crate) fn main_hw() -> ! {
                 if let Some(reply) = router.touch_answered() {
                     send_frame(&mut cu, &reply);
                 }
-                set_ticking(router.fido.active());
+                set_ticking(router.ticking());
             }
             #[cfg(feature = "board-dabao")]
             Opcode::FidoTick => {
@@ -649,10 +688,11 @@ pub(crate) fn main_hw() -> ! {
                     || touch_pad.sample(now),
                     resets,
                 );
+                router.ledger.expire(now);
                 if let Some(reply) = router.touch_answered() {
                     send_frame(&mut cu, &reply);
                 }
-                set_ticking(router.fido.active());
+                set_ticking(router.ticking());
             }
             Opcode::SendKeyCode => {
                 if let Some(scalar) = msg.body.scalar_message_mut() {
@@ -1042,7 +1082,7 @@ pub(crate) fn main_hw() -> ! {
                 for reply in router.take_ended_replies() {
                     send_frame(&mut cu, &reply);
                 }
-                set_ticking(router.fido.active());
+                set_ticking(router.ticking());
             }
             #[cfg(feature = "board-dabao")]
             Opcode::StoreBoot => {

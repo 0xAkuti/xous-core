@@ -61,6 +61,9 @@ usbd-serial = { git = "https://github.com/betrusted-io/usbd-serial.git", branch 
 
 [features]
 bao1x = []
+# dabao: Ledger's USB ids and a Ledger-compatible APDU HID interface (usage page 0xFFA0) as
+# interface 0, for the Tiffin `eth` app (Tiffin docs/eth.md). Needs a fifth endpoint pair.
+ledger-compat = ["board-dabao", "bao1x-hal/usb-extra-endpoints"]
 board-baosec = [
     "utralib/bao1x",
     "utralib/std",

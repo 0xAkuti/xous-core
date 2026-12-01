@@ -53,6 +53,8 @@ pub struct Router {
     pub(crate) upload: Option<crate::manager::Upload>,
     /// FIDO HID interface and user presence for apps (fido.rs).
     pub(crate) fido: crate::fido::FidoPort,
+    /// The Ledger-compatible HID interface (`ledger-compat` builds) for the app holding it.
+    pub(crate) ledger: crate::fido::HidPort,
     /// A manager request waiting for a touch (device setup or reset): (seq, payload).
     touch_op: Option<(u32, Vec<u8>)>,
     /// RAM limits of running apps, and apps that ended (manager.rs).
@@ -79,6 +81,7 @@ impl Router {
             outstanding: Vec::new(),
             upload: None,
             fido: crate::fido::FidoPort::new(),
+            ledger: crate::fido::HidPort::new(),
             touch_op: None,
             watch: Default::default(),
             ended_replies: Vec::new(),
@@ -94,6 +97,20 @@ impl Router {
         };
         self.fido.claim(pid, has_fido)
     }
+
+    /// Whether `pid` holds the Ledger-compatible interface (`ledger-compat`), as `fido_claim`.
+    pub(crate) fn ledger_claim(&mut self, pid: u8) -> bool {
+        let apps = self.load_apps().map(|a| a.to_vec()).unwrap_or_default();
+        let may = |p: u8| {
+            apps.iter()
+                .any(|(q, id, _)| *q == p && id.verified() && id.permissions & tiffin_manifest::perm::LEDGER_HID != 0)
+        };
+        // only a verified app with the permission takes it (the gate checked the sender's)
+        may(pid) && self.ledger.claim(pid, may)
+    }
+
+    /// Whether the presence/receive ticker must run.
+    pub(crate) fn ticking(&self) -> bool { self.fido.active() || self.ledger.active() }
 
     /// `PresenceWait` from `pid`: a window is keyed by its PID and verified identity.
     pub(crate) fn presence_wait(&mut self, msg_opt: &mut Option<xous::MessageEnvelope>, pid: u8, now: u64) {
@@ -164,6 +181,7 @@ impl Router {
         self.ended_replies.extend(ended);
         self.outstanding.retain(|(_, p)| *p != pid);
         self.fido.forget(pid);
+        self.ledger.forget(pid);
     }
 
     /// Replies for requests to apps that ended or were unloaded (`forget`), to send to the host.

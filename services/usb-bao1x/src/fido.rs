@@ -73,41 +73,24 @@ pub fn msg_page(env: &mut xous::MessageEnvelope) -> Option<&mut [u8]> {
     if p.len() >= page::LEN { Some(p) } else { None }
 }
 
-pub struct FidoPort {
+/// A HID interface one app holds (the FIDO interface; in `ledger-compat` builds also the Ledger
+/// interface): 64-byte reports queued for it and its waiting receive.
+pub struct HidPort {
     holder: Option<u8>,
     /// The holder's receive, with its deadline in ms (`u64::MAX`: none).
     rx_wait: Option<(xous::MessageEnvelope, u64)>,
     rx_queue: VecDeque<[u8; 64]>,
-    presence: Presence,
-    /// The app waiting for a touch, and its PID and identity.
-    presence_wait: Option<(xous::MessageEnvelope, crate::presence::Owner)>,
-    /// usb-bao1x itself waits for a touch (an app manager request, `manager.rs`), and its answer.
-    self_wait: bool,
-    self_answer: Option<Answer>,
 }
 
-/// The waiter id usb-bao1x uses for its own waits (no app has PID 0).
-const SELF_PID: u8 = 0;
+impl HidPort {
+    pub fn new() -> Self { HidPort { holder: None, rx_wait: None, rx_queue: VecDeque::new() } }
 
-impl FidoPort {
-    pub fn new() -> Self {
-        FidoPort {
-            holder: None,
-            rx_wait: None,
-            rx_queue: VecDeque::new(),
-            presence: Presence::new(),
-            presence_wait: None,
-            self_wait: false,
-            self_answer: None,
-        }
-    }
-
-    /// Whether `pid` holds the FIDO interface, taking it if it is free. `has_fido(p)`: `p` is
-    /// still a verified app with `fido`.
-    pub fn claim(&mut self, pid: u8, has_fido: impl Fn(u8) -> bool) -> bool {
+    /// Whether `pid` holds the interface, taking it if it is free. `may_hold(p)`: `p` is still a
+    /// verified app with the interface's permission.
+    pub fn claim(&mut self, pid: u8, may_hold: impl Fn(u8) -> bool) -> bool {
         match self.holder {
             Some(h) if h == pid => true,
-            Some(h) if has_fido(h) => false,
+            Some(h) if may_hold(h) => false,
             _ => {
                 if let Some((env, _)) = self.rx_wait.take() {
                     // its sender is gone: returning the page would fail, so leak it
@@ -120,7 +103,7 @@ impl FidoPort {
         }
     }
 
-    /// `FidoRecv` from the holder: answered now from the queue (or as a timeout), else kept.
+    /// A receive from the holder: answered now from the queue (or as a timeout), else kept.
     pub fn recv(&mut self, msg_opt: &mut Option<xous::MessageEnvelope>, now: u64) {
         let Some(env) = msg_opt.as_mut() else { return };
         let Some(p) = msg_page(env) else { return };
@@ -151,6 +134,63 @@ impl FidoPort {
         }
         self.rx_queue.push_back(report);
     }
+
+    /// Answers a receive whose time is up.
+    pub fn expire(&mut self, now: u64) {
+        if self.rx_wait.as_ref().map_or(false, |(_, d)| now >= *d) {
+            let (env, _) = self.rx_wait.take().unwrap();
+            answer(env, page::TIMEOUT, None);
+        }
+    }
+
+    /// Whether a receive waits with a deadline (ticks needed).
+    pub fn active(&self) -> bool { self.rx_wait.as_ref().map_or(false, |(_, d)| *d != u64::MAX) }
+
+    /// `pid` is being unloaded: hand back what it waits in and free the interface.
+    pub fn forget(&mut self, pid: u8) {
+        if self.holder == Some(pid) {
+            self.holder = None;
+            if let Some((env, _)) = self.rx_wait.take() {
+                answer(env, page::DENIED, None);
+            }
+            self.rx_queue.clear();
+        }
+    }
+}
+
+pub struct FidoPort {
+    port: HidPort,
+    presence: Presence,
+    /// The app waiting for a touch, and its PID and identity.
+    presence_wait: Option<(xous::MessageEnvelope, crate::presence::Owner)>,
+    /// usb-bao1x itself waits for a touch (an app manager request, `manager.rs`), and its answer.
+    self_wait: bool,
+    self_answer: Option<Answer>,
+}
+
+/// The waiter id usb-bao1x uses for its own waits (no app has PID 0).
+const SELF_PID: u8 = 0;
+
+impl FidoPort {
+    pub fn new() -> Self {
+        FidoPort {
+            port: HidPort::new(),
+            presence: Presence::new(),
+            presence_wait: None,
+            self_wait: false,
+            self_answer: None,
+        }
+    }
+
+    /// Whether `pid` holds the FIDO interface, taking it if it is free. `has_fido(p)`: `p` is
+    /// still a verified app with `fido`.
+    pub fn claim(&mut self, pid: u8, has_fido: impl Fn(u8) -> bool) -> bool { self.port.claim(pid, has_fido) }
+
+    /// `FidoRecv` from the holder: answered now from the queue (or as a timeout), else kept.
+    pub fn recv(&mut self, msg_opt: &mut Option<xous::MessageEnvelope>, now: u64) { self.port.recv(msg_opt, now) }
+
+    /// A report from the host.
+    pub fn incoming(&mut self, report: [u8; 64]) { self.port.incoming(report) }
 
     /// `PresenceWait` from `pid`, whose identity is `identity` (None: not a verified app; no
     /// window covers its waits).
@@ -236,10 +276,7 @@ impl FidoPort {
         touch: impl FnOnce() -> crate::touch::Sample,
         resets: u32,
     ) {
-        if self.rx_wait.as_ref().map_or(false, |(_, d)| now >= *d) {
-            let (env, _) = self.rx_wait.take().unwrap();
-            answer(env, page::TIMEOUT, None);
-        }
+        self.port.expire(now);
         if self.presence.active() {
             let t = touch();
             if t.restarted {
@@ -253,18 +290,12 @@ impl FidoPort {
 
     /// Whether ticks are needed.
     pub fn active(&self) -> bool {
-        self.rx_wait.as_ref().map_or(false, |(_, d)| *d != u64::MAX) || self.presence.active()
+        self.port.active() || self.presence.active()
     }
 
     /// `pid` is being unloaded: hand back what it waits in and free the interface.
     pub fn forget(&mut self, pid: u8) {
-        if self.holder == Some(pid) {
-            self.holder = None;
-            if let Some((env, _)) = self.rx_wait.take() {
-                answer(env, page::DENIED, None);
-            }
-            self.rx_queue.clear();
-        }
+        self.port.forget(pid);
         if self.presence.forget(pid) {
             if let Some((env, _)) = self.presence_wait.take() {
                 answer(env, page::DENIED, None);
