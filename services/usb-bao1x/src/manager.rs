@@ -668,8 +668,9 @@ impl Router {
             });
             let ok = match read {
                 Ok(pg) => {
+                    // a read runs on into the host part kept after the image: stop at the image's end
                     let n = u32::from_le_bytes(pg[16..20].try_into().unwrap()) as usize;
-                    n != 0 && n <= STORE_CHUNK && image.put(off, &pg[20..20 + n])
+                    n != 0 && n <= STORE_CHUNK && image.put(off, &pg[20..20 + n.min(len - off)])
                 }
                 Err(_) => false,
             };
