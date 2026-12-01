@@ -1611,6 +1611,20 @@ impl Builder {
             .args(&git_describe_args)
             .status()?;
 
+        // dabao: the top of the apps region is the Tiffin app store's
+        if self.board == "board-dabao" {
+            let len = std::fs::metadata(&app_img_path)?.len() as usize;
+            let room = bao1x_api::offsets::dabao::APP_IMAGE_MAX;
+            if len > room {
+                return Err(format!(
+                    "firmware apps image is {len} bytes, but only {room} fit below the Tiffin app store: \
+                     build fewer firmware apps (install the rest with tiffin install)"
+                )
+                .into());
+            }
+            println!("Apps image {len} bytes; {} left below the Tiffin app store", room - len);
+        }
+
         Ok(project_root().join(output_file))
     }
 

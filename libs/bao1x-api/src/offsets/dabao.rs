@@ -33,9 +33,19 @@ pub const APP_RRAM_LEN: usize = 0xD_A000 + crate::signatures::SIGBLOCK_LEN;
 pub const TIFFIN_STORE_LEN: usize = 0xB_D000;
 pub const TIFFIN_STORE_START: usize = (APP_RRAM_START & !0xFFF) - TIFFIN_STORE_LEN;
 const _: () = assert!(TIFFIN_STORE_START % 0x1000 == 0 && TIFFIN_STORE_START + TIFFIN_STORE_LEN <= APP_RRAM_START);
+/// Most bytes the firmware apps image (`apps.img`, signature block included) may take (xtask
+/// checks): the rest of the apps region is the app store's second range. The console alone is
+/// about 305 KiB.
+pub const APP_IMAGE_MAX: usize = 0x6_0000;
+/// The app store's second range: the top of the apps region, above the firmware apps image. The
+/// loader reserves it for the keystore (PID 3), like the first.
+pub const TIFFIN_STORE2_START: usize = (APP_RRAM_START + APP_IMAGE_MAX + 0xFFF) & !0xFFF;
+pub const TIFFIN_STORE2_LEN: usize = APP_RRAM_START + APP_RRAM_LEN - TIFFIN_STORE2_START;
+const _: () = assert!((APP_RRAM_START + APP_RRAM_LEN) % 0x1000 == 0 && TIFFIN_STORE2_LEN >= 0x4_0000);
 /// The store's ranges of RRAM, `(start, length)`, page-aligned; the first starts with the
 /// directory. An entry never spans two ranges.
-pub const TIFFIN_STORE_RANGES: [(usize, usize); 1] = [(TIFFIN_STORE_START, TIFFIN_STORE_LEN)];
+pub const TIFFIN_STORE_RANGES: [(usize, usize); 2] =
+    [(TIFFIN_STORE_START, TIFFIN_STORE_LEN), (TIFFIN_STORE2_START, TIFFIN_STORE2_LEN)];
 
 /// Tiffin app data (Tiffin `docs/app-data.md`): small sealed records apps keep on the device,
 /// in 512-byte slots. Just below the app store; the kernel image must end before it (xtask

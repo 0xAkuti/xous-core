@@ -40,6 +40,13 @@ const RESERVED: &[(&str, usize, usize, XousPid)] = &[
         bao1x_api::offsets::dabao::TIFFIN_STORE_LEN,
         crate::identity::KEYSTORE_PID,
     ),
+    // its second range, above the firmware apps image
+    (
+        "app store (apps region)",
+        bao1x_api::offsets::dabao::TIFFIN_STORE2_START,
+        bao1x_api::offsets::dabao::TIFFIN_STORE2_LEN,
+        crate::identity::KEYSTORE_PID,
+    ),
     // Tiffin app data: written and read only by the keystore
     (
         "app data",
