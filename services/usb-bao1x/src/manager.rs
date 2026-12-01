@@ -39,8 +39,9 @@ pub const OP_PERSIST: u8 = 0x14;
 pub const OP_CHALLENGE: u8 = 0x15;
 /// forget: identity (32), owner signature (64)
 pub const OP_FORGET: u8 = 0x16;
-/// -> text, one line per stored app: `slot app_id version identity(full) dev_key(prefix) image_bytes
-/// host_bytes`
+/// [first slot u8] -> text, one line per stored app from that slot on: `slot app_id version
+/// identity(full) dev_key(full) image_bytes host_bytes`; a last line `+` if more didn't fit in
+/// the frame (ask again from the slot after the last one listed)
 pub const OP_STORE_LIST: u8 = 0x17;
 /// pair a computer, after a hold of PB1: its public key (32)
 pub const OP_PAIR: u8 = 0x18;
@@ -444,7 +445,7 @@ impl Router {
             },
             Some(&OP_FORGET) if p.len() == 97 => self.store_simple(store_op::REMOVE, &p[1..], 0, 0),
             Some(&OP_PERSIST) if p.len() == 1 + 64 + 240 => self.persist(&p[1..65], &p[65..]),
-            Some(&OP_STORE_LIST) if p.len() == 1 => self.store_list(),
+            Some(&OP_STORE_LIST) if p.len() <= 2 => self.store_list(p.get(1).copied().unwrap_or(0)),
             Some(&OP_SETUP_STATUS) if p.len() == 1 => self.store_simple(store_op::SETUP_STATUS, &[], 8, 1),
             Some(&OP_SETUP_START) if p.len() == 1 => self.store_simple(store_op::SETUP_START, &[], 8, 64),
             Some(&OP_SETUP_CONFIRM) if p.len() == 33 => self.store_simple(store_op::SETUP_CONFIRM, &p[1..], 0, 0),
@@ -785,14 +786,15 @@ impl Router {
         self.stored_ex().into_iter().map(|(slot, image, _, m)| (slot, image, m)).collect()
     }
 
-    fn store_list(&mut self) -> Vec<u8> {
+    fn store_list(&mut self, from: u8) -> Vec<u8> {
         use core::fmt::Write;
         let mut text = String::new();
-        for (slot, len, host, manifest) in self.stored_ex() {
+        for (slot, len, host, manifest) in self.stored_ex().into_iter().filter(|(slot, ..)| *slot >= from) {
             if let Ok(m) = tiffin_manifest::Manifest::parse(&manifest) {
                 let hex = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
+                let mut line = String::new();
                 writeln!(
-                    text,
+                    line,
                     "{} {} {} {} {} {} {}",
                     slot,
                     core::str::from_utf8(m.app_id()).unwrap_or("?"),
@@ -803,6 +805,12 @@ impl Router {
                     host
                 )
                 .ok();
+                // the status byte, this line and a "+" line must fit in the frame
+                if 1 + text.len() + line.len() + 2 > tiffin_frames::MAX_PAYLOAD {
+                    text.push_str("+\n");
+                    break;
+                }
+                text.push_str(&line);
             }
         }
         [&[ST_OK][..], text.as_bytes()].concat()
