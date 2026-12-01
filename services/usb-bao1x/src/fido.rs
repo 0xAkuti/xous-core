@@ -15,6 +15,9 @@ use crate::presence::{Answer, Presence, Simulated};
 /// Page of `FidoRecv`, `FidoSend` and `PresenceWait` (lend-mutable), little-endian:
 /// code u32 | arg u32 | data[64]. `arg` is the timeout in ms (`FidoRecv`: 0 returns at once,
 /// `u32::MAX` waits for ever; `PresenceWait`: at most 30 s).
+///
+/// `PresenceWait` request: data[0] bit 0 (`WAIT_WINDOW`): a window may cover this wait
+/// (`presence.rs`). Answer `OK`: data[0] how (`HOW_*`), data[4..8] ms left in the app's window.
 pub mod page {
     /// The client's initial value; still set if the request was refused before handling.
     pub const WAIT: u32 = 0;
@@ -28,6 +31,13 @@ pub mod page {
     pub const BUSY: u32 = 5;
     /// Refused on the device: a double tap (`PresenceWait`).
     pub const REFUSED: u32 = 6;
+    /// `PresenceWait` flag (data[0]): a window may cover this wait.
+    pub const WAIT_WINDOW: u8 = 1;
+    /// How an `OK` presence answer came: a touch or press (this use only), a hold that opened a
+    /// window, or the app's open window.
+    pub const HOW_TOUCH: u8 = 0;
+    pub const HOW_OPENED: u8 = 1;
+    pub const HOW_WINDOW: u8 = 2;
     pub const DATA: usize = 8;
     pub const LEN: usize = DATA + 64;
 
@@ -69,7 +79,8 @@ pub struct FidoPort {
     rx_wait: Option<(xous::MessageEnvelope, u64)>,
     rx_queue: VecDeque<[u8; 64]>,
     presence: Presence,
-    presence_wait: Option<xous::MessageEnvelope>,
+    /// The app waiting for a touch, and its PID and identity.
+    presence_wait: Option<(xous::MessageEnvelope, crate::presence::Owner)>,
     /// usb-bao1x itself waits for a touch (an app manager request, `manager.rs`), and its answer.
     self_wait: bool,
     self_answer: Option<Answer>,
@@ -141,37 +152,73 @@ impl FidoPort {
         self.rx_queue.push_back(report);
     }
 
-    /// `PresenceWait` from `pid`.
-    pub fn presence_wait(&mut self, msg_opt: &mut Option<xous::MessageEnvelope>, pid: u8, now: u64) {
+    /// `PresenceWait` from `pid`, whose identity is `identity` (None: not a verified app; no
+    /// window covers its waits).
+    pub fn presence_wait(
+        &mut self,
+        msg_opt: &mut Option<xous::MessageEnvelope>,
+        pid: u8,
+        identity: Option<[u8; 32]>,
+        now: u64,
+    ) {
         let Some(env) = msg_opt.as_mut() else { return };
         let Some(p) = msg_page(env) else { return };
         let timeout = page::arg(p) as u64;
-        match self.presence.wait(pid, now, timeout, false) {
-            Some(a) => page::write(p, code(a), None),
-            None => self.presence_wait = msg_opt.take(),
+        let window = if p[page::DATA] & page::WAIT_WINDOW != 0 { identity } else { None };
+        let owner = (pid, identity.unwrap_or([0; 32]));
+        match self.presence.wait(pid, now, timeout, false, window) {
+            Some(a) => {
+                let (c, d) = self.presence_answer(a, owner, now);
+                page::write(p, c, Some(&d))
+            }
+            None => self.presence_wait = msg_opt.take().map(|e| (e, owner)),
         }
+    }
+
+    /// The page code and data for `a`, answered to `owner`.
+    fn presence_answer(&self, a: Answer, owner: crate::presence::Owner, now: u64) -> (u32, [u8; 64]) {
+        let mut d = [0u8; 64];
+        d[0] = match a {
+            Answer::Held => page::HOW_OPENED,
+            Answer::Covered => page::HOW_WINDOW,
+            _ => page::HOW_TOUCH,
+        };
+        let left = self.presence.window_left(owner, now).unwrap_or(0);
+        d[4..8].copy_from_slice(&(left.min(u32::MAX as u64) as u32).to_le_bytes());
+        (code(a), d)
     }
 
     /// Development console: as if PROG was pressed (`hold`: as if PB1 was held).
     pub fn simulate_press(&mut self, now: u64, what: Simulated) {
         if let Some(a) = self.presence.simulate(now, what) {
-            self.answer_presence(a);
+            self.answer_presence(a, now);
         }
     }
 
-    fn answer_presence(&mut self, a: Answer) {
-        if let Some(env) = self.presence_wait.take() {
-            answer(env, code(a), None);
+    fn answer_presence(&mut self, a: Answer, now: u64) {
+        if a == Answer::Locked {
+            log::info!("presence: double tap, touch windows closed");
+            return;
+        }
+        if let Some((env, owner)) = self.presence_wait.take() {
+            let (c, d) = self.presence_answer(a, owner, now);
+            answer(env, c, Some(&d));
         } else if self.self_wait {
             self.self_wait = false;
             self.self_answer = Some(a);
         }
     }
 
+    /// Closes every touch window (`tiffin lock`). Returns how many were open.
+    pub fn lock(&mut self) -> usize { self.presence.lock() }
+
+    /// Open touch windows: PID and ms left.
+    pub fn windows(&self, now: u64) -> Vec<(u8, u64)> { self.presence.windows(now) }
+
     /// usb-bao1x waits for a touch (`hold`: a hold) itself, at most `presence::MAX_WAIT_MS`.
     /// `Some`: answered now (a grant, or `Busy`); `None`: `take_self_answer` has it later.
     pub fn presence_wait_self(&mut self, now: u64, hold: bool) -> Option<Answer> {
-        let a = self.presence.wait(SELF_PID, now, crate::presence::MAX_WAIT_MS, hold);
+        let a = self.presence.wait(SELF_PID, now, crate::presence::MAX_WAIT_MS, hold, None);
         self.self_wait = a.is_none();
         a
     }
@@ -199,7 +246,7 @@ impl FidoPort {
                 self.presence.touch_restarted();
             }
             if let Some(a) = self.presence.tick(now, pin_low(), t.touched, resets) {
-                self.answer_presence(a);
+                self.answer_presence(a, now);
             }
         }
     }
@@ -219,7 +266,7 @@ impl FidoPort {
             self.rx_queue.clear();
         }
         if self.presence.forget(pid) {
-            if let Some(env) = self.presence_wait.take() {
+            if let Some((env, _)) = self.presence_wait.take() {
                 answer(env, page::DENIED, None);
             }
         }
@@ -228,9 +275,11 @@ impl FidoPort {
 
 fn code(a: Answer) -> u32 {
     match a {
-        Answer::Pressed => page::OK,
+        Answer::Pressed | Answer::Held | Answer::Covered => page::OK,
         Answer::Refused => page::REFUSED,
         Answer::Timeout => page::TIMEOUT,
         Answer::Busy => page::BUSY,
+        // never answered to a waiter
+        Answer::Locked => page::DENIED,
     }
 }

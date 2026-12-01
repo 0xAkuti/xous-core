@@ -621,7 +621,7 @@ pub(crate) fn main_hw() -> ! {
             #[cfg(feature = "board-dabao")]
             Opcode::PresenceWait => {
                 let pid = msg.sender.pid().map_or(0, |p| p.get());
-                router.fido.presence_wait(&mut msg_opt, pid, tt.elapsed_ms());
+                router.presence_wait(&mut msg_opt, pid, tt.elapsed_ms());
                 set_ticking(router.fido.active());
             }
             #[cfg(feature = "board-dabao")]

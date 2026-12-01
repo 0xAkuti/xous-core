@@ -95,6 +95,14 @@ impl Router {
         self.fido.claim(pid, has_fido)
     }
 
+    /// `PresenceWait` from `pid`: a window is keyed by its PID and verified identity.
+    pub(crate) fn presence_wait(&mut self, msg_opt: &mut Option<xous::MessageEnvelope>, pid: u8, now: u64) {
+        let identity = self
+            .load_apps()
+            .and_then(|a| a.iter().find(|(p, id, _)| *p == pid && id.verified()).map(|(_, id, _)| id.identity));
+        self.fido.presence_wait(msg_opt, pid, identity, now);
+    }
+
     fn keystore_conn(&mut self) -> Option<xous::CID> {
         if self.keystore.is_none() {
             let xns = xous_names::XousNames::new().ok()?;
@@ -343,7 +351,8 @@ impl Router {
 
     /// Requests to the router itself (target `-`). `apps`: the app table as text, one line
     /// per app: `pid status app_id version perms identity dev_key boot|runtime` (hex
-    /// prefixes). Bytes 0x10-0x2f first: the app manager, store, setup and backup (manager.rs).
+    /// prefixes), then optional `ram:used:limit:peak` and `touch:seconds` (an open touch window).
+    /// Bytes 0x10-0x2f first: the app manager, store, setup and backup (manager.rs).
     fn router_request(&mut self, req: &Request, now: u64) -> Option<Vec<u8>> {
         if matches!(req.payload.first(), Some(0x10..=0x2f)) {
             if !crate::manager::needs_touch(&req.payload) {
@@ -370,6 +379,7 @@ impl Router {
             return Some(err_reply(req.seq, reason::BAD_FRAME));
         }
         let limits = self.watch.limits.clone();
+        let windows = self.fido.windows(now);
         let Some(apps) = self.load_apps() else { return Some(err_reply(req.seq, reason::NOT_READY)) };
         let mut text = String::new();
         for (pid, id, runtime) in apps {
@@ -398,6 +408,10 @@ impl Router {
                 text.pop();
                 let limit = limits.iter().find(|(p, _)| p == pid).map(|(_, l)| l.to_string());
                 writeln!(text, " ram:{}:{}:{}", used, limit.as_deref().unwrap_or("-"), peak).ok();
+            }
+            if let Some((_, left)) = windows.iter().find(|(p, _)| p == pid) {
+                text.pop();
+                writeln!(text, " touch:{}", (left + 999) / 1000).ok();
             }
         }
         // apps that ended by themselves: "- stopped id version why bytes code identity restart"

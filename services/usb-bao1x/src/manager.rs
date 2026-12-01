@@ -76,6 +76,9 @@ pub const OP_RESTORE_COMMIT: u8 = 0x24;
 pub const OP_UNPAIR: u8 = 0x25;
 /// read a stored app's bytes: slot u8, offset u32 (into image || host part) -> data (up to 3072)
 pub const OP_STORE_READ: u8 = 0x26;
+/// close every touch window (`presence.rs`; `tiffin lock`) -> windows that were open u8.
+/// Anyone may: it only takes convenience away.
+pub const OP_LOCK: u8 = 0x27;
 /// Most bytes one `OP_STORE_READ` answers: with the status byte it must fit in a frame.
 pub const STORE_READ_MAX: usize = 1024;
 const _: () = assert!(1 + STORE_READ_MAX <= tiffin_frames::MAX_PAYLOAD);
@@ -432,6 +435,11 @@ impl Router {
                 Err(s) => status(s),
             },
             Some(&OP_UNLOAD) if p.len() == 2 => status(self.unload(p[1])),
+            Some(&OP_LOCK) if p.len() == 1 => {
+                let n = self.fido.lock();
+                log::info!("manager: lock closed {} touch windows", n);
+                vec![ST_OK, n.min(255) as u8]
+            }
             Some(&OP_CHALLENGE) if p.len() == 1 => self.store_simple(store_op::CHALLENGE, &[], 8, 32),
             Some(&OP_OWNER) if p.len() == 1 => self.store_simple(store_op::OWNER, &[], 8, 4 + 32 * keystore_api::tiffin::MAX_OWNERS),
             Some(&OP_UNPAIR) if p.len() == 97 => self.store_simple(store_op::UNPAIR, &p[1..], 0, 0),
@@ -472,10 +480,10 @@ impl Router {
         use crate::presence::Answer;
         use keystore_api::tiffin::setup::request;
         match a {
-            Answer::Pressed => {}
+            Answer::Pressed | Answer::Held | Answer::Covered => {}
             Answer::Timeout => return status(ST_NO_TOUCH),
             Answer::Busy => return status(ST_TOUCH_BUSY),
-            Answer::Refused => return status(ST_TOUCH_REFUSED),
+            Answer::Refused | Answer::Locked => return status(ST_TOUCH_REFUSED),
         }
         log::info!("manager: touched; {} goes ahead", touch_op_name(p));
         match p[0] {

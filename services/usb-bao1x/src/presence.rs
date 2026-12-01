@@ -24,6 +24,13 @@
 //! can't approve one by mistake (the device has no screen to say what a touch is for), PROG
 //! doesn't count (it disconnects USB), and neither does a grant left by an earlier press.
 //!
+//! **A window** (Tiffin `docs/touch.md`): an app may mark a wait as one a window can cover
+//! (age decryptions, SSH signatures; never a security-key sign-in). For such a wait a tap still
+//! approves this one use, and a hold (`HOLD_MS`) approves it and opens a window of `WINDOW_MS`:
+//! the same app (same PID and identity) is answered at once until then. A window ends when it
+//! runs out, when its app ends, on `lock` (`tiffin lock`), and on a double tap while nothing
+//! waits. PROG presses and their grants approve one use only.
+//!
 //! Pure logic: the caller samples the pin and the sensor and counts bus resets.
 
 /// How often the pin is sampled while someone waits (and while a press is being followed).
@@ -46,22 +53,54 @@ const TOUCH_SAMPLES: u8 = 2;
 pub const HOLD_MS: u64 = 2_000;
 /// A second touch this soon after a tap is let go makes a double tap (refuse).
 pub const DOUBLE_MS: u64 = 350;
-/// A touch this long approves without waiting to be let go.
+/// A touch this long approves without waiting to be let go (not for a wait a window may
+/// cover: there a touch approves when let go, or opens a window once held for `HOLD_MS`).
 pub const LONG_TAP_MS: u64 = 600;
+/// How long a window opened by a hold lasts.
+pub const WINDOW_MS: u64 = 5 * 60_000;
+/// Windows open at once (one per running app at most).
+const MAX_WINDOWS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
     Pressed,
+    /// Approved by a hold, which opened a window (a wait a window may cover).
+    Held,
+    /// Approved by the app's open window, without a touch.
+    Covered,
     /// Refused on the device (a double tap).
     Refused,
     Timeout,
     /// Another app is waiting.
     Busy,
+    /// A double tap while nothing waited closed the open windows (no waiter gets this).
+    Locked,
+}
+
+/// A wait's owner: PID and identity (the key a window belongs to).
+pub type Owner = (u8, [u8; 32]);
+
+/// The one waiting.
+#[derive(Clone, Copy)]
+struct Waiter {
+    pid: u8,
+    deadline: u64,
+    /// Needs a hold (manager approvals).
+    hold: bool,
+    /// A window may cover it: a hold opens one for this owner.
+    window: Option<[u8; 32]>,
 }
 
 pub struct Presence {
-    /// (pid, deadline, needs a hold) of the one waiting.
-    waiter: Option<(u8, u64, bool)>,
+    waiter: Option<Waiter>,
+    /// Open windows: owner and until when.
+    windows: Vec<(Owner, u64)>,
+    /// A touch began while nothing waited and a window was open (a double tap there locks).
+    idle_tapping: bool,
+    /// That touch was let go: a second one before this time locks.
+    idle_tap: Option<u64>,
+    /// A simulated hold opens a window for the next wait a window may cover, until then.
+    sim_hold_until: Option<u64>,
     low: u8,
     /// This hold of the button already answered a waiter (apps wait in short slices, so a
     /// press may begin between two waits: it counts for the next one, once).
@@ -99,6 +138,10 @@ impl Presence {
     pub const fn new() -> Self {
         Presence {
             waiter: None,
+            windows: Vec::new(),
+            idle_tapping: false,
+            idle_tap: None,
+            sim_hold_until: None,
             low: 0,
             used: false,
             press: None,
@@ -113,15 +156,36 @@ impl Presence {
         }
     }
 
-    /// `pid` asks for a press (`hold`: a hold) within `timeout_ms`. `Some`: answered now;
-    /// `None`: it waits (answered by `tick` or `forget`).
-    pub fn wait(&mut self, pid: u8, now: u64, timeout_ms: u64, hold: bool) -> Option<Answer> {
+    /// `pid` asks for a press (`hold`: a hold) within `timeout_ms`. `window`: its identity, if
+    /// a window may cover this wait (never with `hold`). `Some`: answered now; `None`: it waits
+    /// (answered by `tick` or `forget`).
+    pub fn wait(
+        &mut self,
+        pid: u8,
+        now: u64,
+        timeout_ms: u64,
+        hold: bool,
+        window: Option<[u8; 32]>,
+    ) -> Option<Answer> {
+        let window = if hold { None } else { window };
+        if let Some(key) = window {
+            if self.window_left((pid, key), now).is_some() {
+                return Some(Answer::Covered);
+            }
+        }
         if self.waiter.is_some() {
             return Some(Answer::Busy);
         }
         if let Some(until) = self.refuse_until.take() {
             if now <= until {
                 return Some(Answer::Refused);
+            }
+        }
+        if let (Some(key), Some(until)) = (window, self.sim_hold_until) {
+            self.sim_hold_until = None;
+            if now <= until {
+                self.open((pid, key), now);
+                return Some(Answer::Held);
             }
         }
         if !hold && self.sim_grants.0 > 0 {
@@ -138,13 +202,52 @@ impl Presence {
                 }
             }
         }
-        self.waiter = Some((pid, now + timeout_ms.min(MAX_WAIT_MS), hold));
+        self.waiter = Some(Waiter { pid, deadline: now + timeout_ms.min(MAX_WAIT_MS), hold, window });
         // a tap meant for an earlier request doesn't count for this one
         self.first_tap = None;
         None
     }
 
-    fn waits_for_hold(&self) -> bool { self.waiter.map_or(false, |(_, _, h)| h) }
+    fn waits_for_hold(&self) -> bool { self.waiter.map_or(false, |w| w.hold) }
+
+    fn open(&mut self, owner: Owner, now: u64) {
+        self.windows.retain(|(o, _)| *o != owner);
+        if self.windows.len() == MAX_WINDOWS {
+            self.windows.remove(0);
+        }
+        self.windows.push((owner, now + WINDOW_MS));
+    }
+
+    /// The waiter was approved by a touch: a hold of a wait a window may cover opens one.
+    fn approve(&mut self, held: bool, now: u64) -> Option<Answer> {
+        let w = self.waiter.take()?;
+        match (held, w.window) {
+            (true, Some(key)) => {
+                self.open((w.pid, key), now);
+                Some(Answer::Held)
+            }
+            _ => Some(Answer::Pressed),
+        }
+    }
+
+    /// Time left in `owner`'s window, if one is open.
+    pub fn window_left(&self, owner: Owner, now: u64) -> Option<u64> {
+        self.windows.iter().find(|(o, u)| *o == owner && now < *u).map(|(_, u)| u - now)
+    }
+
+    /// Open windows: PID and time left.
+    pub fn windows(&self, now: u64) -> Vec<(u8, u64)> {
+        self.windows.iter().filter(|(_, u)| now < *u).map(|((p, _), u)| (*p, u - now)).collect()
+    }
+
+    /// Closes every window (`tiffin lock`). Returns how many were open.
+    pub fn lock(&mut self) -> usize {
+        let n = self.windows.len();
+        self.windows.clear();
+        self.idle_tap = None;
+        self.idle_tapping = false;
+        n
+    }
 
     /// One pin sample (`pin_low`: PROG pressed), a touch sensor sample if one was taken
     /// (`touched`), and the bus reset count. Returns the answer for the waiting app, if it has
@@ -165,6 +268,10 @@ impl Presence {
                     self.tapping = false;
                     self.first_tap = Some(now + DOUBLE_MS);
                 }
+                if self.idle_tapping {
+                    self.idle_tapping = false;
+                    self.idle_tap = Some(now + DOUBLE_MS);
+                }
                 self.touch_used = false;
                 self.touch_since = None;
             }
@@ -178,23 +285,36 @@ impl Presence {
                     } else {
                         self.tapping = true;
                     }
+                } else if self.waiter.is_none() && !self.idle_tapping && !self.windows.is_empty() {
+                    if self.idle_tap.take().is_some() {
+                        // a double tap while nothing waits: close the windows
+                        self.lock();
+                        self.touch_used = true;
+                        answer = Some(Answer::Locked);
+                    } else {
+                        self.idle_tapping = true;
+                    }
                 }
                 if self.tapping {
-                    let need = if self.waits_for_hold() { HOLD_MS } else { LONG_TAP_MS };
-                    if now >= since + need && self.waiter.take().is_some() {
+                    let window = self.waiter.map_or(false, |w| w.window.is_some());
+                    let need = if self.waits_for_hold() || window { HOLD_MS } else { LONG_TAP_MS };
+                    if now >= since + need && self.waiter.is_some() {
                         self.tapping = false;
                         self.touch_used = true;
-                        answer = Some(Answer::Pressed);
+                        answer = self.approve(true, now);
                     }
                 }
             }
+        }
+        if self.idle_tap.map_or(false, |u| now >= u) {
+            self.idle_tap = None;
         }
         // a tap no second one followed
         if let Some(until) = self.first_tap {
             if now >= until {
                 self.first_tap = None;
-                if !self.waits_for_hold() && self.waiter.take().is_some() {
-                    answer = Some(Answer::Pressed);
+                if !self.waits_for_hold() && self.waiter.is_some() {
+                    answer = self.approve(false, now);
                 }
             }
         }
@@ -213,19 +333,22 @@ impl Presence {
                 self.press = None;
             }
         }
-        if let Some((_, deadline, _)) = self.waiter {
-            if now >= deadline {
+        if let Some(w) = self.waiter {
+            if now >= w.deadline {
                 self.waiter = None;
                 answer = Some(Answer::Timeout);
             }
         }
+        self.windows.retain(|(_, u)| now < *u);
         answer
     }
 
     /// Development console: the waiting app is answered as if PROG was pressed (`Hold`: as if
     /// PB1 was held; `DoubleTap`: refused), or else a press approves (a double tap refuses) the
     /// next request within `SIMULATED_MS`: the bridge can't send one while a request waits. A
-    /// simulated press doesn't answer a wait for a hold, and a hold leaves no grant.
+    /// simulated press doesn't answer a wait for a hold. A hold while nothing waits opens a
+    /// window at the next wait a window may cover (within `SIMULATED_MS`), and approves nothing
+    /// else; a double tap while nothing waits also closes the windows, as a real one does.
     pub fn simulate(&mut self, now: u64, what: Simulated) -> Option<Answer> {
         if self.waiter.is_some() {
             match what {
@@ -233,10 +356,7 @@ impl Presence {
                     self.waiter = None;
                     return Some(Answer::Refused);
                 }
-                Simulated::Hold => {
-                    self.waiter = None;
-                    return Some(Answer::Pressed);
-                }
+                Simulated::Hold => return self.approve(true, now),
                 Simulated::Press if !self.waits_for_hold() => {
                     self.waiter = None;
                     return Some(Answer::Pressed);
@@ -250,19 +370,26 @@ impl Presence {
                 // presses add up (a few), each for one request
                 self.sim_grants = ((self.sim_grants.0 + 1).min(MAX_SIM_GRANTS), now + SIMULATED_MS);
                 self.refuse_until = None;
+                self.sim_hold_until = None;
             }
             Simulated::DoubleTap => {
                 self.refuse_until = Some(now + SIMULATED_MS);
                 self.sim_grants = (0, 0);
+                self.sim_hold_until = None;
+                self.lock();
             }
-            Simulated::Hold => {}
+            Simulated::Hold => {
+                self.sim_hold_until = Some(now + SIMULATED_MS);
+                self.refuse_until = None;
+            }
         }
         None
     }
 
-    /// Ends `pid`'s wait (it is being unloaded). True if it was waiting.
+    /// Ends `pid`'s wait and closes its windows (it is being unloaded). True if it was waiting.
     pub fn forget(&mut self, pid: u8) -> bool {
-        if self.waiter.map_or(false, |(p, _, _)| p == pid) {
+        self.windows.retain(|((p, _), _)| *p != pid);
+        if self.waiter.map_or(false, |w| w.pid == pid) {
             self.waiter = None;
             return true;
         }
@@ -273,7 +400,13 @@ impl Presence {
 
     /// Whether `tick` must keep being called.
     pub fn active(&self) -> bool {
-        self.waiter.is_some() || self.press.is_some() || self.low > 0 || self.touch_on > 0 || self.first_tap.is_some()
+        self.waiter.is_some()
+            || self.press.is_some()
+            || self.low > 0
+            || self.touch_on > 0
+            || self.first_tap.is_some()
+            || !self.windows.is_empty()
+            || self.idle_tap.is_some()
     }
 
     /// The sensor was (re)started: it must be seen untouched before a touch counts.
@@ -282,6 +415,8 @@ impl Presence {
         self.touch_used = true;
         self.tapping = false;
         self.first_tap = None;
+        self.idle_tapping = false;
+        self.idle_tap = None;
     }
 }
 
@@ -301,27 +436,27 @@ mod tests {
     #[test]
     fn press_answers_the_waiter_and_a_reset_leaves_one_grant() {
         let (mut p, mut t) = (Presence::new(), 0);
-        assert_eq!(p.wait(5, t, 30_000, false), None);
+        assert_eq!(p.wait(5, t, 30_000, false, None), None);
         assert_eq!(press(&mut p, &mut t, 7), vec![Answer::Pressed]);
         // released, then the host resets the bus
         t += 500;
         assert_eq!(p.tick(t, false, None, 8), None);
-        assert_eq!(p.wait(5, t + 1000, 30_000, false), Some(Answer::Pressed));
+        assert_eq!(p.wait(5, t + 1000, 30_000, false, None), Some(Answer::Pressed));
         // only one
-        assert_eq!(p.wait(5, t + 2000, 30_000, false), None);
+        assert_eq!(p.wait(5, t + 2000, 30_000, false, None), None);
     }
 
     #[test]
     fn no_reset_no_grant() {
         let (mut p, mut t) = (Presence::new(), 0);
-        p.wait(5, t, 30_000, false);
+        p.wait(5, t, 30_000, false, None);
         assert_eq!(press(&mut p, &mut t, 7), vec![Answer::Pressed]);
         for _ in 0..1000 {
             t += TICK_MS;
             p.tick(t, false, None, 7);
         }
         assert!(!p.active());
-        assert_eq!(p.wait(5, t, 30_000, false), None);
+        assert_eq!(p.wait(5, t, 30_000, false, None), None);
     }
 
     #[test]
@@ -330,27 +465,27 @@ mod tests {
         assert!(press(&mut p, &mut t, 7).is_empty());
         t += 100;
         p.tick(t, false, None, 8);
-        assert_eq!(p.wait(5, t, 30_000, false), None);
+        assert_eq!(p.wait(5, t, 30_000, false, None), None);
     }
 
     #[test]
     fn grant_expires() {
         let (mut p, mut t) = (Presence::new(), 0);
-        p.wait(5, t, 30_000, false);
+        p.wait(5, t, 30_000, false, None);
         press(&mut p, &mut t, 1);
         t += 100;
         p.tick(t, false, None, 2);
-        assert_eq!(p.wait(5, t + GRANT_MS + 1, 30_000, false), None);
+        assert_eq!(p.wait(5, t + GRANT_MS + 1, 30_000, false, None), None);
     }
 
     #[test]
     fn timeout_busy_and_forget() {
         let mut p = Presence::new();
-        assert_eq!(p.wait(5, 0, 1000, false), None);
-        assert_eq!(p.wait(6, 10, 1000, false), Some(Answer::Busy));
+        assert_eq!(p.wait(5, 0, 1000, false, None), None);
+        assert_eq!(p.wait(6, 10, 1000, false, None), Some(Answer::Busy));
         assert_eq!(p.tick(999, false, None, 0), None);
         assert_eq!(p.tick(1000, false, None, 0), Some(Answer::Timeout));
-        p.wait(5, 2000, 1000, false);
+        p.wait(5, 2000, 1000, false, None);
         assert!(!p.forget(6));
         assert!(p.forget(5));
         assert!(!p.waiting());
@@ -359,27 +494,27 @@ mod tests {
     #[test]
     fn simulate() {
         let mut p = Presence::new();
-        p.wait(5, 0, 1000, false);
+        p.wait(5, 0, 1000, false, None);
         assert_eq!(p.simulate(10, Simulated::Press), Some(Answer::Pressed));
         assert_eq!(p.simulate(20, Simulated::Press), None);
         assert_eq!(p.simulate(25, Simulated::Press), None);
         // two presses, two requests
-        assert_eq!(p.wait(5, 30, 1000, false), Some(Answer::Pressed));
-        assert_eq!(p.wait(5, 20 + SIMULATED_MS, 1000, false), Some(Answer::Pressed));
-        assert_eq!(p.wait(5, 40 + SIMULATED_MS, 1000, false), None);
+        assert_eq!(p.wait(5, 30, 1000, false, None), Some(Answer::Pressed));
+        assert_eq!(p.wait(5, 20 + SIMULATED_MS, 1000, false, None), Some(Answer::Pressed));
+        assert_eq!(p.wait(5, 40 + SIMULATED_MS, 1000, false, None), None);
     }
 
     #[test]
     fn a_hold_that_begins_between_waits_counts_once() {
         let mut p = Presence::new();
-        p.wait(5, 0, 100, false);
+        p.wait(5, 0, 100, false, None);
         assert_eq!(p.tick(80, false, None, 0), None);
         assert_eq!(p.tick(100, true, None, 0), Some(Answer::Timeout));
         // held into the next wait
-        assert_eq!(p.wait(5, 105, 100, false), None);
+        assert_eq!(p.wait(5, 105, 100, false, None), None);
         assert_eq!(p.tick(120, true, None, 0), Some(Answer::Pressed));
         // still held: the next wait isn't answered by the same hold
-        assert_eq!(p.wait(5, 130, 100, false), None);
+        assert_eq!(p.wait(5, 130, 100, false, None), None);
         assert_eq!(p.tick(140, true, None, 0), None);
         assert_eq!(p.tick(160, false, None, 0), None);
         assert_eq!(p.tick(180, true, None, 0), None);
@@ -402,10 +537,10 @@ mod tests {
     fn a_tap_answers_the_waiter_when_let_go_and_leaves_no_grant() {
         let (mut p, mut t) = (Presence::new(), 0);
         assert!(touch(&mut p, &mut t, false, 2).is_empty());
-        p.wait(5, t, 30_000, false);
+        p.wait(5, t, 30_000, false, None);
         assert!(touch(&mut p, &mut t, true, 3).is_empty(), "not while touched: it may be a double tap");
         assert_eq!(touch(&mut p, &mut t, false, AFTER_TAP), vec![Answer::Pressed]);
-        assert_eq!(p.wait(5, t, 30_000, false), None);
+        assert_eq!(p.wait(5, t, 30_000, false, None), None);
         assert!(p.waiting());
     }
 
@@ -413,14 +548,14 @@ mod tests {
     fn a_double_tap_refuses() {
         let (mut p, mut t) = (Presence::new(), 0);
         touch(&mut p, &mut t, false, 2);
-        p.wait(5, t, 30_000, false);
+        p.wait(5, t, 30_000, false, None);
         assert!(touch(&mut p, &mut t, true, 2).is_empty());
         assert!(touch(&mut p, &mut t, false, 2).is_empty());
         assert_eq!(touch(&mut p, &mut t, true, 2), vec![Answer::Refused]);
         assert!(!p.waiting());
         // the second tap is spent; a later tap is for the next request
         assert!(touch(&mut p, &mut t, false, AFTER_TAP).is_empty());
-        p.wait(5, t, 30_000, false);
+        p.wait(5, t, 30_000, false, None);
         touch(&mut p, &mut t, true, 2);
         assert_eq!(touch(&mut p, &mut t, false, AFTER_TAP), vec![Answer::Pressed]);
     }
@@ -429,11 +564,11 @@ mod tests {
     fn a_long_touch_approves_without_being_let_go() {
         let (mut p, mut t) = (Presence::new(), 0);
         touch(&mut p, &mut t, false, 1);
-        p.wait(5, t, 30_000, false);
+        p.wait(5, t, 30_000, false, None);
         let n = (LONG_TAP_MS / (3 * TICK_MS)) as usize + 2;
         assert_eq!(touch(&mut p, &mut t, true, n), vec![Answer::Pressed]);
         // still touched: it counts once, for this request only
-        p.wait(5, t, 30_000, false);
+        p.wait(5, t, 30_000, false, None);
         assert!(touch(&mut p, &mut t, true, 20).is_empty());
         touch(&mut p, &mut t, false, AFTER_TAP);
         touch(&mut p, &mut t, true, 2);
@@ -444,13 +579,13 @@ mod tests {
     fn a_tap_for_an_earlier_request_does_not_refuse_the_next() {
         let (mut p, mut t) = (Presence::new(), 0);
         touch(&mut p, &mut t, false, 1);
-        p.wait(5, t, 150, false);
+        p.wait(5, t, 150, false, None);
         // touched while it waits; it times out before the tap is let go
         let mut got = touch(&mut p, &mut t, true, 2);
         got.extend(touch(&mut p, &mut t, false, 1));
         assert_eq!(got, vec![Answer::Timeout]);
         // the next request: a tap now is a first tap, not the second of a double tap
-        p.wait(5, t, 30_000, false);
+        p.wait(5, t, 30_000, false, None);
         touch(&mut p, &mut t, true, 2);
         assert_eq!(touch(&mut p, &mut t, false, AFTER_TAP), vec![Answer::Pressed]);
     }
@@ -458,7 +593,7 @@ mod tests {
     #[test]
     fn a_sensor_never_seen_untouched_approves_nothing() {
         let (mut p, mut t) = (Presence::new(), 0);
-        p.wait(5, t, 30_000, false);
+        p.wait(5, t, 30_000, false, None);
         assert!(touch(&mut p, &mut t, true, 50).is_empty());
         // restarted (recalibrated) while touched: the same
         p.touch_restarted();
@@ -471,10 +606,10 @@ mod tests {
         let (mut p, mut t) = (Presence::new(), 0);
         touch(&mut p, &mut t, false, 1);
         assert!(touch(&mut p, &mut t, true, 1).is_empty());
-        p.wait(5, t, 30_000, false);
+        p.wait(5, t, 30_000, false, None);
         assert!(touch(&mut p, &mut t, true, 1).is_empty());
         assert_eq!(touch(&mut p, &mut t, false, AFTER_TAP), vec![Answer::Pressed]);
-        p.wait(5, t, 30_000, false);
+        p.wait(5, t, 30_000, false, None);
         assert!(touch(&mut p, &mut t, true, 1).is_empty());
         assert!(touch(&mut p, &mut t, false, AFTER_TAP).is_empty());
         assert!(p.waiting());
@@ -483,7 +618,7 @@ mod tests {
     #[test]
     fn a_bounce_is_not_a_press() {
         let mut p = Presence::new();
-        p.wait(5, 0, 30_000, false);
+        p.wait(5, 0, 30_000, false, None);
         assert_eq!(p.tick(20, true, None, 0), None);
         assert_eq!(p.tick(40, false, None, 0), None);
         assert!(p.waiting());
@@ -493,7 +628,7 @@ mod tests {
     fn a_hold_needs_two_seconds_of_touch() {
         let (mut p, mut t) = (Presence::new(), 0u64);
         touch(&mut p, &mut t, false, 2); // seen untouched
-        assert_eq!(p.wait(5, t, 30_000, true), None);
+        assert_eq!(p.wait(5, t, 30_000, true, None), None);
         // a tap is not a hold (and alone refuses nothing)
         assert!(touch(&mut p, &mut t, true, 20).is_empty());
         assert!(touch(&mut p, &mut t, false, AFTER_TAP).is_empty());
@@ -508,14 +643,14 @@ mod tests {
     fn a_double_tap_refuses_a_hold_too() {
         let (mut p, mut t) = (Presence::new(), 0u64);
         touch(&mut p, &mut t, false, 2);
-        p.wait(5, t, 30_000, true);
+        p.wait(5, t, 30_000, true, None);
         touch(&mut p, &mut t, true, 2);
         touch(&mut p, &mut t, false, 2);
         assert_eq!(touch(&mut p, &mut t, true, 2), vec![Answer::Refused]);
         // nothing waits: it refuses the next request (the bridge can't send it during one)
         assert_eq!(p.simulate(t, Simulated::DoubleTap), None);
-        assert_eq!(p.wait(5, t + 10, 30_000, true), Some(Answer::Refused));
-        assert_eq!(p.wait(5, t + 20, 30_000, true), None, "once");
+        assert_eq!(p.wait(5, t + 10, 30_000, true, None), Some(Answer::Refused));
+        assert_eq!(p.wait(5, t + 20, 30_000, true, None), None, "once");
     }
 
     #[test]
@@ -523,7 +658,7 @@ mod tests {
         let (mut p, mut t) = (Presence::new(), 0u64);
         // a grant from a simulated press is for taps only
         assert_eq!(p.simulate(t, Simulated::Press), None);
-        assert_eq!(p.wait(5, t, 30_000, true), None);
+        assert_eq!(p.wait(5, t, 30_000, true, None), None);
         assert_eq!(p.simulate(t, Simulated::Press), None, "a simulated press doesn't answer a hold");
         assert!(p.waiting());
         // PROG doesn't count either
@@ -533,14 +668,129 @@ mod tests {
         }
         assert_eq!(p.simulate(t, Simulated::Hold), Some(Answer::Pressed));
         // the two simulated presses are still there, one each for a tap
-        assert_eq!(p.wait(6, t, 1000, false), Some(Answer::Pressed));
-        assert_eq!(p.wait(6, t, 1000, false), Some(Answer::Pressed));
+        assert_eq!(p.wait(6, t, 1000, false, None), Some(Answer::Pressed));
+        assert_eq!(p.wait(6, t, 1000, false, None), Some(Answer::Pressed));
         // a simulated hold answers a tap too, and leaves no grant
         assert_eq!(p.simulate(t, Simulated::Hold), None);
-        assert_eq!(p.wait(6, t, 1000, false), None);
+        assert_eq!(p.wait(6, t, 1000, false, None), None);
         assert_eq!(p.simulate(t, Simulated::Hold), Some(Answer::Pressed));
         // a simulated double tap refuses whatever waits
-        p.wait(6, t, 1000, true);
+        p.wait(6, t, 1000, true, None);
         assert_eq!(p.simulate(t, Simulated::DoubleTap), Some(Answer::Refused));
+    }
+
+    const ID: [u8; 32] = [7; 32];
+
+    #[test]
+    fn a_hold_opens_a_window_for_that_app_only() {
+        let (mut p, mut t) = (Presence::new(), 0u64);
+        touch(&mut p, &mut t, false, 2);
+        assert_eq!(p.wait(5, t, 30_000, false, Some(ID)), None);
+        // past LONG_TAP_MS it doesn't approve yet: it may become a hold
+        let long = (LONG_TAP_MS / (3 * TICK_MS)) as usize + 2;
+        assert!(touch(&mut p, &mut t, true, long).is_empty());
+        let rest = ((HOLD_MS - LONG_TAP_MS) / (3 * TICK_MS)) as usize + 2;
+        assert_eq!(touch(&mut p, &mut t, true, rest), vec![Answer::Held]);
+        touch(&mut p, &mut t, false, AFTER_TAP);
+        // the same app: answered at once, again and again
+        assert_eq!(p.wait(5, t, 30_000, false, Some(ID)), Some(Answer::Covered));
+        assert_eq!(p.wait(5, t + 1000, 30_000, false, Some(ID)), Some(Answer::Covered));
+        assert!(p.window_left((5, ID), t).unwrap() > WINDOW_MS - 10_000);
+        assert_eq!(p.windows(t).len(), 1);
+        // not for a wait the app didn't mark, another PID, or another identity
+        assert_eq!(p.wait(5, t, 30_000, false, None), None);
+        p.forget(6);
+        assert!(p.waiting());
+        p.waiter = None;
+        assert_eq!(p.wait(6, t, 30_000, false, Some(ID)), None);
+        p.waiter = None;
+        assert_eq!(p.wait(5, t, 30_000, false, Some([8; 32])), None);
+        p.waiter = None;
+        // nor a manager hold
+        assert_eq!(p.wait(5, t, 30_000, true, Some(ID)), None);
+        p.waiter = None;
+        // it runs out
+        t += WINDOW_MS;
+        p.tick(t, false, Some(false), 0);
+        assert!(p.windows(t).is_empty());
+        assert_eq!(p.wait(5, t, 30_000, false, Some(ID)), None);
+    }
+
+    #[test]
+    fn a_tap_on_a_window_wait_approves_once_when_let_go() {
+        let (mut p, mut t) = (Presence::new(), 0u64);
+        touch(&mut p, &mut t, false, 2);
+        p.wait(5, t, 30_000, false, Some(ID));
+        // a long tap, let go before a hold
+        let n = (LONG_TAP_MS / (3 * TICK_MS)) as usize + 4;
+        assert!(touch(&mut p, &mut t, true, n).is_empty());
+        assert_eq!(touch(&mut p, &mut t, false, AFTER_TAP), vec![Answer::Pressed]);
+        assert!(p.windows(t).is_empty());
+        assert_eq!(p.wait(5, t, 30_000, false, Some(ID)), None);
+        // a double tap still refuses
+        touch(&mut p, &mut t, true, 2);
+        touch(&mut p, &mut t, false, 2);
+        assert_eq!(touch(&mut p, &mut t, true, 2), vec![Answer::Refused]);
+        assert!(p.windows(t).is_empty());
+    }
+
+    #[test]
+    fn prog_approves_a_window_wait_once() {
+        let (mut p, mut t) = (Presence::new(), 0);
+        p.wait(5, t, 30_000, false, Some(ID));
+        assert_eq!(press(&mut p, &mut t, 1), vec![Answer::Pressed]);
+        assert!(p.windows(t).is_empty());
+    }
+
+    #[test]
+    fn a_double_tap_while_nothing_waits_locks() {
+        let (mut p, mut t) = (Presence::new(), 0u64);
+        touch(&mut p, &mut t, false, 2);
+        p.wait(5, t, 30_000, false, Some(ID));
+        assert_eq!(p.simulate(t, Simulated::Hold), Some(Answer::Held));
+        assert!(p.active(), "ticks go on while a window is open, to see a double tap");
+        // one tap while nothing waits does nothing
+        touch(&mut p, &mut t, true, 2);
+        assert!(touch(&mut p, &mut t, false, AFTER_TAP).is_empty());
+        assert_eq!(p.windows(t).len(), 1);
+        // two lock
+        touch(&mut p, &mut t, true, 2);
+        touch(&mut p, &mut t, false, 2);
+        assert_eq!(touch(&mut p, &mut t, true, 2), vec![Answer::Locked]);
+        assert!(p.windows(t).is_empty());
+        touch(&mut p, &mut t, false, AFTER_TAP);
+        assert!(!p.active());
+        assert_eq!(p.wait(5, t, 30_000, false, Some(ID)), None);
+    }
+
+    #[test]
+    fn lock_forget_and_simulated_windows() {
+        let mut p = Presence::new();
+        // a simulated hold while nothing waits opens a window at the next marked wait only
+        assert_eq!(p.simulate(0, Simulated::Hold), None);
+        assert_eq!(p.wait(5, 10, 1000, false, None), None, "not an unmarked wait");
+        p.waiter = None;
+        assert_eq!(p.wait(5, 20, 1000, true, None), None, "not a manager hold");
+        p.waiter = None;
+        assert_eq!(p.wait(5, 30, 1000, false, Some(ID)), Some(Answer::Held));
+        assert_eq!(p.wait(5, 40, 1000, false, Some(ID)), Some(Answer::Covered));
+        assert_eq!(p.lock(), 1);
+        assert_eq!(p.wait(5, 50, 1000, false, Some(ID)), None);
+        p.waiter = None;
+        // the app ends: its window goes
+        p.simulate(60, Simulated::Hold);
+        p.wait(5, 70, 1000, false, Some(ID));
+        assert!(!p.forget(5));
+        assert_eq!(p.wait(5, 80, 1000, false, Some(ID)), None);
+        p.waiter = None;
+        // a simulated double tap closes windows too
+        p.simulate(90, Simulated::Hold);
+        p.wait(5, 100, 1000, false, Some(ID));
+        p.simulate(110, Simulated::DoubleTap);
+        assert!(p.windows(110).is_empty());
+        // it times out after SIMULATED_MS
+        p.refuse_until = None;
+        p.simulate(200, Simulated::Hold);
+        assert_eq!(p.wait(5, 201 + SIMULATED_MS, 1000, false, Some(ID)), None);
     }
 }
