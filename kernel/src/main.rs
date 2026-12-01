@@ -27,6 +27,8 @@ mod server;
 mod services;
 mod syscall;
 #[cfg(feature = "board-dabao")]
+mod tiffin_code;
+#[cfg(feature = "board-dabao")]
 mod tiffin_ram;
 mod utils;
 

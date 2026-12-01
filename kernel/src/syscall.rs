@@ -1449,6 +1449,17 @@ pub fn handle_inner(pid: PID, tid: TID, in_irq: bool, call: SysCall) -> SysCallR
                         None => xous_kernel::Result::Scalar5(0, 0, 0, 0, 0),
                     })
                 }
+                #[cfg(feature = "board-dabao")]
+                PlatformCallAbi::MapCode => {
+                    if !bao1x_hal::board::is_service_pid(Some(pid.get() as u32)) {
+                        return Err(xous_kernel::Error::AccessDenied);
+                    }
+                    let target = (a2 <= u8::MAX as usize)
+                        .then(|| a2 as u8)
+                        .and_then(PID::new)
+                        .ok_or(xous_kernel::Error::ProcessNotFound)?;
+                    crate::tiffin_code::map_code(pid, target, a4, a5, a3, a6 == 1).map(|_| xous_kernel::Result::Ok)
+                }
                 #[cfg(feature = "debug-proc")]
                 PlatformCallAbi::DebugProcesses
                 | PlatformCallAbi::DebugFreeMem

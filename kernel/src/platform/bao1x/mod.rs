@@ -94,6 +94,10 @@ pub enum PlatformCallAbi {
     /// Tiffin app manager (dabao): RAM held by PID a2 and the most it held at once, in bytes
     /// (Scalar2; the most is 0 for boot processes). Services only.
     RamUsedBy = 0x104,
+    /// Tiffin key service (dabao): map a3 bytes of its own pages outside RAM, from its address
+    /// a4, into PID a2 at a5, read-only (a6 = 1: and executable). Services only, into apps only.
+    /// `tiffin_code.rs`; duplicated in keystore `appstore.rs`.
+    MapCode = 0x105,
 }
 
 impl PlatformCallAbi {
@@ -109,6 +113,7 @@ impl PlatformCallAbi {
             0x102 => SetRamLimit,
             0x103 => TakeExit,
             0x104 => RamUsedBy,
+            0x105 => MapCode,
             _ => Invalid,
         }
     }
