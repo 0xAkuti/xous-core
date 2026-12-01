@@ -49,6 +49,9 @@ pub mod perm {
     pub const FIDO: u32 = 1 << 3;
     /// The app may keep small records on the device (`docs/app-data.md`), sealed for it.
     pub const STORAGE: u32 = 1 << 4;
+    /// The app gets the Ledger-compatible HID interface (usage page 0xFFA0, APDUs in Ledger's
+    /// HID framing), present only in firmware built with `ledger-compat`. One running app holds it.
+    pub const LEDGER_HID: u32 = 1 << 5;
 
     // System permissions, for development tools like dabao-console. They replace trust by
     // position in the image; only the owner's bundle signature decides who gets them.
@@ -67,6 +70,7 @@ pub mod perm {
         ("user-presence", USER_PRESENCE),
         ("fido", FIDO),
         ("storage", STORAGE),
+        ("ledger-hid", LEDGER_HID),
         ("host-console", HOST_CONSOLE),
         ("reset", RESET),
         ("keystore-admin", KEYSTORE_ADMIN),
