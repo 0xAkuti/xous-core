@@ -419,6 +419,10 @@ impl Router {
             )
             .ok();
         }
+        // RAM a new app could be given: "- room bytes"
+        if let Some(room) = self.ram_room() {
+            writeln!(text, "- room {}", room).ok();
+        }
         // 16 apps fit easily; never let the encoder's limit assert in this service
         text.truncate(tiffin_frames::MAX_PAYLOAD);
         Some(own_reply(req.seq, text.as_bytes()))

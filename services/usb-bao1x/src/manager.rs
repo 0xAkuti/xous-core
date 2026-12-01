@@ -600,6 +600,18 @@ impl Router {
         Some(out)
     }
 
+    /// RAM a new app could be given now: free RAM less what running apps may still take up to
+    /// their limits and the services' reserve (`tiffin list`).
+    pub(crate) fn ram_room(&self) -> Option<usize> {
+        let promised: usize = self
+            .watch
+            .limits
+            .iter()
+            .map(|&(p, limit)| limit.saturating_sub(ram_used_by(p).unwrap_or(limit)))
+            .sum();
+        free_memory().map(|free| free.saturating_sub(promised + KERNEL_RESERVE))
+    }
+
     /// Checks that `layout` fits in RAM, fills its RAM block (`fill(data offset, buf)` copies
     /// image data) and creates the process, waiting in the trampoline with its RAM limit set.
     /// `held` is RAM the caller gives back before the app runs (an uploaded image).
