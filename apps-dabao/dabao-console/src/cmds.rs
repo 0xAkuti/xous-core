@@ -82,6 +82,8 @@ mod ver;
 use ver::*;
 mod reboot;
 use reboot::*;
+mod mem;
+use mem::*;
 mod press;
 use press::*;
 mod probe;
@@ -166,6 +168,7 @@ impl CmdEnv {
         let mut echo_cmd = Echo {}; // this command has no persistent storage, so we can "create" it every time we call dispatch (but it's a zero-cost absraction so this doesn't actually create any instructions)
         let mut ver_cmd = Ver {};
         let mut reboot_cmd = Reboot {};
+        let mut mem_cmd = Mem {};
         let mut press_cmd = Press {};
         let mut probe_cmd = Probe {};
         let mut console_cmd = Test {};
@@ -176,6 +179,7 @@ impl CmdEnv {
             &mut echo_cmd,
             &mut ver_cmd,
             &mut reboot_cmd,
+            &mut mem_cmd,
             &mut press_cmd,
             &mut probe_cmd,
             #[cfg(feature = "extra-cmds")]
