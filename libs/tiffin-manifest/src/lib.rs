@@ -294,6 +294,83 @@ pub fn code_hash<D: Digest>(
     hash
 }
 
+/// Section flag: the app writes the section (data, bss).
+pub const SECTION_WRITE: u32 = 1 << 24;
+/// Section flag: the section holds code.
+pub const SECTION_EXECUTE: u32 = 1 << 26;
+
+const PAGE: usize = 4096;
+
+/// Where byte 0 of a runtime image goes in its page when the image is stored to run in place
+/// (Tiffin `docs/app-store.md`): there, every section sits a whole number of pages from its
+/// address, as long as the image's sections are laid out like the ELF segments they came from.
+/// `first_virt` is the first section's address, `sections` the number of sections.
+pub fn store_pad(first_virt: u32, sections: usize) -> usize {
+    (first_virt as usize).wrapping_sub(12 + 8 * sections) & (PAGE - 1)
+}
+
+/// How a page of an app is backed when its runtime image is stored at `image_addr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageSource {
+    /// No section in it.
+    Empty,
+    /// Mapped from storage: the stored address of the page, and whether it holds code. Every
+    /// section in it is stored, read-only, and the same whole number of pages from its address.
+    Stored(usize, bool),
+    /// It needs RAM: something in it is written, has no stored bytes, or isn't page-aligned in
+    /// storage.
+    Ram,
+}
+
+/// How `page` (page-aligned) is backed. `sections` yields `(virt, size_and_flags)` in image
+/// order; `image_addr` is the address of the image's byte 0 (its `"TFNI"`).
+pub fn page_source(sections: impl Iterator<Item = (u32, u32)> + Clone, image_addr: usize, page: u32) -> PageSource {
+    let mut off = 12 + 8 * sections.clone().count();
+    let (page, end) = (page as usize, page as usize + PAGE);
+    let mut found: Option<(usize, bool)> = None;
+    for (virt, sf) in sections {
+        let (virt, len) = (virt as usize, (sf & 0x00ff_ffff) as usize);
+        let stored = sf & SECTION_NOCOPY == 0;
+        let at = image_addr.wrapping_add(off);
+        if stored {
+            off += len;
+        }
+        if len == 0 || virt >= end || virt + len <= page {
+            continue;
+        }
+        let dist = at.wrapping_sub(virt);
+        if !stored || sf & SECTION_WRITE != 0 || dist % PAGE != 0 || found.is_some_and(|(d, _)| d != dist) {
+            return PageSource::Ram;
+        }
+        let exec = sf & SECTION_EXECUTE != 0 || found.is_some_and(|(_, x)| x);
+        found = Some((dist, exec));
+    }
+    match found {
+        Some((dist, exec)) => PageSource::Stored(page.wrapping_add(dist), exec),
+        None => PageSource::Empty,
+    }
+}
+
+/// The pages an app maps from storage when its image is stored at `image_addr`: `[lo, end)`,
+/// from its first page up to the first page that needs RAM. Pages from `end` on are copied into
+/// RAM as for an app loaded into RAM. `end == lo` when nothing can be mapped.
+pub fn stored_pages(sections: impl Iterator<Item = (u32, u32)> + Clone, image_addr: usize) -> (u32, u32) {
+    let Some((first, _)) = sections.clone().next() else { return (0, 0) };
+    let lo = first & !(PAGE as u32 - 1);
+    let hi = sections
+        .clone()
+        .map(|(virt, sf)| virt.saturating_add(sf & 0x00ff_ffff))
+        .max()
+        .unwrap_or(lo)
+        .saturating_add(PAGE as u32 - 1)
+        & !(PAGE as u32 - 1);
+    let mut page = lo;
+    while page < hi && page_source(sections.clone(), image_addr, page) != PageSource::Ram {
+        page += PAGE as u32;
+    }
+    (lo, page)
+}
+
 #[cfg(test)]
 mod tests {
     use sha2::Sha512;
@@ -391,5 +468,34 @@ mod tests {
         assert_ne!(h, code_hash::<Sha512>(0x2000_0000, secs.iter().copied(), &data[..23]));
         let nocopy = [(0x2000_0000u32, 0x0500_0010u32), (0x2002_0000, 0x0300_1000 | SECTION_NOCOPY)];
         assert_eq!(data_len(nocopy.iter().copied()), 0x10);
+    }
+
+    /// tiffin-fido 2.2.0's sections: rodata and friends, code, data, bss.
+    const FIDO: [(u32, u32); 7] = [
+        (0x0001_0114, 11556),
+        (0x0001_2e38, 17056),
+        (0x0001_70d8, 3764 | 0x10 << 24),
+        (0x0001_7f8c, 19736 | 0x08 << 24),
+        (0x0001_dca4, 155524 | SECTION_EXECUTE),
+        (0x0004_4c28, 96 | SECTION_WRITE),
+        (0x0004_4c88, 1040 | SECTION_WRITE | SECTION_NOCOPY),
+    ];
+
+    #[test]
+    fn stored_pages_run_in_place() {
+        let pad = store_pad(FIDO[0].0, FIDO.len());
+        assert_eq!(pad, 0xd0);
+        let at = 0x6024_3000 + pad;
+        // everything up to the page shared by the end of the code and the data
+        assert_eq!(stored_pages(FIDO.iter().copied(), at), (0x10000, 0x44000));
+        // rodata is a whole number of pages from where it is stored, and so is the code, one
+        // page further (the ELF's segments are a page apart in memory, not in the file)
+        assert_eq!(page_source(FIDO.iter().copied(), at, 0x10000), PageSource::Stored(0x6024_3000, false));
+        assert_eq!(page_source(FIDO.iter().copied(), at, 0x1c000), PageSource::Stored(0x6024_f000, false));
+        assert_eq!(page_source(FIDO.iter().copied(), at, 0x1d000), PageSource::Stored(0x6024_f000, true));
+        assert_eq!(page_source(FIDO.iter().copied(), at, 0x44000), PageSource::Ram);
+        assert_eq!(page_source(FIDO.iter().copied(), at, 0x46000), PageSource::Empty);
+        // stored anywhere else in its page, nothing runs in place
+        assert_eq!(stored_pages(FIDO.iter().copied(), at + 8), (0x10000, 0x10000));
     }
 }
