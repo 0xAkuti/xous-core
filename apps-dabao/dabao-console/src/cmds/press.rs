@@ -4,7 +4,8 @@ use crate::{CommonEnv, ShellCmdApi};
 
 /// Acts as a press of PROG for the user-presence check (usb-bao1x `presence.rs`): answers an
 /// app waiting for a press, or else approves the next request within 30 s. `press hold` acts as
-/// holding PB1 (pairing, reset, restore). Lets a remote host test without a hand on the board.
+/// holding PB1 (pairing, reset, restore), `press no` as a double tap of PB1 (refuses what
+/// waits). Lets a remote host test without a hand on the board.
 ///
 /// Development only, like the rest of this console: anyone on the serial console can approve.
 /// Release images don't include dabao-console.
@@ -16,8 +17,20 @@ impl<'a> ShellCmdApi<'a> for Press {
 
     fn process(&mut self, args: String, env: &mut CommonEnv) -> Result<Option<String>, xous::Error> {
         let _ = env;
-        let hold = args.as_str().trim() == "hold";
-        usb_bao1x::UsbHid::new().simulate_press(hold)?;
-        Ok(Some(String::from(if hold { "PB1 hold simulated" } else { "PROG press simulated" })))
+        let usb = usb_bao1x::UsbHid::new();
+        Ok(Some(String::from(match args.as_str().trim() {
+            "hold" => {
+                usb.simulate_press(true)?;
+                "PB1 hold simulated"
+            }
+            "no" => {
+                usb.simulate_double_tap()?;
+                "PB1 double tap (refuse) simulated"
+            }
+            _ => {
+                usb.simulate_press(false)?;
+                "PROG press simulated"
+            }
+        })))
     }
 }
