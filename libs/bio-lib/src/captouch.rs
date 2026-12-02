@@ -27,6 +27,8 @@ pub struct Captouch {
     resource_grant: ResourceGrant,
     threshold: u32,
     baseline: u32,
+    /// The FIFO the core reports on (FIFO3, or FIFO2 for a second sensor; Tiffin).
+    fifo: Fifo,
 }
 
 impl Resources for Captouch {
@@ -53,6 +55,20 @@ impl Drop for Captouch {
 impl Captouch {
     /// If IoConfigMode is None, the system defaults to Overwrite mode.
     pub fn new(pin: u5, io_mode: Option<IoConfigMode>) -> Result<Self, BioError> {
+        Self::new_on(pin, io_mode, Fifo::Fifo3)
+    }
+
+    /// As `new`, reporting on `fifo` (FIFO3 or FIFO2), so that two sensors can run at once, each
+    /// on a core of its own (Tiffin: the Dabao's approve and refuse pads).
+    pub fn new_on(pin: u5, io_mode: Option<IoConfigMode>, fifo: Fifo) -> Result<Self, BioError> {
+        let code = match fifo {
+            Fifo::Fifo3 => captouch_sense_code(),
+            Fifo::Fifo2 => captouch_sense_fifo2_code(),
+            _ => return Err(BioError::InternalError),
+        };
+        // pins are reserved by claimer name: the second sensor has its own
+        let claimer = if fifo == Fifo::Fifo2 { "Captouch FIFO2".to_string() } else { Self::resource_spec().claimer };
+        let spec = ResourceSpec { claimer, fifos: vec![fifo], ..Self::resource_spec() };
         let iox = bao1x_api::iox::IoxHal::new();
         let port_config = bao1x_api::bio::bio_bit_to_port_and_pin(pin);
         log::debug!("port config: {:?}", port_config);
@@ -68,13 +84,13 @@ impl Captouch {
         );
         let mut bio_ss = Bio::new();
         // claim core resource and initialize it
-        let resource_grant = bio_ss.claim_resources(&Self::resource_spec())?;
+        let resource_grant = bio_ss.claim_resources(&spec)?;
         let config =
             CoreConfig { clock_mode: bao1x_api::bio::ClockMode::ExternalPin(BioPin::new(pin.as_u8())) };
-        bio_ss.init_core(resource_grant.cores[0], captouch_sense_code(), config)?;
+        bio_ss.init_core(resource_grant.cores[0], code, config)?;
 
         // claim pin resource - this only claims the resource, it does not configure it
-        bio_ss.claim_dynamic_pin(pin.as_u8(), &Captouch::resource_spec().claimer)?;
+        bio_ss.claim_dynamic_pin(pin.as_u8(), &spec.claimer)?;
         // now configure the claimed resource
         let mut io_config = IoConfig::default();
         io_config.mapped = 1 << pin.as_u32();
@@ -84,9 +100,9 @@ impl Captouch {
         bio_ss.set_core_run_state(&resource_grant, true);
         // safety: fifo1 and fifo2 are stored in this object so they aren't Drop'd before the object is
         // destroyed
-        let txrx_handle = unsafe { bio_ss.get_core_handle(Fifo::Fifo3) }?.expect("Didn't get FIFO3 handle");
+        let txrx_handle = unsafe { bio_ss.get_core_handle(fifo) }?.expect("Didn't get the FIFO handle");
         let mut txrx = CoreCsr::from_handle(&txrx_handle);
-        txrx.csr.wo(bio_bdma::SFR_TXF3, 1 << pin.as_u32());
+        txrx.csr.wo(if fifo == Fifo::Fifo2 { bio_bdma::SFR_TXF2 } else { bio_bdma::SFR_TXF3 }, 1 << pin.as_u32());
 
         Ok(Self {
             bio_ss,
@@ -96,10 +112,13 @@ impl Captouch {
             resource_grant,
             threshold: DEFAULT_THRESHOLD,
             baseline: 0,
+            fifo,
         })
     }
 
-    pub fn raw_status(&self) -> u32 { self.txrx.csr.r(bio_bdma::SFR_RXF3) }
+    pub fn raw_status(&self) -> u32 {
+        self.txrx.csr.r(if self.fifo == Fifo::Fifo2 { bio_bdma::SFR_RXF2 } else { bio_bdma::SFR_RXF3 })
+    }
 
     /// Sets the noise threshold for response of the sensor
     pub fn set_threshold(&mut self, threshold: u32) { self.threshold = threshold; }
@@ -286,5 +305,53 @@ bio_code!(
     // the line below keeps us from blocking on the FIFO being full - we steal our own entry
     // and cause the host to read the stale value in the FIFO.
     "mv    x0, x19",         // drain the FIFO entry - host will read the "stale" empty entry
+    "j     10b"
+);
+
+/// The same sensor, reporting on FIFO2 (x18) instead of FIFO3 (x19) (Tiffin).
+#[rustfmt::skip]
+bio_code!(
+    captouch_sense_fifo2_code,
+    CAPTOUCH_SENSE_FIFO2_START,
+    CAPTOUCH_SENSE_FIFO2_END,
+
+    "mv    x5, x18",         // Load pin mask into register x5.
+    "mv    x26, x5",         // Set GPIO mask to our pin.
+"10:", // start of sensor loop
+    "mv    x24, x5",         // Configure pin as an OUTPUT.
+    "mv    x23, x0",         // Drive pin LOW.
+
+    "li    x6, 0x100",
+"20:", // wait loop for "low" settling - this can be made much shorter if needed
+    // as it is, the sampling rate is about 236kHz, which is already quite high
+    "addi  x6, x6, -1",
+    "bne   x6, x0, 20b",
+
+    "mv    x7,  x31",        // remember aclk time
+    "mv    x25, x5",         // make it an input
+    // now, the pull-up on the pin will slowly charge the capacitance on the pin. We wait
+    // for the rising edge to be detected and that is our captouch interval
+    "mv    x20, x0",         // wait for quantum: based on EXTCLK rising edge on the configured pin
+
+    "mv    x8,  x31",        // remember aclk time
+
+    // mask out core ID
+    "li    x10, 0x3FFFFFFF",  // x10 is re-used in roll-over computation below
+    "and   x7, x7, x10",
+    "and   x8, x8, x10",
+
+    // handle roll-over case: x7 is greater than x8 in the case of roll-over
+    "bgtu  x7, x8, 30f",
+    "sub   x9, x8, x7",      // total cycles is x8 - x7
+    "j 40f",
+"30:", // roll-over path
+    "sub   x10, x10, x7",      // x10 now contains cycles from max versus start
+    "add   x9, x10, x8",      // total cycles is x10 + x8 (masked)
+
+"40:",
+    "mv    x18, x9",         // report the delta-t
+    // the line below keeps us from blocking on the FIFO being full - we steal our own entry
+    // and cause the host to read the stale value in the FIFO.
+    "mv    x0, x18",         // drain the FIFO entry - host will read the "stale" empty entry
     "j     10b"
 );
