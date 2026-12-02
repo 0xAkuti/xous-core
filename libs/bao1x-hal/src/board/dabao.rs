@@ -34,6 +34,8 @@ pub use bao1x_api::offsets::*;
 
 /// BIO pin of the touch pad apps' `user-presence` waits for (PB1; usb-bao1x `touch.rs`).
 pub const PRESENCE_TOUCH_BIO_PIN: u8 = 1;
+/// BIO pin of the refuse pad (PC1, across the board from PB1; usb-bao1x `presence.rs`).
+pub const PRESENCE_REFUSE_BIO_PIN: u8 = 17;
 
 const SE0_PIN: u8 = 13;
 const SE0_PORT: IoxPort = IoxPort::PC;
