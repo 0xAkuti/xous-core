@@ -51,6 +51,8 @@ pub struct Router {
     outstanding: Vec<(u32, u8)>,
     /// App manager upload in progress (manager.rs).
     pub(crate) upload: Option<crate::manager::Upload>,
+    /// A kept app being streamed into the store (manager.rs).
+    pub(crate) stream: Option<crate::manager::Stream>,
     /// FIDO HID interface and user presence for apps (fido.rs).
     pub(crate) fido: crate::fido::FidoPort,
     /// The Ledger-compatible HID interface (`ledger-compat` builds) for the app holding it.
@@ -80,6 +82,7 @@ impl Router {
             listeners: Vec::new(),
             outstanding: Vec::new(),
             upload: None,
+            stream: None,
             fido: crate::fido::FidoPort::new(),
             ledger: crate::fido::HidPort::new(),
             touch_op: None,

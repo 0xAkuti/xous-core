@@ -79,6 +79,13 @@ pub const OP_STORE_READ: u8 = 0x26;
 /// close every touch window (`presence.rs`; `tiffin lock`) -> windows that were open u8.
 /// Anyone may: it only takes convenience away.
 pub const OP_LOCK: u8 = 0x27;
+/// Stream a kept app into the store as it is uploaded (Tiffin `docs/app-store.md`): owner
+/// signature (64), the hash it signs (64: SHA-512 of manifest, image and host part), manifest
+/// (240), total length u32 (image, then its host part), image length u32. The chunks that follow
+/// (`OP_CHUNK`) go to the store as they come, not to RAM; the last one answers with the store's
+/// commit, and `OP_COMMIT` then starts the app from the store.
+pub const OP_PERSIST_STREAM: u8 = 0x28;
+const STREAM_LEN: usize = 1 + 64 + 64 + 240 + 8;
 /// Most bytes one `OP_STORE_READ` answers: with the status byte it must fit in a frame.
 pub const STORE_READ_MAX: usize = 1024;
 const _: () = assert!(1 + STORE_READ_MAX <= tiffin_frames::MAX_PAYLOAD);
@@ -190,6 +197,18 @@ impl Drop for Upload {
         buf.fill(0);
         xous::unmap_memory(self.mem).ok();
     }
+}
+
+/// A kept app being written to the store as it is uploaded (`OP_PERSIST_STREAM`).
+pub struct Stream {
+    sig: [u8; 64],
+    hash: [u8; 64],
+    manifest: [u8; 240],
+    total: usize,
+    image_len: usize,
+    /// Bytes written. The store's session starts with the first chunk, which holds the section
+    /// table that the image's place in its page depends on (`tiffin_manifest::store_pad`).
+    written: usize,
 }
 
 /// Free RAM in bytes, if the kernel says.
@@ -414,6 +433,7 @@ impl Router {
                     return status(ST_TOO_LARGE);
                 }
                 self.upload = None;
+                self.stream = None;
                 match Upload::new(total, image) {
                     Some(up) => {
                         self.upload = Some(up);
@@ -422,8 +442,30 @@ impl Router {
                     None => status(ST_NO_MEMORY),
                 }
             }
+            Some(&OP_PERSIST_STREAM) if p.len() == STREAM_LEN => {
+                let word = |at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap()) as usize;
+                let (total, image) = (word(369), word(373));
+                // an earlier upload's pages go back first
+                self.upload = None;
+                self.stream = None;
+                if image > MAX_IMAGE || total < image || total - image > keystore_api::tiffin::MAX_HOST_PART {
+                    return status(ST_TOO_LARGE);
+                }
+                self.stream = Some(Stream {
+                    sig: p[1..65].try_into().unwrap(),
+                    hash: p[65..129].try_into().unwrap(),
+                    manifest: p[129..369].try_into().unwrap(),
+                    total,
+                    image_len: image,
+                    written: 0,
+                });
+                status(ST_OK)
+            }
             Some(&OP_CHUNK) if p.len() > 5 => {
                 let off = u32::from_le_bytes(p[1..5].try_into().unwrap()) as usize;
+                if self.stream.is_some() {
+                    return self.stream_chunk(off, &p[5..]);
+                }
                 let Some(up) = self.upload.as_mut() else { return status(ST_BAD_REQUEST) };
                 if !up.put(off, &p[5..]) {
                     return status(ST_BAD_REQUEST);
@@ -514,16 +556,17 @@ impl Router {
     }
 
     fn commit(&mut self, manifest: &[u8]) -> Result<(u8, [u8; 32]), u8> {
-        let up = self.upload.take().ok_or(ST_BAD_REQUEST)?;
-        if !up.complete() {
+        let up = self.upload.take();
+        if up.as_ref().is_some_and(|up| !up.complete()) || self.stream.take().is_some() {
             return Err(ST_BAD_REQUEST);
         }
-        // just kept (`persist`): run it from the store, its code in place
+        // just kept (`persist`, or streamed into the store): run it from the store, its code in
+        // place
         if let Some((slot, len, m)) = self.stored().into_iter().find(|(_, _, m)| m[..] == *manifest) {
             drop(up);
             return self.start_stored(slot, len, &m);
         }
-        self.start_app(up, manifest)
+        self.start_app(up.ok_or(ST_BAD_REQUEST)?, manifest)
     }
 
     /// Starts an app loaded into RAM from its runtime image (an upload). The image's pages are
@@ -754,9 +797,7 @@ impl Router {
 
     /// Stores `bytes` (the image, its first `image_len` bytes, then the host part).
     fn persist_image(&mut self, bytes: &[u8], image_len: usize, sig: &[u8], manifest: &[u8]) -> Vec<u8> {
-        // where the image starts in its page, so that its read-only pages can run in place
         let Some((_, sections, _)) = parse_image(&bytes[..image_len]) else { return status(ST_BAD_IMAGE) };
-        let pad = tiffin_manifest::store_pad(sections[0].0, sections.len());
         let hash: [u8; 64] = {
             use sha2::Digest;
             let mut h = sha2::Sha512::new();
@@ -764,31 +805,77 @@ impl Router {
             h.update(bytes);
             h.finalize().into()
         };
-        let begun = self.keystore_store(store_op::BEGIN, |pg| {
-            pg[8..248].copy_from_slice(manifest);
-            pg[248..252].copy_from_slice(&(image_len as u32).to_le_bytes());
-            pg[252..256].copy_from_slice(&((bytes.len() - image_len) as u32).to_le_bytes());
-            pg[256..320].copy_from_slice(&hash);
-            pg[320..384].copy_from_slice(sig);
-            pg[384..388].copy_from_slice(&(pad as u32).to_le_bytes());
-        });
-        if let Err(r) = begun {
-            return store_status(r);
+        let r = self
+            .store_begin(manifest, image_len, bytes.len() - image_len, &hash, sig, &sections)
+            .and_then(|_| self.store_write(0, bytes))
+            .and_then(|_| self.keystore_store(store_op::COMMIT, |_| {}).map(|_| ()));
+        match r {
+            Ok(()) => status(ST_OK),
+            Err(r) => store_status(r),
         }
-        for (k, chunk) in bytes.chunks(STORE_CHUNK).enumerate() {
-            let w = self.keystore_store(store_op::WRITE, |pg| {
-                pg[8..12].copy_from_slice(&((k * STORE_CHUNK) as u32).to_le_bytes());
-                pg[12..16].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
-                pg[16..16 + chunk.len()].copy_from_slice(chunk);
-            });
-            if let Err(r) = w {
+    }
+
+    /// The next chunk of a streamed kept app (`OP_PERSIST_STREAM`), written to the store; the
+    /// last one commits the store entry and answers with its result.
+    fn stream_chunk(&mut self, off: usize, data: &[u8]) -> Vec<u8> {
+        let Some(mut s) = self.stream.take() else { return status(ST_BAD_REQUEST) };
+        if off != s.written || off + data.len() > s.total {
+            return status(ST_BAD_REQUEST);
+        }
+        if off == 0 {
+            // the whole section table is in the first chunk (12 + 8 * 32 bytes at most)
+            let Some((_, sections)) = parse_head(data, s.image_len) else { return status(ST_BAD_IMAGE) };
+            if let Err(r) = self.store_begin(&s.manifest, s.image_len, s.total - s.image_len, &s.hash, &s.sig, &sections) {
                 return store_status(r);
             }
+        }
+        if let Err(r) = self.store_write(off, data) {
+            return store_status(r);
+        }
+        s.written += data.len();
+        if s.written < s.total {
+            self.stream = Some(s);
+            return status(ST_OK);
         }
         match self.keystore_store(store_op::COMMIT, |_| {}) {
             Ok(_) => status(ST_OK),
             Err(r) => store_status(r),
         }
+    }
+
+    /// Starts a store entry (the key service checks the owner's signature over `hash`), with the
+    /// image placed in its page so that its read-only pages can run in place.
+    fn store_begin(
+        &mut self,
+        manifest: &[u8],
+        image_len: usize,
+        host_len: usize,
+        hash: &[u8; 64],
+        sig: &[u8],
+        sections: &[(u32, u32)],
+    ) -> Result<(), StoreResult> {
+        let pad = tiffin_manifest::store_pad(sections[0].0, sections.len());
+        self.keystore_store(store_op::BEGIN, |pg| {
+            pg[8..248].copy_from_slice(manifest);
+            pg[248..252].copy_from_slice(&(image_len as u32).to_le_bytes());
+            pg[252..256].copy_from_slice(&(host_len as u32).to_le_bytes());
+            pg[256..320].copy_from_slice(hash);
+            pg[320..384].copy_from_slice(sig);
+            pg[384..388].copy_from_slice(&(pad as u32).to_le_bytes());
+        })
+        .map(|_| ())
+    }
+
+    /// Writes `bytes` at `off` (into image || host part) of the store entry being written.
+    fn store_write(&mut self, off: usize, bytes: &[u8]) -> Result<(), StoreResult> {
+        for (k, chunk) in bytes.chunks(STORE_CHUNK).enumerate() {
+            self.keystore_store(store_op::WRITE, |pg| {
+                pg[8..12].copy_from_slice(&((off + k * STORE_CHUNK) as u32).to_le_bytes());
+                pg[12..16].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
+                pg[16..16 + chunk.len()].copy_from_slice(chunk);
+            })?;
+        }
+        Ok(())
     }
 
     /// (slot, image length, host part length, manifest) of every stored app.
