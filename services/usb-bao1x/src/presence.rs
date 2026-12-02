@@ -181,11 +181,16 @@ impl Presence {
                 return Some(Answer::Refused);
             }
         }
-        if let (Some(key), Some(until)) = (window, self.sim_hold_until) {
-            self.sim_hold_until = None;
-            if now <= until {
-                self.open((pid, key), now);
-                return Some(Answer::Held);
+        // a simulated hold sent before the request (the bridge runs one command at a time, so
+        // it can't arrive during the wait): the next manager hold, or a window
+        if hold || window.is_some() {
+            if let Some(until) = self.sim_hold_until.take() {
+                if now <= until {
+                    if let Some(key) = window {
+                        self.open((pid, key), now);
+                    }
+                    return Some(Answer::Held);
+                }
             }
         }
         if !hold && self.sim_grants.0 > 0 {
@@ -346,9 +351,10 @@ impl Presence {
     /// Development console: the waiting app is answered as if PROG was pressed (`Hold`: as if
     /// PB1 was held; `DoubleTap`: refused), or else a press approves (a double tap refuses) the
     /// next request within `SIMULATED_MS`: the bridge can't send one while a request waits. A
-    /// simulated press doesn't answer a wait for a hold. A hold while nothing waits opens a
-    /// window at the next wait a window may cover (within `SIMULATED_MS`), and approves nothing
-    /// else; a double tap while nothing waits also closes the windows, as a real one does.
+    /// simulated press doesn't answer a wait for a hold. A hold while nothing waits answers the
+    /// next wait for a hold (pair, reset, restore) or opens a window at the next wait a window
+    /// may cover, whichever comes first within `SIMULATED_MS`, and approves nothing else; a
+    /// double tap while nothing waits also closes the windows, as a real one does.
     pub fn simulate(&mut self, now: u64, what: Simulated) -> Option<Answer> {
         if self.waiter.is_some() {
             match what {
@@ -356,7 +362,11 @@ impl Presence {
                     self.waiter = None;
                     return Some(Answer::Refused);
                 }
-                Simulated::Hold => return self.approve(true, now),
+                Simulated::Hold => {
+                    // the latest simulated answer counts: an earlier hold for later is spent
+                    self.sim_hold_until = None;
+                    return self.approve(true, now);
+                }
                 Simulated::Press if !self.waits_for_hold() => {
                     self.waiter = None;
                     return Some(Answer::Pressed);
@@ -770,8 +780,6 @@ mod tests {
         assert_eq!(p.simulate(0, Simulated::Hold), None);
         assert_eq!(p.wait(5, 10, 1000, false, None), None, "not an unmarked wait");
         p.waiter = None;
-        assert_eq!(p.wait(5, 20, 1000, true, None), None, "not a manager hold");
-        p.waiter = None;
         assert_eq!(p.wait(5, 30, 1000, false, Some(ID)), Some(Answer::Held));
         assert_eq!(p.wait(5, 40, 1000, false, Some(ID)), Some(Answer::Covered));
         assert_eq!(p.lock(), 1);
@@ -788,8 +796,15 @@ mod tests {
         p.wait(5, 100, 1000, false, Some(ID));
         p.simulate(110, Simulated::DoubleTap);
         assert!(p.windows(110).is_empty());
-        // it times out after SIMULATED_MS
+        // or answers the next manager hold (pair, reset, restore), sent before it as the bridge does
         p.refuse_until = None;
+        p.simulate(150, Simulated::Hold);
+        assert_eq!(p.wait(5, 160, 1000, false, None), None, "not an unmarked wait");
+        p.waiter = None;
+        assert_eq!(p.wait(5, 170, 1000, true, None), Some(Answer::Held));
+        assert_eq!(p.wait(5, 180, 1000, true, None), None, "once");
+        p.waiter = None;
+        // it times out after SIMULATED_MS
         p.simulate(200, Simulated::Hold);
         assert_eq!(p.wait(5, 201 + SIMULATED_MS, 1000, false, Some(ID)), None);
     }

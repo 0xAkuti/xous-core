@@ -4,8 +4,8 @@ use crate::{CommonEnv, ShellCmdApi};
 
 /// Acts as a press of PROG for the user-presence check (usb-bao1x `presence.rs`): answers an
 /// app waiting for a press, or else approves the next request within 30 s. `press hold` acts as
-/// holding PB1 (pairing, reset, restore; with nothing waiting, it opens a touch window at the
-/// next wait that allows one), `press no` as a double tap of PB1 (refuses what waits, and closes
+/// holding PB1 (pairing, reset, restore; with nothing waiting, it answers the next of those or
+/// opens a touch window at the next wait that allows one, within 30 s), `press no` as a double tap of PB1 (refuses what waits, and closes
 /// the touch windows). Lets a remote host test without a hand on the board.
 ///
 /// Development only, like the rest of this console: anyone on the serial console can approve.
