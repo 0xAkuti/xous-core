@@ -608,7 +608,8 @@ pub const MAX_STORED_APPS: usize = 16;
 /// `STORE_IMAGE_OFFSET + pad`, then the host part: the app's signed description for computers
 /// (Tiffin `docs/app-commands.md`), opaque here.
 pub const STORE_MAGIC: &[u8; 4] = b"TFNS";
-pub const STORE_FORMAT: u32 = 3;
+/// 4: manifests in format 2 (RAM beyond the image).
+pub const STORE_FORMAT: u32 = 4;
 pub const STORE_HEADER_LEN: usize = 4 + 4 + 4 + 4 + 64 + 240 + 4;
 pub const STORE_IMAGE_OFFSET: usize = 4096;
 /// Largest host part.

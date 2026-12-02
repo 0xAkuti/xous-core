@@ -55,8 +55,9 @@ pub fn verify_owner(owners: &Owners, op: u8, challenge: &[u8; 32], hash: &[u8; 6
 
 /// Most runs of pages an entry may take.
 const MAX_RUNS: usize = 7;
-/// Directory version: entries list runs of pages.
-const DIR_VERSION: u32 = 2;
+/// Directory version: entries list runs of pages (2); apps with manifest format 2 (3: older
+/// entries are dropped, their manifests no longer parse).
+const DIR_VERSION: u32 = 3;
 
 /// A run of store pages, within one range.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
