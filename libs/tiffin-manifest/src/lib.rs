@@ -15,13 +15,11 @@ pub const TAG: [u8; 4] = *b"TfnA";
 pub const LEN: usize = 240;
 /// Size of the tag data: the app index, then the manifest.
 pub const TAG_LEN: usize = 4 + LEN;
-/// The format of new manifests: permissions are a u16 at offset 8, then the RAM the app may
-/// hold beyond its image, in 4 KiB pages (u16, nonzero): heap, stacks and what it maps. Its
-/// code and data are counted from the image (Tiffin `docs/ram.md`).
+/// The manifest format: permissions are a u16 at offset 8, then the RAM the app may hold beyond
+/// its image, in 4 KiB pages (u16, nonzero): heap, stacks and what it maps. Its code and data
+/// are counted from the image (Tiffin `docs/ram.md`). Format 1 (the RAM covered the whole app)
+/// is no longer accepted.
 pub const FORMAT: u32 = 2;
-/// The first format, still accepted: the same fields, but the RAM covers the whole app, its
-/// code and data included.
-pub const FORMAT_WHOLE: u32 = 1;
 /// RAM page size for [`Manifest::ram_bytes`].
 pub const RAM_PAGE: usize = 4096;
 /// The least RAM an app may hold beyond its image: a page of stack and a page of heap.
@@ -95,7 +93,7 @@ pub mod perm {
 pub enum Error {
     /// Not `LEN` (or `TAG_LEN`) bytes.
     Length,
-    /// `format` is neither [`FORMAT`] nor [`FORMAT_WHOLE`].
+    /// `format` is not [`FORMAT`].
     Format,
     /// No RAM (or more than 65535 pages), or permissions that don't fit 16 bits.
     Ram,
@@ -108,8 +106,7 @@ pub struct Manifest {
     pub format: u32,
     pub app_version: u32,
     pub permissions: u32,
-    /// RAM in 4 KiB pages (nonzero): beyond the app's image ([`FORMAT`]), or all of it
-    /// ([`FORMAT_WHOLE`]). See [`Manifest::ram_beyond`].
+    /// The RAM the app may hold beyond its image, in 4 KiB pages (nonzero).
     pub ram_pages: u16,
     app_id_len: u32,
     app_id: [u8; MAX_APP_ID],
@@ -139,7 +136,7 @@ pub fn valid_app_id(id: &[u8]) -> bool {
 fn u32_at(b: &[u8], off: usize) -> u32 { u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]) }
 
 impl Manifest {
-    /// A manifest ([`FORMAT`]) with an empty signature, for the signing tool to fill in. `ram`:
+    /// A manifest with an empty signature, for the signing tool to fill in. `ram`:
     /// the RAM the app may hold beyond its image (heap, stacks), in bytes (rounded up to pages).
     pub fn new(
         app_id: &[u8],
@@ -177,7 +174,7 @@ impl Manifest {
             return Err(Error::Length);
         }
         let format = u32_at(b, 0);
-        if format != FORMAT && format != FORMAT_WHOLE {
+        if format != FORMAT {
             return Err(Error::Format);
         }
         let (permissions, ram_pages) = (u16::from_le_bytes([b[8], b[9]]) as u32, u16::from_le_bytes([b[10], b[11]]));
@@ -242,17 +239,8 @@ impl Manifest {
 
     pub fn app_id(&self) -> &[u8] { &self.app_id[..self.app_id_len as usize] }
 
-    /// The RAM field in bytes, as declared (see [`Manifest::ram_beyond`]).
+    /// The RAM the app may hold beyond its image, in bytes.
     pub fn ram_bytes(&self) -> usize { self.ram_pages as usize * RAM_PAGE }
-
-    /// The RAM the app may hold beyond its image, whose pages span `span` bytes when loaded
-    /// into RAM (first section's page to the last section's end, and the page of start code).
-    /// None if that is less than [`MIN_BEYOND`] (a [`FORMAT_WHOLE`] manifest declaring less than
-    /// its own code and data).
-    pub fn ram_beyond(&self, span: usize) -> Option<usize> {
-        let beyond = if self.format == FORMAT_WHOLE { self.ram_bytes().checked_sub(span)? } else { self.ram_bytes() };
-        (beyond >= MIN_BEYOND).then_some(beyond)
-    }
 
     /// The word at offset 8: the permissions, and the RAM pages above them.
     fn perm_word(&self) -> u32 { self.permissions | (self.ram_pages as u32) << 16 }
@@ -455,23 +443,12 @@ mod tests {
     }
 
     #[test]
-    fn ram_beyond_the_image() {
+    fn format_2_only() {
         let m = Manifest::new(b"a.b", 1, 0, 144 * 1024, [0; 32], [0; 64]).unwrap();
-        assert_eq!(m.format, FORMAT);
-        // format 2: the declared RAM, whatever the image's size
-        assert_eq!(m.ram_beyond(240 * 1024), Some(144 * 1024));
-        assert_eq!(Manifest::new(b"a.b", 1, 0, 4096, [0; 32], [0; 64]).unwrap().ram_beyond(0), None);
-        // format 1: the declared RAM less the image, still parsed
-        let mut b = Manifest { format: FORMAT_WHOLE, ram_pages: 96, ..m.clone() }.to_bytes();
-        let old = Manifest::parse(&b).unwrap();
-        assert_eq!(old.ram_beyond(240 * 1024), Some(144 * 1024));
-        assert_eq!(old.ram_beyond(383 * 1024), None);
-        assert_eq!(old.ram_beyond(385 * 1024), None);
-        // the format is signed
-        let (x, n) = m.signed_message();
-        let (y, k) = Manifest { format: FORMAT_WHOLE, ..m.clone() }.signed_message();
-        assert_ne!(&x[..n], &y[..k]);
-        b[0] = 3;
+        assert_eq!((m.format, m.ram_bytes()), (FORMAT, 144 * 1024));
+        // format 1 (whole-app RAM) is refused
+        let mut b = m.to_bytes();
+        b[0] = 1;
         assert_eq!(Manifest::parse(&b), Err(Error::Format));
     }
 
