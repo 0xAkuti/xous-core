@@ -31,10 +31,8 @@ pub const OP_BEGIN: u8 = 0x10;
 pub const OP_CHUNK: u8 = 0x11;
 pub const OP_COMMIT: u8 = 0x12;
 pub const OP_UNLOAD: u8 = 0x13;
-/// App store (docs/app-store.md, keystore `appstore.rs`); a paired computer signs persist and
-/// forget. persist: owner signature (64), manifest (240); stores the upload, image and host part
-/// (and keeps it for the commit that starts the app)
-pub const OP_PERSIST: u8 = 0x14;
+/// App store (docs/app-store.md, keystore `appstore.rs`); a paired computer signs persist
+/// (`OP_PERSIST_STREAM`) and forget. Op 0x14 (persist an upload held in RAM) is gone.
 /// -> challenge (32), single use, for the next persist or forget
 pub const OP_CHALLENGE: u8 = 0x15;
 /// forget: identity (32), owner signature (64)
@@ -350,8 +348,7 @@ struct Layout {
     lo: usize,
     ram_from: usize,
     hi: usize,
-    /// The RAM limit: the RAM block, and what the manifest declares beyond the image
-    /// (`Manifest::ram_beyond`).
+    /// The RAM limit: the RAM block, and what the manifest declares beyond the image.
     limit: usize,
 }
 
@@ -367,11 +364,11 @@ impl Layout {
         }
         // the RAM the app may take (the kernel holds it to that): its pages in RAM (the block
         // below), and what its manifest declares beyond its image
-        let Some(beyond) = m.ram_beyond(span) else {
-            log::warn!("manager: manifest declares {} k of RAM, less than the app's code", m.ram_bytes() / 1024);
+        if m.ram_bytes() < tiffin_manifest::MIN_BEYOND {
+            log::warn!("manager: manifest declares {} k of RAM, less than a stack and a heap page", m.ram_bytes() / 1024);
             return Err(ST_BAD_IMAGE);
-        };
-        Ok(Layout { entry, lo, ram_from, hi, limit: hi - ram_from + PAGE + beyond })
+        }
+        Ok(Layout { entry, lo, ram_from, hi, limit: hi - ram_from + PAGE + m.ram_bytes() })
     }
 
     /// Bytes mapped from the store.
@@ -496,7 +493,6 @@ impl Router {
                 Err(r) => store_status(r),
             },
             Some(&OP_FORGET) if p.len() == 97 => self.store_simple(store_op::REMOVE, &p[1..], 0, 0),
-            Some(&OP_PERSIST) if p.len() == 1 + 64 + 240 => self.persist(&p[1..65], &p[65..]),
             Some(&OP_STORE_LIST) if p.len() <= 2 => self.store_list(p.get(1).copied().unwrap_or(0)),
             Some(&OP_SETUP_STATUS) if p.len() == 1 => self.store_simple(store_op::SETUP_STATUS, &[], 8, 1),
             Some(&OP_SETUP_START) if p.len() == 1 => self.store_simple(store_op::SETUP_START, &[], 8, 64),
@@ -556,17 +552,16 @@ impl Router {
     }
 
     fn commit(&mut self, manifest: &[u8]) -> Result<(u8, [u8; 32]), u8> {
-        let up = self.upload.take();
-        if up.as_ref().is_some_and(|up| !up.complete()) || self.stream.take().is_some() {
+        if self.stream.take().is_some() {
             return Err(ST_BAD_REQUEST);
         }
-        // just kept (`persist`, or streamed into the store): run it from the store, its code in
-        // place
-        if let Some((slot, len, m)) = self.stored().into_iter().find(|(_, _, m)| m[..] == *manifest) {
-            drop(up);
-            return self.start_stored(slot, len, &m);
+        // an upload: loaded into RAM
+        if let Some(up) = self.upload.take() {
+            return if up.complete() { self.start_app(up, manifest) } else { Err(ST_BAD_REQUEST) };
         }
-        self.start_app(up.ok_or(ST_BAD_REQUEST)?, manifest)
+        // just streamed into the store: run it from there, its code in place
+        let (slot, len, m) = self.stored().into_iter().find(|(_, _, m)| m[..] == *manifest).ok_or(ST_BAD_REQUEST)?;
+        self.start_stored(slot, len, &m)
     }
 
     /// Starts an app loaded into RAM from its runtime image (an upload). The image's pages are
@@ -604,7 +599,7 @@ impl Router {
         let m = check_manifest(manifest)?;
         let head = self.read_stored(slot, 0, len.min(12 + 8 * MAX_SECTIONS)).ok_or(ST_BAD_IMAGE)?;
         let (entry, sections) = parse_head(&head, len).ok_or(ST_BAD_IMAGE)?;
-        // stored where `store_pad` puts it (`persist_image`): only its offset in a page matters
+        // stored where `store_pad` puts it (`store_begin`): only its offset in a page matters
         let pad = tiffin_manifest::store_pad(sections[0].0, sections.len());
         let (_, ram_from) = tiffin_manifest::stored_pages(sections.iter().copied(), pad);
         let layout = Layout::new(entry, &sections, Some(ram_from), &m)?;
@@ -783,34 +778,6 @@ impl Router {
     fn store_simple(&mut self, op: u8, input: &[u8], out_at: usize, out_len: usize) -> Vec<u8> {
         match self.keystore_store(op, |pg| pg[8..8 + input.len()].copy_from_slice(input)) {
             Ok(pg) => [&[ST_OK][..], &pg[out_at..out_at + out_len]].concat(),
-            Err(r) => store_status(r),
-        }
-    }
-
-    /// Stores the upload, which stays for the commit that starts it.
-    fn persist(&mut self, sig: &[u8], manifest: &[u8]) -> Vec<u8> {
-        let Some(up) = self.upload.take() else { return status(ST_BAD_REQUEST) };
-        let r = if up.complete() { self.persist_image(up.bytes(), up.image_len, sig, manifest) } else { status(ST_BAD_REQUEST) };
-        self.upload = Some(up);
-        r
-    }
-
-    /// Stores `bytes` (the image, its first `image_len` bytes, then the host part).
-    fn persist_image(&mut self, bytes: &[u8], image_len: usize, sig: &[u8], manifest: &[u8]) -> Vec<u8> {
-        let Some((_, sections, _)) = parse_image(&bytes[..image_len]) else { return status(ST_BAD_IMAGE) };
-        let hash: [u8; 64] = {
-            use sha2::Digest;
-            let mut h = sha2::Sha512::new();
-            h.update(manifest);
-            h.update(bytes);
-            h.finalize().into()
-        };
-        let r = self
-            .store_begin(manifest, image_len, bytes.len() - image_len, &hash, sig, &sections)
-            .and_then(|_| self.store_write(0, bytes))
-            .and_then(|_| self.keystore_store(store_op::COMMIT, |_| {}).map(|_| ()));
-        match r {
-            Ok(()) => status(ST_OK),
             Err(r) => store_status(r),
         }
     }
