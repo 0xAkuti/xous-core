@@ -1,8 +1,10 @@
-//! The touch pad for user presence (`presence.rs`): a BIO capacitive sensor on PB1. Started the
-//! first time an app waits, and calibrated again when it was idle for a while (the baseline
-//! drifts). Security-critical only through `presence.rs`, which decides what a touch approves.
+//! The touch pads for user presence (`presence.rs`): BIO capacitive sensors, PB1 (approve; BIO
+//! FIFO3) and PC1 (refuse; FIFO2), each on a BIO core of its own. Started the first time an app
+//! waits, and calibrated again when idle for a while (the baseline drifts). Security-critical
+//! only through `presence.rs`, which decides what a touch does.
 
 use arbitrary_int::u5;
+use bao1x_api::bio::Fifo;
 use bio_lib::captouch::Captouch;
 
 /// Every how many presence ticks the sensor is read (the BIO driver's own release polling is
@@ -27,6 +29,10 @@ const CALIBRATION_THRESHOLD: u32 = 5;
 const MIN_THRESHOLD: u32 = 8;
 
 pub struct Touch {
+    /// Which pad, for the log.
+    name: &'static str,
+    pin: u8,
+    fifo: Fifo,
     sensor: Option<Captouch>,
     last: u64,
     failed_at: Option<u64>,
@@ -34,7 +40,15 @@ pub struct Touch {
 }
 
 impl Touch {
-    pub fn new() -> Self { Touch { sensor: None, last: 0, failed_at: None, n: 0 } }
+    /// The approve pad (PB1).
+    pub fn approve() -> Self { Self::new("touch", bao1x_hal::board::PRESENCE_TOUCH_BIO_PIN, Fifo::Fifo3) }
+
+    /// The refuse pad (PC1).
+    pub fn refuse() -> Self { Self::new("refuse pad", bao1x_hal::board::PRESENCE_REFUSE_BIO_PIN, Fifo::Fifo2) }
+
+    fn new(name: &'static str, pin: u8, fifo: Fifo) -> Self {
+        Touch { name, pin, fifo, sensor: None, last: 0, failed_at: None, n: 0 }
+    }
 
     /// Called on each presence tick while presence is active.
     pub fn sample(&mut self, now: u64) -> Sample {
@@ -43,13 +57,13 @@ impl Touch {
             if self.failed_at.map_or(false, |t| now < t + RETRY_MS) {
                 return Sample { touched: None, restarted };
             }
-            match Captouch::new(u5::new(bao1x_hal::board::PRESENCE_TOUCH_BIO_PIN), None) {
+            match Captouch::new_on(u5::new(self.pin), None, self.fifo) {
                 Ok(c) => {
                     self.sensor = Some(c);
                     self.last = 0;
                 }
                 Err(e) => {
-                    log::warn!("presence: no touch sensor ({:?}); PROG only", e);
+                    log::warn!("presence: no {} sensor ({:?})", self.name, e);
                     self.failed_at = Some(now);
                     return Sample { touched: None, restarted };
                 }
@@ -61,10 +75,10 @@ impl Touch {
             match sensor.calibrate(None) {
                 Ok(b) => {
                     sensor.set_threshold((b / 4).max(MIN_THRESHOLD));
-                    log::info!("presence: touch sensor calibrated (baseline {})", b)
+                    log::info!("presence: {} sensor calibrated (baseline {})", self.name, b)
                 }
                 Err(e) => {
-                    log::warn!("presence: touch sensor didn't calibrate ({:?})", e);
+                    log::warn!("presence: {} sensor didn't calibrate ({:?})", self.name, e);
                     self.sensor = None;
                     self.failed_at = Some(now);
                     return Sample { touched: None, restarted: true };

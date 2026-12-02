@@ -266,18 +266,27 @@ impl FidoPort {
     /// The answer to usb-bao1x's own wait, once there is one.
     pub fn take_self_answer(&mut self) -> Option<Answer> { self.self_answer.take() }
 
-    /// Called every `presence::TICK_MS` while `active()`. `pin_low` samples PROG and `touch`
-    /// the touch pad (both only called while presence needs them); `resets` counts USB bus
-    /// resets.
+    /// Called every `presence::TICK_MS` while `active()`. `pin_low` samples PROG, `touch` the
+    /// approve pad and `refuse` the refuse pad (all only called while presence needs them);
+    /// `resets` counts USB bus resets.
     pub fn tick(
         &mut self,
         now: u64,
         pin_low: impl FnOnce() -> bool,
         touch: impl FnOnce() -> crate::touch::Sample,
+        refuse: impl FnOnce() -> crate::touch::Sample,
         resets: u32,
     ) {
         self.port.expire(now);
         if self.presence.active() {
+            // the refuse pad first: a refusal wins over an approval in the same tick
+            let r = refuse();
+            if r.restarted {
+                self.presence.refuse_restarted();
+            }
+            if let Some(a) = self.presence.refuse_sample(r.touched) {
+                self.answer_presence(a, now);
+            }
             let t = touch();
             if t.restarted {
                 self.presence.touch_restarted();

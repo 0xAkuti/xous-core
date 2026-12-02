@@ -24,6 +24,11 @@
 //! can't approve one by mistake (the device has no screen to say what a touch is for), PROG
 //! doesn't count (it disconnects USB), and neither does a grant left by an earlier press.
 //!
+//! **The refuse pad** (PC1, on the other side of the board): a touch refuses the waiting
+//! request at once, a wait for a hold included; while nothing waits it closes the open windows,
+//! as `tiffin lock` does. It never approves anything. Like PB1 it must be seen untouched before
+//! a touch counts, and one touch counts once. A double tap of PB1 still refuses too.
+//!
 //! **A window** (Tiffin `docs/touch.md`): an app may mark a wait as one a window can cover
 //! (age decryptions, SSH signatures; never a security-key sign-in). For such a wait a tap still
 //! approves this one use, and a hold (`HOLD_MS`) approves it and opens a window of `WINDOW_MS`:
@@ -121,6 +126,10 @@ pub struct Presence {
     refuse_until: Option<u64>,
     /// Simulated presses not yet used, and until when they count (development console).
     sim_grants: (u8, u64),
+    /// Refuse pad samples read touched in a row.
+    refuse_on: u8,
+    /// This touch of the refuse pad already counted, or the pad hasn't been seen untouched yet.
+    refuse_used: bool,
 }
 
 /// What the development console simulates.
@@ -153,6 +162,8 @@ impl Presence {
             first_tap: None,
             refuse_until: None,
             sim_grants: (0, 0),
+            refuse_on: 0,
+            refuse_used: true,
         }
     }
 
@@ -396,6 +407,39 @@ impl Presence {
         None
     }
 
+    /// A refuse pad sample, if one was taken this tick (call before `tick`, so that a refusal
+    /// wins over an approval in the same tick). Returns `Refused` for the waiting app, or
+    /// `Locked` if it closed the windows while nothing waited.
+    pub fn refuse_sample(&mut self, touched: Option<bool>) -> Option<Answer> {
+        let t = touched?;
+        self.refuse_on = if t { self.refuse_on.saturating_add(1) } else { 0 };
+        if !t {
+            self.refuse_used = false;
+            return None;
+        }
+        if self.refuse_on < TOUCH_SAMPLES || self.refuse_used {
+            return None;
+        }
+        self.refuse_used = true;
+        if self.waiter.take().is_some() {
+            // a PB1 tap in progress was for this request
+            self.tapping = false;
+            self.first_tap = None;
+            return Some(Answer::Refused);
+        }
+        if !self.windows.is_empty() {
+            self.lock();
+            return Some(Answer::Locked);
+        }
+        None
+    }
+
+    /// The refuse pad's sensor was (re)started: it must be seen untouched before a touch counts.
+    pub fn refuse_restarted(&mut self) {
+        self.refuse_on = 0;
+        self.refuse_used = true;
+    }
+
     /// Ends `pid`'s wait and closes its windows (it is being unloaded). True if it was waiting.
     pub fn forget(&mut self, pid: u8) -> bool {
         self.windows.retain(|((p, _), _)| *p != pid);
@@ -417,6 +461,7 @@ impl Presence {
             || self.first_tap.is_some()
             || !self.windows.is_empty()
             || self.idle_tap.is_some()
+            || self.refuse_on > 0
     }
 
     /// The sensor was (re)started: it must be seen untouched before a touch counts.
@@ -771,6 +816,73 @@ mod tests {
         touch(&mut p, &mut t, false, AFTER_TAP);
         assert!(!p.active());
         assert_eq!(p.wait(5, t, 30_000, false, Some(ID)), None);
+    }
+
+    /// Refuse pad samples, 60 ms apart.
+    fn refuse(p: &mut Presence, t: &mut u64, on: bool, n: usize) -> Vec<Answer> {
+        let mut out = vec![];
+        for _ in 0..n {
+            *t += 3 * TICK_MS;
+            out.extend(p.refuse_sample(Some(on)));
+            out.extend(p.tick(*t, false, Some(false), 0));
+        }
+        out
+    }
+
+    #[test]
+    fn the_refuse_pad_refuses_at_once_and_never_approves() {
+        let (mut p, mut t) = (Presence::new(), 0);
+        touch(&mut p, &mut t, false, 2);
+        // never seen untouched: nothing
+        p.wait(5, t, 30_000, false, None);
+        assert!(refuse(&mut p, &mut t, true, 4).is_empty());
+        assert!(p.waiting());
+        refuse(&mut p, &mut t, false, 1);
+        assert_eq!(refuse(&mut p, &mut t, true, 2), vec![Answer::Refused]);
+        assert!(!p.waiting());
+        // one touch counts once: kept on, it doesn't refuse the next request
+        p.wait(5, t, 30_000, false, None);
+        assert!(refuse(&mut p, &mut t, true, 5).is_empty());
+        assert!(p.waiting());
+        // a wait for a hold is refused too
+        p.waiter = None;
+        refuse(&mut p, &mut t, false, 1);
+        p.wait(5, t, 30_000, true, None);
+        assert_eq!(refuse(&mut p, &mut t, true, 2), vec![Answer::Refused]);
+        // a blip (one sample) is nothing
+        refuse(&mut p, &mut t, false, 1);
+        p.wait(5, t, 30_000, false, None);
+        assert!(refuse(&mut p, &mut t, true, 1).is_empty());
+        assert!(refuse(&mut p, &mut t, false, 2).is_empty());
+        assert!(p.waiting());
+    }
+
+    #[test]
+    fn the_refuse_pad_wins_over_a_tap_and_locks_while_nothing_waits() {
+        let (mut p, mut t) = (Presence::new(), 0);
+        touch(&mut p, &mut t, false, 2);
+        refuse(&mut p, &mut t, false, 1);
+        p.wait(5, t, 30_000, false, None);
+        // PB1 tapped, then the refuse pad touched before the tap approves
+        touch(&mut p, &mut t, true, 2);
+        t += 3 * TICK_MS;
+        assert_eq!(p.tick(t, false, Some(false), 0), None);
+        t += 3 * TICK_MS;
+        assert_eq!(p.refuse_sample(Some(true)), None);
+        assert_eq!(p.tick(t, false, Some(false), 0), None);
+        t += 3 * TICK_MS;
+        assert_eq!(p.refuse_sample(Some(true)), Some(Answer::Refused));
+        assert!(touch(&mut p, &mut t, false, AFTER_TAP).is_empty(), "the tap approves nothing later");
+        // while nothing waits, it closes the windows
+        p.refuse_sample(Some(false));
+        p.wait(5, t, 30_000, false, Some(ID));
+        assert_eq!(p.simulate(t, Simulated::Hold), Some(Answer::Held));
+        assert_eq!(refuse(&mut p, &mut t, true, 2), vec![Answer::Locked]);
+        assert!(p.windows(t).is_empty());
+        // restarted, it must be seen untouched again
+        p.refuse_restarted();
+        p.wait(5, t, 30_000, false, None);
+        assert!(refuse(&mut p, &mut t, true, 3).is_empty());
     }
 
     #[test]

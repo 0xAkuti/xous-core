@@ -329,9 +329,11 @@ pub(crate) fn main_hw() -> ! {
                 .ok();
         }
     });
-    // the presence touch pad (touch.rs), started on first use
+    // the presence touch pads (touch.rs), started on first use: PB1 approves, PC1 refuses
     #[cfg(feature = "board-dabao")]
-    let mut touch_pad = touch::Touch::new();
+    let mut touch_pad = touch::Touch::approve();
+    #[cfg(feature = "board-dabao")]
+    let mut refuse_pad = touch::Touch::refuse();
     // FIDO/presence ticker (fido.rs): sends FidoTick every presence::TICK_MS while `ticking`
     #[cfg(feature = "board-dabao")]
     let ticking = Arc::new(AtomicBool::new(false));
@@ -688,6 +690,7 @@ pub(crate) fn main_hw() -> ! {
                     now,
                     || iox.get_gpio_pin_value(se0_port, se0_pin) == bao1x_api::IoxValue::Low,
                     || touch_pad.sample(now),
+                    || refuse_pad.sample(now),
                     resets,
                 );
                 router.ledger.expire(now);
