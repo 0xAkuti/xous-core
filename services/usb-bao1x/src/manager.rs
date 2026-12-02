@@ -101,7 +101,7 @@ pub const ST_STORE: u8 = 7;
 pub const ST_NO_TOUCH: u8 = 8;
 /// Something else waits for a touch now.
 pub const ST_TOUCH_BUSY: u8 = 9;
-/// Refused on the device (a double tap of PB1).
+/// Refused on the device (a touch of the refuse pad, PC1).
 pub const ST_TOUCH_REFUSED: u8 = 10;
 
 /// Whether a manager request needs a touch before it runs (`Router::router_request`).

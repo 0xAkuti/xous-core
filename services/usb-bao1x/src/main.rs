@@ -672,7 +672,7 @@ pub(crate) fn main_hw() -> ! {
                 use crate::presence::Simulated;
                 let what = match msg.body.scalar_message().map_or(0, |m| m.arg1) {
                     1 => Simulated::Hold,
-                    2 => Simulated::DoubleTap,
+                    2 => Simulated::Refuse,
                     _ => Simulated::Press,
                 };
                 log::info!("presence: simulated {:?}", what);

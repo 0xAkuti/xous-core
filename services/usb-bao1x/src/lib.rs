@@ -357,8 +357,9 @@ impl UsbHid {
         .map(|_| ())
     }
 
-    /// Development console: as if PB1 was double-tapped (refuses what waits for a touch).
-    pub fn simulate_double_tap(&self) -> Result<(), xous::Error> {
+    /// Development console: as if the refuse pad (PC1) was touched (refuses what waits for a
+    /// touch).
+    pub fn simulate_refuse(&self) -> Result<(), xous::Error> {
         send_message(self.conn, Message::new_scalar(Opcode::PresenceSimulate.to_usize().unwrap(), 2, 0, 0, 0))
             .map(|_| ())
     }

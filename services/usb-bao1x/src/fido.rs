@@ -29,7 +29,7 @@ pub mod page {
     pub const HANGUP: u32 = 4;
     /// Another app is waiting for a press.
     pub const BUSY: u32 = 5;
-    /// Refused on the device: a double tap (`PresenceWait`).
+    /// Refused on the device: the refuse pad, PC1 (`PresenceWait`).
     pub const REFUSED: u32 = 6;
     /// `PresenceWait` flag (data[0]): a window may cover this wait.
     pub const WAIT_WINDOW: u8 = 1;
@@ -237,7 +237,7 @@ impl FidoPort {
 
     fn answer_presence(&mut self, a: Answer, now: u64) {
         if a == Answer::Locked {
-            log::info!("presence: double tap, touch windows closed");
+            log::info!("presence: refuse pad, touch windows closed");
             return;
         }
         if let Some((env, owner)) = self.presence_wait.take() {
