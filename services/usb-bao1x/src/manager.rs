@@ -331,7 +331,8 @@ struct Layout {
     lo: usize,
     ram_from: usize,
     hi: usize,
-    /// The RAM limit: what the manifest declares, less the pages mapped from the store.
+    /// The RAM limit: the RAM block, and what the manifest declares beyond the image
+    /// (`Manifest::ram_beyond`).
     limit: usize,
 }
 
@@ -345,14 +346,13 @@ impl Layout {
         if span > MAX_SPAN {
             return Err(ST_TOO_LARGE);
         }
-        // the RAM the app may take: what its manifest declares (the kernel holds it to that),
-        // which covers the app as if loaded into RAM
-        let need = m.ram_bytes();
-        if need < span + 2 * PAGE {
-            log::warn!("manager: manifest declares {} k of RAM, less than the app's code", need / 1024);
+        // the RAM the app may take (the kernel holds it to that): its pages in RAM (the block
+        // below), and what its manifest declares beyond its image
+        let Some(beyond) = m.ram_beyond(span) else {
+            log::warn!("manager: manifest declares {} k of RAM, less than the app's code", m.ram_bytes() / 1024);
             return Err(ST_BAD_IMAGE);
-        }
-        Ok(Layout { entry, lo, ram_from, hi, limit: need - (ram_from - lo) })
+        };
+        Ok(Layout { entry, lo, ram_from, hi, limit: hi - ram_from + PAGE + beyond })
     }
 
     /// Bytes mapped from the store.
