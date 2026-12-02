@@ -4,7 +4,7 @@
 //! only through `presence.rs`, which decides what a touch does.
 
 use arbitrary_int::u5;
-use bao1x_api::bio::Fifo;
+use bao1x_api::bio::{Fifo, IoConfigMode};
 use bio_lib::captouch::Captouch;
 
 /// Every how many presence ticks the sensor is read (the BIO driver's own release polling is
@@ -57,7 +57,9 @@ impl Touch {
             if self.failed_at.map_or(false, |t| now < t + RETRY_MS) {
                 return Sample { touched: None, restarted };
             }
-            match Captouch::new_on(u5::new(self.pin), None, self.fifo) {
+            // SetOnly: the default (Overwrite) maps this pin to the BIO and unmaps every other,
+            // so the second pad to start would take the first one's pin away
+            match Captouch::new_on(u5::new(self.pin), Some(IoConfigMode::SetOnly), self.fifo) {
                 Ok(c) => {
                     self.sensor = Some(c);
                     self.last = 0;
