@@ -883,6 +883,13 @@ impl MemoryManager {
         )
     }
 
+    /// Give the page `from` owns to `to`, without touching any page table (Tiffin: lent pages of
+    /// an ending process go to the server that still has them, `Server::discard_messages_for_pid`).
+    #[cfg(baremetal)]
+    pub fn reassign_page(&mut self, phys_addr: *mut usize, from: PID, to: PID) -> Result<(), xous_kernel::Error> {
+        self.claim_release_move(phys_addr, to, ClaimReleaseMove::Move(from))
+    }
+
     /// Mark the page in the current process as being lent.  If the borrow is
     /// read-only, then additionally remove the "write" bit on it.  If the page
     /// is writable, then remove it from the current process until the borrow is

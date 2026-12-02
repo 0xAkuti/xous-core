@@ -91,6 +91,10 @@ pub enum WaitingMessage {
 
     /// This memory should be returned to the system.
     ForgetMemory(MemoryRange),
+
+    /// The sender ended while the server held its blocking message: there is nobody to answer
+    /// (Tiffin, `discard_messages_for_pid`).
+    Terminated,
 }
 
 /// Internal representation of a queued message for a server. This should be
@@ -229,6 +233,14 @@ enum QueuedMessage {
         u8,    /* message index */
         usize, /* server return address */
     ),
+
+    /// A `WaitingReturnScalar` whose sender ended: the answer goes nowhere.
+    WaitingReturnScalarTerminated(
+        u16,   /* client PID */
+        u8,    /* client TID */
+        u8,    /* message index */
+        usize, /* server return address */
+    ),
 }
 
 impl QueuedMessage {
@@ -243,6 +255,7 @@ impl QueuedMessage {
             &QueuedMessage::WaitingForget(_, _, _, _, _, _)
                 | &QueuedMessage::WaitingReturnMemory(_, _, _, _, _, _)
                 | &QueuedMessage::WaitingReturnScalar(_, _, _, _)
+                | &QueuedMessage::WaitingReturnScalarTerminated(_, _, _, _)
         )
     }
 }
@@ -316,7 +329,8 @@ impl Server {
                 // we already determined above that this wouldn't happen.
                 QueuedMessage::WaitingForget(_, _, _, _, _, _)
                 | QueuedMessage::WaitingReturnMemory(_, _, _, _, _, _)
-                | QueuedMessage::WaitingReturnScalar(_, _, _, _) => panic!("message was waiting"),
+                | QueuedMessage::WaitingReturnScalar(_, _, _, _)
+                | QueuedMessage::WaitingReturnScalarTerminated(_, _, _, _) => panic!("message was waiting"),
 
                 // For `Empty` and `Scalar` messages, all we have to do is ignore them.
                 // The sending process will not be blocked. These messages will be dropped,
@@ -483,6 +497,7 @@ impl Server {
     /// Mark all of that memory to be discarded when it is returned, rather than
     /// giving it back to the previous process space.
     pub fn discard_messages_for_pid(&mut self, pid: PID) {
+        let server_pid = self.pid;
         for entry in self.queue.iter_mut() {
             match *entry {
                 QueuedMessage::MemoryMessageROLend(msg_pid, tid, idx, arg1, arg2, arg3, arg4, arg5, arg6) => {
@@ -514,6 +529,30 @@ impl Server {
                         *entry = QueuedMessage::BlockingScalarTerminated(
                             msg_pid, tid, idx, arg1, arg2, arg3, arg4, arg5, arg6,
                         );
+                    }
+                }
+                // Messages the server has taken and not answered (Tiffin): answering them
+                // must neither fail (the server would panic, `MessageEnvelope::drop`) nor reach
+                // a new process that got the same PID. Lent pages become the server's, freed
+                // when it answers, as for a moved message; the ending process doesn't free them
+                // while the server still has them mapped. The caller has the server's address
+                // space active.
+                QueuedMessage::WaitingReturnMemory(msg_pid, tid, idx, server_addr, client_addr, len) => {
+                    if msg_pid == pid.get() as _ {
+                        #[cfg(baremetal)]
+                        MemoryManager::with_mut(|mm| {
+                            for page in (server_addr..server_addr + len).step_by(xous_kernel::arch::PAGE_SIZE) {
+                                if let Ok(phys) = crate::arch::mem::virt_to_phys(page) {
+                                    mm.reassign_page(phys as *mut usize, pid, server_pid).ok();
+                                }
+                            }
+                        });
+                        *entry = QueuedMessage::WaitingForget(msg_pid, tid, idx, server_addr, client_addr, len);
+                    }
+                }
+                QueuedMessage::WaitingReturnScalar(msg_pid, tid, idx, addr) => {
+                    if msg_pid == pid.get() as _ {
+                        *entry = QueuedMessage::WaitingReturnScalarTerminated(msg_pid, tid, idx, addr);
                     }
                 }
                 // For "Scalar" and "Move" messages, this memory has already
@@ -550,8 +589,12 @@ impl Server {
             QueuedMessage::WaitingReturnScalar(pid, tid, idx, return_address) => {
                 (pid, tid, idx, return_address, 0, 0, true, false)
             }
+            QueuedMessage::WaitingReturnScalarTerminated(pid, tid, idx, return_address) => {
+                (pid, tid, idx, return_address, 0, 0, false, false)
+            }
             _ => return Ok(WaitingMessage::None),
         };
+        let terminated = matches!(*current_val, QueuedMessage::WaitingReturnScalarTerminated(..));
 
         // Sanity check the specified address was correct, and matches what we
         // had cached.
@@ -585,6 +628,9 @@ impl Server {
         //     tid
         // );
 
+        if terminated {
+            return Ok(WaitingMessage::Terminated);
+        }
         if !is_memory {
             return Ok(WaitingMessage::ScalarMessage(PID::new(pid as _).unwrap(), tid as _));
         }

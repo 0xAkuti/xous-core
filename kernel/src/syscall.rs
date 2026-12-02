@@ -452,24 +452,10 @@ fn return_memory(
                 return Ok(xous_kernel::Result::Ok);
             }
             WaitingMessage::ForgetMemory(range) => {
-                return MemoryManager::with_mut(|mm| {
-                    let mut result = Ok(xous_kernel::Result::Ok);
-                    let virt = range.as_ptr() as usize;
-                    let size = range.len();
-                    if cfg!(baremetal) && virt & 0xfff != 0 {
-                        klog!("VIRT NOT DIVISIBLE BY 4: {:08x}", virt);
-                        return Err(xous_kernel::Error::BadAlignment);
-                    }
-                    for addr in (virt..(virt + size)).step_by(PAGE_SIZE) {
-                        if let Err(e) = mm.unmap_page(addr as *mut usize) {
-                            if result.is_ok() {
-                                result = Err(e);
-                            }
-                        }
-                    }
-                    result
-                });
+                return forget_memory(range);
             }
+            // the sender ended (Tiffin): nothing to return
+            WaitingMessage::Terminated => return Ok(xous_kernel::Result::Ok),
             WaitingMessage::ScalarMessage(_pid, _tid) => {
                 klog!("WARNING: Tried to wait on a message that was a scalar");
                 return Err(xous_kernel::Error::DoubleFree);
@@ -540,6 +526,28 @@ fn return_memory(
     })
 }
 
+/// Unmaps and frees pages the server holds that go back to nobody (a moved message, or memory
+/// lent by a process that ended).
+fn forget_memory(range: MemoryRange) -> SysCallResult {
+    MemoryManager::with_mut(|mm| {
+        let mut result = Ok(xous_kernel::Result::Ok);
+        let virt = range.as_ptr() as usize;
+        let size = range.len();
+        if cfg!(baremetal) && virt & 0xfff != 0 {
+            klog!("VIRT NOT DIVISIBLE BY 4: {:08x}", virt);
+            return Err(xous_kernel::Error::BadAlignment);
+        }
+        for addr in (virt..(virt + size)).step_by(PAGE_SIZE) {
+            if let Err(e) = mm.unmap_page(addr as *mut usize) {
+                if result.is_ok() {
+                    result = Err(e);
+                }
+            }
+        }
+        result
+    })
+}
+
 fn return_result(
     server_pid: PID,
     server_tid: TID,
@@ -557,6 +565,8 @@ fn return_result(
         let result = server.take_waiting_message(sender.idx, None)?;
         let (client_pid, client_tid) = match result {
             WaitingMessage::ScalarMessage(pid, tid) => (pid, tid),
+            // the sender ended (Tiffin): the answer goes nowhere
+            WaitingMessage::Terminated => return Ok(xous_kernel::Result::Ok),
             WaitingMessage::ForgetMemory(_) => {
                 klog!("WARNING: Tried to wait on a scalar message that was actually forgettingmemory");
                 return Err(xous_kernel::Error::DoubleFree);
@@ -672,9 +682,27 @@ fn reply_and_receive_next(
                 };
                 MessageResponse { pid, tid, result }
             }
-            WaitingMessage::ForgetMemory(_) => {
-                klog!("WARNING: Tried to wait on a scalar message that was actually forgetting memory");
-                return Err(xous_kernel::Error::DoubleFree);
+            // The sender ended (Tiffin): free what it lent, wake nobody, and go on to the next
+            // message, or wait for one as `receive_message` does (the thread is parked above).
+            WaitingMessage::ForgetMemory(_) | WaitingMessage::Terminated => {
+                if let WaitingMessage::ForgetMemory(range) = result {
+                    forget_memory(range)?;
+                }
+                if let Some(msg) = next_message {
+                    return Ok(xous_kernel::Result::MessageEnvelope(msg));
+                }
+                if cfg!(baremetal) {
+                    unsafe { SWITCHTO_CALLER = None };
+                    let ppid = ss.get_process(server_pid).expect("Can't get current process").ppid;
+                    let result = ss
+                        .activate_process_thread(server_tid, ppid, 0, false, PostActivateOp::None)
+                        .map(|_| Ok(xous_kernel::Result::ResumeProcess))
+                        .unwrap_or(Err(xous_kernel::Error::ProcessNotFound));
+                    ss.set_last_thread(PID::new(ORIGINAL_PID.load(Relaxed)).unwrap(), ORIGINAL_TID.load(Relaxed))
+                        .ok();
+                    return result;
+                }
+                return ss.unschedule_thread(server_pid, server_tid).map(|_| xous_kernel::Result::BlockedProcess);
             }
             WaitingMessage::BorrowedMemory(pid, tid, _server_addr, client_addr, len) => {
                 #[cfg(baremetal)]
