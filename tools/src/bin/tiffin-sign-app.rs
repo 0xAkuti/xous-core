@@ -7,7 +7,7 @@
 //!   tiffin-sign-app sign <keyfile> <elf> <app-id> <app-version> <permissions> <ram> <out>
 //!
 //! `<keyfile>` holds the 32-byte ed25519 secret as hex. `<permissions>` is a comma list of
-//! names from `tiffin_manifest::perm::NAMES` (or "none"). `<ram>` is the most RAM the app holds,
+//! names from `tiffin_manifest::perm::NAMES` (or "none"). `<ram>` is the RAM the app may hold beyond its code and data,
 //! such as `192K` (Tiffin `docs/ram.md`).
 
 use std::fs;
