@@ -135,7 +135,7 @@ impl<'a> Bao1xUsb<'a> {
         // Ledger's vendor id and a Nano S Plus product id (model 0x50 in the high byte, which
         // hosts read): wallets find Ledgers by these
         #[cfg(feature = "ledger-compat")]
-        let (vid, pid, manufacturer, product) = (0x2c97, 0x5011, "Ledger", "Tiffin Dabao (Ledger-compatible)");
+        let (vid, pid, manufacturer, product) = (0x2c97, 0x5011, "Ledger", "Tiffin Dabao");
         let device = UsbDeviceBuilder::new(&usb_alloc, UsbVidPid(vid, pid))
             .manufacturer(manufacturer)
             .product(product)
