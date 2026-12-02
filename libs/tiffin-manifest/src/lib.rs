@@ -52,6 +52,13 @@ pub mod perm {
     /// The app gets the Ledger-compatible HID interface (usage page 0xFFA0, APDUs in Ledger's
     /// HID framing), present only in firmware built with `ledger-compat`. One running app holds it.
     pub const LEDGER_HID: u32 = 1 << 5;
+    /// The app gets the Ethereum branch (BIP44 coin 60, `m/44'/60'`) of the device's BIP39 seed,
+    /// so its accounts are the ones other wallets make from the same recovery phrase.
+    pub const WALLET_ETH: u32 = 1 << 6;
+
+    /// Wallet permissions and the BIP44 coin type each gives (`m/44'/coin'` only, as a Ledger app
+    /// is limited to its coin's paths).
+    pub const WALLETS: &[(u32, u32)] = &[(WALLET_ETH, 60)];
 
     // System permissions, for development tools like dabao-console. They replace trust by
     // position in the image; only the owner's bundle signature decides who gets them.
@@ -71,6 +78,7 @@ pub mod perm {
         ("fido", FIDO),
         ("storage", STORAGE),
         ("ledger-hid", LEDGER_HID),
+        ("wallet-eth", WALLET_ETH),
         ("host-console", HOST_CONSOLE),
         ("reset", RESET),
         ("keystore-admin", KEYSTORE_ADMIN),
