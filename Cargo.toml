@@ -140,6 +140,7 @@ members = [
   "apps-dabao/tiffin-evil",
   "libs/tiffin-age-api",
   "libs/tiffin-frames",
+  "libs/tiffin-wallet",
   "services/swaptest1",
   "services/swaptest2",
   "apps-dabao/bio-stream",
