@@ -73,7 +73,7 @@ pub fn msg_page(env: &mut xous::MessageEnvelope) -> Option<&mut [u8]> {
     if p.len() >= page::LEN { Some(p) } else { None }
 }
 
-/// A HID interface one app holds (the FIDO interface; in `ledger-compat` builds also the Ledger
+/// A HID interface one app holds (the FIDO interface; in `ledger-compat` builds also Ledger's reports on the frames
 /// interface): 64-byte reports queued for it and its waiting receive.
 pub struct HidPort {
     holder: Option<u8>,

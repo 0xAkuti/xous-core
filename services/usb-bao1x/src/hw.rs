@@ -55,15 +55,13 @@ pub struct Bao1xUsb<'a> {
     pub frames_tx: VecDeque<[u8; crate::tiffin_hid::REPORT_LEN]>,
     #[cfg(feature = "board-dabao")]
     pub tiffin_hid: crate::tiffin_hid::RawTiffin<'a, CorigineWrapper>,
-    /// The Ledger-compatible interface (`ledger-compat`): reports from the host, preallocated
-    /// (`LEDGER_RX_CAP`), drained by the main loop on `IrqLedgerRx`; reports for the host,
-    /// sent as fast as the host takes them (`ledger_pump`).
-    #[cfg(feature = "ledger-compat")]
-    pub ledger_hid: crate::tiffin_hid::RawTiffin<'a, CorigineWrapper>,
+    /// `ledger-compat`: the frames interface also carries Ledger's framing (`demux`). Ledger
+    /// reports from the host, preallocated (`LEDGER_RX_CAP`), drained by the main loop on
+    /// `IrqLedgerRx`; replies go out through `frames_tx`.
     #[cfg(feature = "ledger-compat")]
     pub ledger_rx: VecDeque<[u8; crate::tiffin_hid::REPORT_LEN]>,
     #[cfg(feature = "ledger-compat")]
-    pub ledger_tx: VecDeque<[u8; crate::tiffin_hid::REPORT_LEN]>,
+    pub demux: crate::demux::Demux,
     // holds one HS packet - must be statically allocated in IRQ handler. Valid length is
     // passed as part of the interrupt recovery message.
     pub serial_rx: [u8; SERIAL_MAX_PACKET_SIZE],
@@ -86,16 +84,20 @@ impl<'a> Bao1xUsb<'a> {
         usb_alloc: &'a UsbBusAllocator<CorigineWrapper>,
         serial_number: &'a String,
     ) -> Self {
-        // ledger-compat: the Ledger interface is interface 0, as on a Ledger (some hosts look
-        // for interface 0); then frames 1, FIDO 2, the console 3
-        #[cfg(feature = "ledger-compat")]
-        let ledger_hid =
-            crate::tiffin_hid::RawTiffin::with(usb_alloc, crate::tiffin_hid::LEDGER_REPORT_DESCRIPTOR, "Ethereum");
         // dabao: the Tiffin frames interface takes the keyboard's endpoints. Allocated first, it is
         // interface 0 (as bridge/99-dabao.rules expects); FIDO is 1, the console serial port 2
         // (docs/usb-router.md)
-        #[cfg(feature = "board-dabao")]
+        #[cfg(all(feature = "board-dabao", not(feature = "ledger-compat")))]
         let tiffin_hid = crate::tiffin_hid::RawTiffin::new(usb_alloc);
+        // ledger-compat: the same interface, with a Ledger's report descriptor (usage page
+        // 0xFFA0), carries both framings (`demux`): all four IN endpoints are taken, so there is
+        // no room for an interface of its own. Interface 0, as on a Ledger.
+        #[cfg(feature = "ledger-compat")]
+        let tiffin_hid = crate::tiffin_hid::RawTiffin::with(
+            usb_alloc,
+            crate::tiffin_hid::LEDGER_REPORT_DESCRIPTOR,
+            "Tiffin frames and Ethereum",
+        );
         #[cfg(feature = "board-dabao")]
         let class = UsbHidClassBuilder::new().add_device(RawFidoConfig::default()).build(usb_alloc);
         #[cfg(not(feature = "board-dabao"))]
@@ -163,11 +165,9 @@ impl<'a> Bao1xUsb<'a> {
             #[cfg(feature = "board-dabao")]
             tiffin_hid,
             #[cfg(feature = "ledger-compat")]
-            ledger_hid,
-            #[cfg(feature = "ledger-compat")]
             ledger_rx: VecDeque::with_capacity(LEDGER_RX_CAP),
             #[cfg(feature = "ledger-compat")]
-            ledger_tx: VecDeque::with_capacity(LEDGER_TX_CAP),
+            demux: crate::demux::Demux::new(),
             serial_rx: [0u8; SERIAL_MAX_PACKET_SIZE],
             double_lock: AtomicBool::new(false),
             led_state: KeyboardLedsReport::default(),
@@ -321,19 +321,20 @@ impl<'a> Bao1xUsb<'a> {
         queued
     }
 
-    /// Queues reports for the host on the Ledger interface and starts sending (as
-    /// `frames_send`). False (nothing queued) if there is no room for all of them.
+    /// Queues Ledger reports for the host, all together so they never interleave with a
+    /// frame's, and starts sending (as `frames_send`). False (nothing queued) if there is no
+    /// room for all of them.
     #[cfg(feature = "ledger-compat")]
     pub fn ledger_send(&mut self, reports: &[[u8; crate::tiffin_hid::REPORT_LEN]]) -> bool {
         let queued = self.irq_masked(|u| {
-            if u.ledger_tx.len() + reports.len() > LEDGER_TX_CAP {
+            if u.frames_tx.len() + reports.len() > FRAMES_TX_CAP {
                 return false;
             }
-            u.ledger_tx.extend(reports.iter().copied());
+            u.frames_tx.extend(reports.iter().copied());
             true
         });
         if queued {
-            self.sw_irq(UsbIrqReq::LedgerTx);
+            self.sw_irq(UsbIrqReq::FramesTx);
             while !self.irq_serviced.load(Ordering::SeqCst) {
                 xous::yield_slice();
             }
@@ -374,16 +375,11 @@ pub enum UsbIrqReq {
     /// Tiffin USB router: send queued frame reports
     #[cfg(feature = "board-dabao")]
     FramesTx,
-    /// Ledger-compatible interface: send queued reports
-    #[cfg(feature = "ledger-compat")]
-    LedgerTx,
 }
 
-/// Ledger interface reports buffered each way (an APDU of 255 bytes is 5 reports).
+/// Ledger reports from the host buffered (an APDU of 255 bytes is 5 reports).
 #[cfg(feature = "ledger-compat")]
 pub const LEDGER_RX_CAP: usize = 16;
-#[cfg(feature = "ledger-compat")]
-pub const LEDGER_TX_CAP: usize = 16;
 
 pub const CORIGINE_IRQ_MASK: u32 = 0x1;
 /// Frame bytes buffered between the interrupt handler and the main loop: two full frames.
@@ -401,18 +397,6 @@ pub type HidDevices<'a> = frunk_core::hlist::HCons<
     RawFido<'a, CorigineWrapper>,
     frunk_core::hlist::HCons<NKROBootKeyboard<'a, CorigineWrapper>, frunk_core::hlist::HNil>,
 >;
-
-#[cfg(feature = "ledger-compat")]
-fn ledger_pump(usb: &mut Bao1xUsb) {
-    while let Some(r) = usb.ledger_tx.front() {
-        match usb.ledger_hid.write_report(r) {
-            Ok(()) => {
-                usb.ledger_tx.pop_front();
-            }
-            Err(_) => break,
-        }
-    }
-}
 
 /// Sends queued frame reports while the controller has a free IN buffer. Called with the USB
 /// interrupt masked or from the interrupt handler; a completed transfer raises the next
@@ -504,14 +488,7 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                 let device = usb.device.borrow_mut();
                 let class = usb.class.borrow_mut();
                 let serial = usb.serial_port.borrow_mut();
-                #[cfg(feature = "ledger-compat")]
-                let polled = device.poll(&mut [
-                    &mut usb.ledger_hid as &mut dyn UsbClass<_>,
-                    &mut usb.tiffin_hid,
-                    class,
-                    serial,
-                ]);
-                #[cfg(all(feature = "board-dabao", not(feature = "ledger-compat")))]
+                #[cfg(feature = "board-dabao")]
                 let polled = device.poll(&mut [class, serial as &mut dyn UsbClass<_>, &mut usb.tiffin_hid]);
                 #[cfg(not(feature = "board-dabao"))]
                 let polled = device.poll(&mut [class, serial as &mut dyn UsbClass<_>]);
@@ -523,10 +500,13 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                         )
                         .ok();
                     }
-                    #[cfg(feature = "ledger-compat")]
+                    #[cfg(feature = "board-dabao")]
                     {
                         let mut r = [0u8; crate::tiffin_hid::REPORT_LEN];
-                        if let Ok(_) = usb.ledger_hid.read_report(&mut r) {
+                        let mut got = usb.tiffin_hid.read_report(&mut r).is_ok();
+                        #[cfg(feature = "ledger-compat")]
+                        if got && usb.demux.route(&r) == crate::demux::Route::Ledger {
+                            got = false;
                             // never grow: a host that floods the interface loses reports
                             if usb.ledger_rx.len() < LEDGER_RX_CAP {
                                 usb.ledger_rx.push_back(r);
@@ -537,11 +517,7 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                             )
                             .ok();
                         }
-                    }
-                    #[cfg(feature = "board-dabao")]
-                    {
-                        let mut r = [0u8; crate::tiffin_hid::REPORT_LEN];
-                        if let Ok(_) = usb.tiffin_hid.read_report(&mut r) {
+                        if got {
                             // never grow: a host that floods the interface loses bytes, and
                             // the frame CRC catches the damage
                             let data = crate::tiffin_hid::report_data(&r);
@@ -587,8 +563,6 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                 // a finished IN transfer frees a buffer for the next frame report
                 #[cfg(feature = "board-dabao")]
                 frames_pump(usb);
-                #[cfg(feature = "ledger-compat")]
-                ledger_pump(usb);
                 {
                     // scoping on the hardware lock to manipulate pointer states
                     let mut hw_lock = usb.wrapper.core();
@@ -637,11 +611,6 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
             #[cfg(feature = "board-dabao")]
             Some(UsbIrqReq::FramesTx) => {
                 frames_pump(usb);
-                usb.irq_serviced.store(true, Ordering::SeqCst);
-            }
-            #[cfg(feature = "ledger-compat")]
-            Some(UsbIrqReq::LedgerTx) => {
-                ledger_pump(usb);
                 usb.irq_serviced.store(true, Ordering::SeqCst);
             }
             // dabao has no keyboard interface (the Tiffin frames interface took its endpoints)

@@ -7,6 +7,8 @@ mod main_hosted;
 mod mappings;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod tiffin_hid;
+#[cfg(all(target_os = "xous", feature = "ledger-compat"))]
+mod demux;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod router;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]

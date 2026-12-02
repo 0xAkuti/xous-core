@@ -35,9 +35,9 @@ pub const TIFFIN_REPORT_DESCRIPTOR: &[u8] = &[
     0xC0,             // End Collection
 ];
 
-/// Vendor usage page 0xFFA0, usage 1: the Ledger-compatible APDU interface (`ledger-compat`
-/// builds). The same 64-byte reports; the app does Ledger's HID framing (channel, tag 0x05,
-/// sequence) itself.
+/// Vendor usage page 0xFFA0, usage 1, as a Ledger's: the frames interface in `ledger-compat`
+/// builds, where it carries Ledger's APDU framing too (`demux`). The same 64-byte reports; the
+/// app does Ledger's HID framing (channel, tag 0x05, sequence) itself.
 #[rustfmt::skip]
 pub const LEDGER_REPORT_DESCRIPTOR: &[u8] = &[
     0x06, 0xA0, 0xFF, // Usage Page (Vendor 0xFFA0)
@@ -63,7 +63,7 @@ pub const LEDGER_REPORT_DESCRIPTOR: &[u8] = &[
 /// eight unsent reports would overwrite each other; four leaves room for a missed completion.
 const MAX_IN_FLIGHT: usize = 4;
 
-/// A raw vendor HID interface (the Tiffin frames interface, and the Ledger-compatible one):
+/// A raw vendor HID interface (the Tiffin frames interface):
 /// written directly on `usb-device`, so it sees its IN completions (`endpoint_in_complete`) and
 /// paces reports by them. The xous-usb-hid classes don't expose completions.
 pub struct RawTiffin<'a, B: UsbBus> {
@@ -88,7 +88,7 @@ const SET_PROTOCOL: u8 = 0x0B;
 
 impl<'a, B: UsbBus> RawTiffin<'a, B> {
     /// The Tiffin frames interface. Allocate before the other classes to get interface 0
-    /// (bridge/99-dabao.rules; in `ledger-compat` builds the Ledger interface comes first).
+    /// (bridge/99-dabao.rules).
     pub fn new(alloc: &'a UsbBusAllocator<B>) -> Self { Self::with(alloc, TIFFIN_REPORT_DESCRIPTOR, "Tiffin frames") }
 
     /// Another raw HID interface with 64-byte reports.
