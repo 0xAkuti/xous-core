@@ -1,15 +1,17 @@
 //! Tiffin device setup, keystore part (Tiffin `docs/recovery.md`). Security-critical.
 //!
-//! The device master secret is made here, once, in one of three ways the owner signs for:
+//! The device's root is made here, once, from a recovery phrase, in one of two ways the owner
+//! signs for:
 //! - generate: entropy from the TRNG goes to the host once, sealed to the host's one-time key,
 //!   for the owner to write down as BIP39 words. Nothing is stored until the host proves it
-//!   opened it (`SETUP_CONFIRM`), so a lost reply never leaves a master nobody saw the words of.
+//!   opened it (`SETUP_CONFIRM`), so a lost reply never leaves a seed nobody saw the words of.
 //! - import: the host sends the entropy of the owner's words, sealed to this side's one-time key.
-//! - no words: random, never leaves the device.
 //!
-//! The device keeps `HKDF(entropy)` only: the words can't be shown again or read back from
-//! RRAM. A reset (owner-signed, with a touch) erases the master and all app data; only then can
-//! setup run again. The touch is checked by the caller (the app manager in usb-bao1x).
+//! The device keeps the phrase's BIP39 seed (`tiffin-wallet`, no passphrase), the root every
+//! wallet makes from the same words; Tiffin's own keys come from it through the master
+//! (`tiffin.rs`). The words and their entropy are not kept: they can't be shown again. A reset
+//! (owner-signed, with a touch) erases the seed and all app data; only then can setup run
+//! again. The touch is checked by the caller (the app manager in usb-bao1x).
 
 use aes_gcm_siv::aead::KeyInit;
 use aes_gcm_siv::{AeadInPlace, Aes256GcmSiv, Nonce, Tag};
@@ -47,9 +49,6 @@ fn hkdf32(salt: &[u8], ikm: &[u8], info: &[&[u8]]) -> Zeroizing<[u8; 32]> {
     out
 }
 
-/// The master the device keeps for `entropy`.
-fn master(entropy: &[u8]) -> Zeroizing<[u8; 32]> { hkdf32(setup::MASTER_SALT, entropy, &[]) }
-
 fn ct_eq(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0 }
 
 
@@ -64,15 +63,15 @@ impl Setup {
     }
 
     /// Handles a setup `TiffinStore` page. `current`: the device's origin now; `random` fills
-    /// bytes from the TRNG; `write` stores a master and its origin, or erases the master and all
-    /// app data (`None`), returning whether it worked. Returns true if the master changed.
+    /// bytes from the TRNG; `write` stores a seed and its origin, or erases the seed and all app
+    /// data (`None`), returning whether it worked. Returns true if the seed changed.
     pub fn handle(
         &mut self,
         page: &mut [u8],
         current: u8,
         owners: &super::appstore::Owners,
         random: &mut dyn FnMut(&mut [u8]),
-        write: &mut dyn FnMut(Option<(&[u8; 32], u8)>) -> bool,
+        write: &mut dyn FnMut(Option<(&[u8; 64], u8)>) -> bool,
     ) -> bool {
         let mut changed = false;
         let r = match page[4] {
@@ -107,7 +106,7 @@ impl Setup {
         current: u8,
         owners: &super::appstore::Owners,
         random: &mut dyn FnMut(&mut [u8]),
-        write: &mut dyn FnMut(Option<(&[u8; 32], u8)>) -> bool,
+        write: &mut dyn FnMut(Option<(&[u8; 64], u8)>) -> bool,
         changed: &mut bool,
     ) -> Result<(), StoreResult> {
         // single use, whatever the outcome
@@ -165,12 +164,6 @@ impl Setup {
                 page[8] = 0; // no phrase in the answer
                 self.commit(&entropy, origin::IMPORTED, write, changed)
             }
-            mode::NO_WORDS => {
-                let mut entropy = Zeroizing::new([0u8; 32]);
-                random(&mut entropy[..]);
-                page[8] = 0;
-                self.commit(&entropy[..], origin::NO_WORDS, write, changed)
-            }
             _ => Err(StoreResult::BadInput),
         }
     }
@@ -179,7 +172,7 @@ impl Setup {
         &mut self,
         page: &[u8],
         current: u8,
-        write: &mut dyn FnMut(Option<(&[u8; 32], u8)>) -> bool,
+        write: &mut dyn FnMut(Option<(&[u8; 64], u8)>) -> bool,
         changed: &mut bool,
     ) -> Result<(), StoreResult> {
         // one attempt: a wrong proof drops the phrase
@@ -199,16 +192,16 @@ impl Setup {
         &mut self,
         entropy: &[u8],
         how: u8,
-        write: &mut dyn FnMut(Option<(&[u8; 32], u8)>) -> bool,
+        write: &mut dyn FnMut(Option<(&[u8; 64], u8)>) -> bool,
         changed: &mut bool,
     ) -> Result<(), StoreResult> {
-        let m = master(entropy);
+        let seed = tiffin_wallet::seed(entropy).ok_or(StoreResult::BadInput)?;
         *changed = true;
-        if write(Some((&m, how))) {
-            log::info!("setup: master stored (origin {})", how);
+        if write(Some((&seed, how))) {
+            log::info!("setup: seed stored (origin {})", how);
             Ok(())
         } else {
-            log::error!("setup: storing the master failed");
+            log::error!("setup: storing the seed failed");
             Err(StoreResult::WriteError)
         }
     }
@@ -217,7 +210,7 @@ impl Setup {
         &mut self,
         page: &[u8],
         owners: &super::appstore::Owners,
-        write: &mut dyn FnMut(Option<(&[u8; 32], u8)>) -> bool,
+        write: &mut dyn FnMut(Option<(&[u8; 64], u8)>) -> bool,
         changed: &mut bool,
     ) -> Result<(), StoreResult> {
         let s = self.session.take().ok_or(StoreResult::Sequence)?;
@@ -229,7 +222,7 @@ impl Setup {
         }
         *changed = true;
         if write(None) {
-            log::info!("reset: master and app data erased");
+            log::info!("reset: seed and app data erased");
             Ok(())
         } else {
             Err(StoreResult::WriteError)

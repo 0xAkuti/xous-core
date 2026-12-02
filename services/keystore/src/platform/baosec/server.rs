@@ -45,7 +45,7 @@ pub fn keystore(sid: SID) -> ! {
     #[cfg(feature = "board-dabao")]
     let mut app_data = super::appdata::AppData::new(&mut rram);
     #[cfg(feature = "board-dabao")]
-    let mut tiffin_keys = super::tiffin::KeyService::new(store.tiffin_master_secret(), store.is_developer());
+    let mut tiffin_keys = super::tiffin::KeyService::new(store.tiffin_seed(), store.is_developer());
     // device setup: the master from recovery words, or a reset (docs/recovery.md)
     #[cfg(feature = "board-dabao")]
     let mut setup = super::setup::Setup::new();
@@ -325,17 +325,17 @@ pub fn keystore(sid: SID) -> ! {
                             let mut trng = bao1x_hal_service::trng::Trng::new(&xns).unwrap();
                             rand::RngCore::fill_bytes(&mut trng, b);
                         };
-                        let mut write = |new: Option<(&[u8; 32], u8)>| match new {
-                            Some(_) => store.set_tiffin_master(&mut rram, new),
-                            // the master first: without it the old records can't be opened
+                        let mut write = |new: Option<(&[u8; 64], u8)>| match new {
+                            Some(_) => store.set_tiffin_seed(&mut rram, new),
+                            // the seed first: without it the old records can't be opened
                             None => {
-                                let erased = store.set_tiffin_master(&mut rram, None);
+                                let erased = store.set_tiffin_seed(&mut rram, None);
                                 let wiped = app_data.as_mut().map_or(true, |d| d.wipe(&mut rram));
                                 erased && wiped
                             }
                         };
                         if setup.handle(page, current, &owners, &mut random, &mut write) {
-                            tiffin_keys = super::tiffin::KeyService::new(store.tiffin_master_secret(), store.is_developer());
+                            tiffin_keys = super::tiffin::KeyService::new(store.tiffin_seed(), store.is_developer());
                         }
                     } else if page.len() >= 4096 && (store_op::BACKUP_BEGIN..=store_op::RESTORE_COMMIT).contains(&page[4]) {
                         let owners = store.tiffin_owners();
@@ -492,6 +492,17 @@ pub fn keystore(sid: SID) -> ! {
                     keystore_api::tiffin::write_app_table(page, &tiffin_apps, &tiffin_runtime);
                 }
             }
+            #[cfg(feature = "board-dabao")]
+            Opcode::TiffinWalletNode => {
+                let sender = msg.sender.pid().map(|p| p.get());
+                let caller = tiffin_apps.iter().find(|(pid, _)| Some(*pid) == sender).map(|(_, id)| id);
+                if let Some(mem) = msg.body.memory_message_mut() {
+                    let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
+                    if page.len() >= keystore_api::tiffin::WalletOp::LEN {
+                        tiffin_keys.wallet_node(caller, page);
+                    }
+                }
+            }
             #[cfg(not(feature = "board-dabao"))]
             Opcode::TiffinWhoAmI
             | Opcode::TiffinX25519Public
@@ -504,6 +515,7 @@ pub fn keystore(sid: SID) -> ! {
             | Opcode::TiffinP256Sign
             | Opcode::TiffinRandom
             | Opcode::TiffinData
+            | Opcode::TiffinWalletNode
             | Opcode::TiffinRegisterApp
             | Opcode::TiffinUnregisterApp
             | Opcode::TiffinStore => {}
@@ -545,6 +557,7 @@ fn caller_allowed(
             | Opcode::TiffinP256Sign
             | Opcode::TiffinRandom
             | Opcode::TiffinData
+            | Opcode::TiffinWalletNode
     ) {
         return true;
     }

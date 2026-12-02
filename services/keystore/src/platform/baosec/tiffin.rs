@@ -187,18 +187,50 @@ fn parse_tags(page: &[u8]) -> Vec<([u8; 4], &[u8])> {
 }
 
 /// Per-app keys (Tiffin docs/app-identity.md, "Key derivation"). Keys are derived on demand from
-/// the device master secret and the caller's identity; they are never stored or returned.
+/// the device's seed and the caller's identity; they are never stored or returned, except a
+/// wallet branch to the app with that coin's permission (`wallet_node`).
 pub struct KeyService {
+    /// The BIP39 seed of the device's recovery phrase.
+    seed: Option<zeroize::Zeroizing<[u8; 64]>>,
+    /// Tiffin's own root: `HKDF-SHA256(ikm = seed, salt = setup::MASTER_SALT)`.
     master: Option<zeroize::Zeroizing<[u8; 32]>>,
     dev_mode: bool,
 }
 
 impl KeyService {
-    pub fn new(master: Option<zeroize::Zeroizing<[u8; 32]>>, dev_mode: bool) -> Self {
-        if master.is_none() {
-            log::warn!("no Tiffin master secret yet: key operations wait for `tiffin setup`");
+    pub fn new(seed: Option<zeroize::Zeroizing<[u8; 64]>>, dev_mode: bool) -> Self {
+        if seed.is_none() {
+            log::warn!("no Tiffin seed yet: key operations wait for `tiffin setup`");
         }
-        KeyService { master, dev_mode }
+        let master = seed.as_ref().map(|s| {
+            let mut m = zeroize::Zeroizing::new([0u8; 32]);
+            hkdf::Hkdf::<sha2::Sha256>::new(Some(keystore_api::tiffin::setup::MASTER_SALT), &s[..])
+                .expand(&[], &mut m[..])
+                .expect("32 bytes is a valid HKDF length");
+            m
+        });
+        KeyService { seed, master, dev_mode }
+    }
+
+    /// Handles a `WalletOp` page for `caller`: the BIP32 node `m/44'/coin'` of the seed, for an
+    /// app whose verified manifest has that coin's wallet permission. The app derives its
+    /// accounts below it; no other branch of the seed ever leaves the key service.
+    pub fn wallet_node(&self, caller: Option<&Identity>, page: &mut [u8]) {
+        use keystore_api::tiffin::{KeyResult, WalletOp};
+        let reply = |page: &mut [u8], r: KeyResult, out: &[u8; 64]| WalletOp::answer(page, r, out);
+        let Some(id) = caller.filter(|id| id.verified()) else {
+            return reply(page, KeyResult::NoIdentity, &[0; 64]);
+        };
+        let coin = WalletOp::coin(page);
+        let allowed = tiffin_manifest::perm::WALLETS.iter().any(|&(p, c)| c == coin && id.permissions & p != 0);
+        if !allowed {
+            return reply(page, KeyResult::NoPermission, &[0; 64]);
+        }
+        let Some(seed) = self.seed.as_ref() else { return reply(page, KeyResult::NotReady, &[0; 64]) };
+        match tiffin_wallet::hardened_node(seed, &[44, coin]) {
+            Some(node) => reply(page, KeyResult::Ok, &node),
+            None => reply(page, KeyResult::BadInput, &[0; 64]),
+        }
     }
 
     /// `HKDF-SHA256(ikm = master, salt = "tiffin.keys.v1" || dev_mode, info = identity || kind ||

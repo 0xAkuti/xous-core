@@ -488,39 +488,41 @@ impl KeyStore {
         SlotIndex::Data(index + bao1x_api::common::APPLICATION.get_base(), PartitionAccess::Open, RwPerms::ReadWrite)
     }
 
-    /// The Tiffin device master secret (Tiffin docs/app-identity.md), in app-key slot
-    /// `MASTER_APP_KEY`, if the device was set up (Tiffin docs/recovery.md). It is never made
-    /// here: `tiffin setup` makes or imports it (`setup.rs`).
+    /// The device's root: the BIP39 seed of its recovery phrase (Tiffin docs/recovery.md), in
+    /// app-key slots `SEED_APP_KEYS`, if the device was set up. It is never made here: `tiffin
+    /// setup` makes or imports the phrase and setup derives the seed (`setup.rs`).
     ///
     /// Its protection is the MMU (this process claims the whole data-slot region), the DMA
-    /// lockdown, and `AppKeyOp` refusing the reserved slots to everyone. The slot's hardware ACL
+    /// lockdown, and `AppKeyOp` refusing the reserved slots to everyone. The slots' hardware ACL
     /// stays `Open`: once boot1 has sealed the RRAM controller, ACL writes from here fail
     /// (tried on the board: `WriteError`), so a Fw0-only ACL needs a boot1 provisioning step.
     ///
-    /// A master counts only with its origin record (`tiffin_origin`), which setup writes first.
+    /// A seed counts only with its origin record (`tiffin_origin`), which setup writes first.
     #[cfg(feature = "board-dabao")]
-    pub fn tiffin_master_secret(&self) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    pub fn tiffin_seed(&self) -> Option<zeroize::Zeroizing<[u8; 64]>> {
         if self.tiffin_origin_record().is_none() {
             return None;
         }
-        match self.slot_mgr.read(&Self::tiffin_slot(keystore_api::tiffin::MASTER_APP_KEY)) {
-            Ok(v) if !(v.iter().all(|&b| b == 0) || v.iter().all(|&b| b == 0xff)) => {
-                let mut m = zeroize::Zeroizing::new([0u8; 32]);
-                m.copy_from_slice(v);
-                Some(m)
-            }
-            Ok(_) => None,
-            Err(e) => {
-                log::error!("can't read the master secret slot: {:?}", e);
-                None
+        let mut seed = zeroize::Zeroizing::new([0u8; 64]);
+        for (half, &k) in keystore_api::tiffin::SEED_APP_KEYS.iter().enumerate() {
+            match self.slot_mgr.read(&Self::tiffin_slot(k)) {
+                Ok(v) => seed[half * 32..half * 32 + 32].copy_from_slice(v),
+                Err(e) => {
+                    log::error!("can't read the seed slots: {:?}", e);
+                    return None;
+                }
             }
         }
+        if seed.iter().all(|&b| b == 0) || seed.iter().all(|&b| b == 0xff) {
+            return None;
+        }
+        Some(seed)
     }
 
     #[cfg(feature = "board-dabao")]
-    /// How the master was made (`keystore_api::tiffin::setup::origin`); `NONE` without one.
+    /// How the phrase was made (`keystore_api::tiffin::setup::origin`); `NONE` without a seed.
     pub fn tiffin_origin(&self) -> u8 {
-        if self.tiffin_master_secret().is_none() {
+        if self.tiffin_seed().is_none() {
             return keystore_api::tiffin::setup::origin::NONE;
         }
         self.tiffin_origin_record().unwrap_or(keystore_api::tiffin::setup::origin::NONE)
@@ -530,31 +532,36 @@ impl KeyStore {
     fn tiffin_origin_record(&self) -> Option<u8> {
         use keystore_api::tiffin::setup::{MAGIC, ORIGIN_APP_KEY, origin};
         match self.slot_mgr.read(&Self::tiffin_slot(ORIGIN_APP_KEY)) {
-            Ok(v) if &v[..4] == MAGIC && (origin::GENERATED..=origin::NO_WORDS).contains(&v[4]) => Some(v[4]),
+            Ok(v) if &v[..4] == MAGIC && (origin::GENERATED..=origin::IMPORTED).contains(&v[4]) => Some(v[4]),
             _ => None,
         }
     }
 
     #[cfg(feature = "board-dabao")]
-    /// Stores a new master and its origin (origin first: a power cut in between leaves no master,
-    /// so setup can run again), or erases both (`None`). True if it reads back.
-    pub fn set_tiffin_master(&self, rram: &mut Reram, new: Option<(&[u8; 32], u8)>) -> bool {
-        use keystore_api::tiffin::{MASTER_APP_KEY, setup::{MAGIC, ORIGIN_APP_KEY}};
-        let master = Self::tiffin_slot(MASTER_APP_KEY);
+    /// Stores a new seed and its origin (origin first: a power cut in between leaves no seed, so
+    /// setup can run again), or erases both (`None`). True if it reads back.
+    pub fn set_tiffin_seed(&self, rram: &mut Reram, new: Option<(&[u8; 64], u8)>) -> bool {
+        use keystore_api::tiffin::{SEED_APP_KEYS, setup::{MAGIC, ORIGIN_APP_KEY}};
         let origin = Self::tiffin_slot(ORIGIN_APP_KEY);
         match new {
-            Some((m, o)) => {
+            Some((seed, o)) => {
                 let mut rec = [0u8; 32];
                 rec[..4].copy_from_slice(MAGIC);
                 rec[4] = o;
                 self.slot_mgr.write(rram, &origin, &rec).is_ok()
-                    && self.slot_mgr.write(rram, &master, &m[..]).is_ok()
-                    && self.tiffin_master_secret().map_or(false, |r| &r[..] == &m[..])
+                    && SEED_APP_KEYS
+                        .iter()
+                        .enumerate()
+                        .all(|(half, &k)| self.slot_mgr.write(rram, &Self::tiffin_slot(k), &seed[half * 32..half * 32 + 32]).is_ok())
+                    && self.tiffin_seed().map_or(false, |r| &r[..] == &seed[..])
             }
             None => {
-                let erased = self.slot_mgr.write(rram, &master, &[0u8; 32]).is_ok();
+                let erased = SEED_APP_KEYS
+                    .iter()
+                    .map(|&k| self.slot_mgr.write(rram, &Self::tiffin_slot(k), &[0u8; 32]).is_ok())
+                    .fold(true, |a, b| a && b);
                 self.slot_mgr.write(rram, &origin, &[0u8; 32]).ok();
-                erased && self.tiffin_master_secret().is_none()
+                erased && self.tiffin_seed().is_none()
             }
         }
     }

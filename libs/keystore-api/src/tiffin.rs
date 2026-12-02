@@ -81,8 +81,9 @@ impl Identity {
 
 /// App-key indices reserved for the key service itself; `AppKeyOp` refuses them.
 pub const RESERVED_APP_KEYS: core::ops::RangeInclusive<usize> = 1472..=1535;
-/// App-key index of the device master secret (inside `RESERVED_APP_KEYS`).
-pub const MASTER_APP_KEY: usize = 1500;
+/// App-key indices of the device's root, the BIP39 seed of its recovery phrase (64 bytes: the
+/// first half, the second; inside `RESERVED_APP_KEYS`). Tiffin docs/recovery.md.
+pub const SEED_APP_KEYS: [usize; 2] = [1500, 1506];
 
 /// Result codes of key operations (first word of the page).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +224,32 @@ impl RandomOp {
 
     pub fn result(page: &[u8]) -> (KeyResult, [u8; 32]) {
         (KeyResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap())), page[4..36].try_into().unwrap())
+    }
+}
+
+/// `TiffinWalletNode` page: the BIP32 node `m/44'/coin'` of the device's seed, for an app whose
+/// manifest has the permission for that coin (`tiffin_manifest::perm::WALLETS`). Little-endian:
+/// result u32 at 0, coin type u32 at 4, the node (private key || chain code) at 8.
+pub struct WalletOp;
+
+impl WalletOp {
+    pub const LEN: usize = 72;
+
+    pub fn request(page: &mut [u8], coin: u32) {
+        page[..Self::LEN].fill(0);
+        page[0..4].copy_from_slice(&(KeyResult::NoAnswer as u32).to_le_bytes());
+        page[4..8].copy_from_slice(&coin.to_le_bytes());
+    }
+
+    pub fn coin(page: &[u8]) -> u32 { u32::from_le_bytes(page[4..8].try_into().unwrap()) }
+
+    pub fn answer(page: &mut [u8], result: KeyResult, node: &[u8; 64]) {
+        page[0..4].copy_from_slice(&(result as u32).to_le_bytes());
+        page[8..72].copy_from_slice(node);
+    }
+
+    pub fn result(page: &[u8]) -> (KeyResult, [u8; 64]) {
+        (KeyResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap())), page[8..72].try_into().unwrap())
     }
 }
 
@@ -487,7 +514,8 @@ mod tests {
         assert!(KeyOp::parse(&page).is_none());
         KeyOp::request(&mut page, b"", &[0; 32]);
         assert!(KeyOp::parse(&page).is_none());
-        assert!(RESERVED_APP_KEYS.contains(&MASTER_APP_KEY));
+        assert!(SEED_APP_KEYS.iter().all(|k| RESERVED_APP_KEYS.contains(k)));
+        assert!(SEED_APP_KEYS.iter().all(|k| !OWNER_APP_KEYS.contains(k) && *k != setup::ORIGIN_APP_KEY));
         assert!(RESERVED_APP_KEYS.contains(&setup::ORIGIN_APP_KEY));
     }
 
@@ -742,14 +770,12 @@ pub mod setup {
         pub const GENERATED: u8 = 2;
         /// From words the owner brought.
         pub const IMPORTED: u8 = 3;
-        /// Random, never shown: no backup.
-        pub const NO_WORDS: u8 = 4;
+        // 4 was "no words" (a random master); every device has a phrase now
     }
 
     pub mod mode {
         pub const GENERATE: u8 = 1;
         pub const IMPORT: u8 = 2;
-        pub const NO_WORDS: u8 = 3;
     }
 
     /// `SETUP` request: mode u8 at 8, entropy length u8 at 9, host one-time X25519 key [32] at 12,
@@ -775,8 +801,9 @@ pub mod setup {
     pub const NONCE_TO_HOST: [u8; 12] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     /// Confirm proof: `HKDF-SHA256(ikm = entropy, salt = session key, info = CONFIRM_INFO)`, 32 bytes.
     pub const CONFIRM_INFO: &[u8] = b"tiffin.setup.confirm";
-    /// The master: `HKDF-SHA256(ikm = entropy, salt = MASTER_SALT, info = "")`, 32 bytes.
-    pub const MASTER_SALT: &[u8] = b"tiffin.master.v1";
+    /// The master of Tiffin's own keys: `HKDF-SHA256(ikm = BIP39 seed, salt = MASTER_SALT,
+    /// info = "")`, 32 bytes. The seed (`tiffin-wallet`, no passphrase) is what the device stores.
+    pub const MASTER_SALT: &[u8] = b"tiffin.master.v2";
     /// What the owner signs for `SETUP` (op `OWNER_OP_SETUP`): SHA-512 of
     /// `mode || len || host key || device key || sealed[..len + 16 if import]`.
     pub fn signed_parts<'a>(page: &'a [u8], device_key: &'a [u8; 32]) -> [&'a [u8]; 4] {
