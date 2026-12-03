@@ -83,6 +83,13 @@ pub const OP_LOCK: u8 = 0x27;
 /// (`OP_CHUNK`) go to the store as they come, not to RAM; the last one answers with the store's
 /// commit, and `OP_COMMIT` then starts the app from the store.
 pub const OP_PERSIST_STREAM: u8 = 0x28;
+/// Names a paired computer (owner-signed): key [32], name [32] (UTF-8, zero-padded), signature [64].
+pub const OP_RENAME: u8 = 0x29;
+/// Deletes an app's data (owner-signed, then a touch): identity [32], signature [64]. Refused
+/// while the app runs.
+pub const OP_WIPE_DATA: u8 = 0x2a;
+/// What uses the Dabao's RAM and storage, as text (`Router::usage`).
+pub const OP_USAGE: u8 = 0x2b;
 const STREAM_LEN: usize = 1 + 64 + 64 + 240 + 8;
 /// Most bytes one `OP_STORE_READ` answers: with the status byte it must fit in a frame.
 pub const STORE_READ_MAX: usize = 1024;
@@ -108,7 +115,11 @@ pub const ST_TOUCH_REFUSED: u8 = 10;
 pub fn needs_touch(p: &[u8]) -> bool {
     matches!(
         (p.first(), p.len()),
-        (Some(&OP_SETUP), SETUP_LEN) | (Some(&OP_RESET), 65) | (Some(&OP_RESTORE_COMMIT), 65) | (Some(&OP_PAIR), 33)
+        (Some(&OP_SETUP), SETUP_LEN)
+            | (Some(&OP_RESET), 65)
+            | (Some(&OP_RESTORE_COMMIT), 65)
+            | (Some(&OP_PAIR), 33 | 65)
+            | (Some(&OP_WIPE_DATA), 97)
     )
 }
 
@@ -121,6 +132,7 @@ pub fn touch_op_name(p: &[u8]) -> &'static str {
         Some(&OP_RESET) => "reset",
         Some(&OP_RESTORE_COMMIT) => "restore",
         Some(&OP_PAIR) => "pairing",
+        Some(&OP_WIPE_DATA) => "deleting app data",
         _ => "setup",
     }
 }
@@ -480,7 +492,15 @@ impl Router {
                 vec![ST_OK, n.min(255) as u8]
             }
             Some(&OP_CHALLENGE) if p.len() == 1 => self.store_simple(store_op::CHALLENGE, &[], 8, 32),
-            Some(&OP_OWNER) if p.len() == 1 => self.store_simple(store_op::OWNER, &[], 8, 4 + 32 * keystore_api::tiffin::MAX_OWNERS),
+            // count, three zero bytes, the keys, then their names
+            Some(&OP_OWNER) if p.len() == 1 => self.store_simple(
+                store_op::OWNER,
+                &[],
+                8,
+                store_op::OWNER_NAMES_AT - 8 + keystore_api::tiffin::OWNER_NAME_LEN * keystore_api::tiffin::MAX_OWNERS,
+            ),
+            Some(&OP_RENAME) if p.len() == 129 => self.store_simple(store_op::RENAME, &p[1..], 0, 0),
+            Some(&OP_USAGE) if p.len() == 1 => self.usage(),
             Some(&OP_UNPAIR) if p.len() == 97 => self.store_simple(store_op::UNPAIR, &p[1..], 0, 0),
             Some(&OP_STORE_READ) if p.len() == 6 => match self.keystore_store(store_op::READ, |pg| {
                 pg[8] = p[1];
@@ -546,7 +566,8 @@ impl Router {
                 }
             }
             OP_RESTORE_COMMIT => self.store_simple(store_op::RESTORE_COMMIT, &p[1..65], 0, 0),
-            OP_PAIR => self.store_simple(store_op::PAIR, &p[1..33], 0, 0),
+            OP_PAIR => self.store_simple(store_op::PAIR, &p[1..], 0, 0),
+            OP_WIPE_DATA => self.store_simple(store_op::WIPE_DATA, &p[1..97], 0, 0),
             _ => self.store_simple(store_op::RESET, &p[1..65], 0, 0),
         }
     }
@@ -861,6 +882,46 @@ impl Router {
     /// (slot, image length, manifest) of every stored app.
     fn stored(&mut self) -> Vec<(u8, usize, [u8; 240])> {
         self.stored_ex().into_iter().map(|(slot, image, _, m)| (slot, image, m)).collect()
+    }
+
+    /// `OP_USAGE`: lines of `name values...`: `ram total free`, `rram total firmware` (bytes the
+    /// boot code, firmware and built-in apps have), `store total used`, `data slots used
+    /// slot-bytes`, then `app identity bytes` per stored app (a 16-digit identity prefix) and
+    /// `appdata identity slots` per owner of app data (the whole identity, so that the data of an
+    /// app no longer installed can be wiped); `more` if it didn't all fit.
+    fn usage(&mut self) -> Vec<u8> {
+        use bao1x_api::offsets::dabao::{TIFFIN_DATA_LEN, TIFFIN_STORE_RANGES};
+        use core::fmt::Write;
+        let pg = match self.keystore_store(store_op::USAGE, |_| {}) {
+            Ok(pg) => pg,
+            Err(r) => return store_status(r),
+        };
+        let u32_at = |i: usize| u32::from_le_bytes(pg[i..i + 4].try_into().unwrap()) as usize;
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
+        let rram = bao1x_api::offsets::RRAM_STORAGE_LEN;
+        let store: usize = TIFFIN_STORE_RANGES.iter().map(|(_, len)| len).sum();
+        let mut text = String::new();
+        writeln!(text, "ram {} {}", utralib::HW_SRAM_MEM_LEN, free_memory().unwrap_or(0)).ok();
+        writeln!(text, "rram {} {}", rram, rram - store - TIFFIN_DATA_LEN).ok();
+        writeln!(text, "store {} {}", u32_at(8), u32_at(12)).ok();
+        writeln!(text, "data {} {} {}", u32_at(16), u32_at(20), u32_at(24)).ok();
+        let mut lines = Vec::new();
+        for k in 0..pg[28] as usize {
+            let at = 32 + k * store_op::USAGE_APP;
+            lines.push(format!("app {} {}\n", hex(&pg[at..at + 8]), u32_at(at + 32)));
+        }
+        for k in 0..pg[29] as usize {
+            let at = store_op::USAGE_DATA_AT + k * store_op::USAGE_DATA;
+            lines.push(format!("appdata {} {}\n", hex(&pg[at..at + 32]), u32_at(at + 32)));
+        }
+        for line in lines {
+            if 1 + text.len() + line.len() + 5 > tiffin_frames::MAX_PAYLOAD {
+                text.push_str("more\n");
+                break;
+            }
+            text.push_str(&line);
+        }
+        [&[ST_OK][..], text.as_bytes()].concat()
     }
 
     fn store_list(&mut self, from: u8) -> Vec<u8> {
