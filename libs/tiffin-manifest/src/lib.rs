@@ -59,10 +59,13 @@ pub mod perm {
     /// The app gets the Ethereum branch (BIP44 coin 60, `m/44'/60'`) of the device's BIP39 seed,
     /// so its accounts are the ones other wallets make from the same recovery phrase.
     pub const WALLET_ETH: u32 = 1 << 6;
+    /// The app gets the Nostr branch (BIP44 coin 1237, `m/44'/1237'`, NIP-06) of the device's
+    /// BIP39 seed, so its Nostr key is the one other Nostr apps make from the same recovery phrase.
+    pub const WALLET_NOSTR: u32 = 1 << 7;
 
     /// Wallet permissions and the BIP44 coin type each gives (`m/44'/coin'` only, as a Ledger app
     /// is limited to its coin's paths).
-    pub const WALLETS: &[(u32, u32)] = &[(WALLET_ETH, 60)];
+    pub const WALLETS: &[(u32, u32)] = &[(WALLET_ETH, 60), (WALLET_NOSTR, 1237)];
 
     // System permissions, for development tools like dabao-console. They replace trust by
     // position in the image; only the owner's bundle signature decides who gets them.
@@ -83,6 +86,7 @@ pub mod perm {
         ("storage", STORAGE),
         ("ledger-hid", LEDGER_HID),
         ("wallet-eth", WALLET_ETH),
+        ("wallet-nostr", WALLET_NOSTR),
         ("host-console", HOST_CONSOLE),
         ("reset", RESET),
         ("keystore-admin", KEYSTORE_ADMIN),
