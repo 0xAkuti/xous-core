@@ -221,6 +221,38 @@ impl DataStore {
         Ok(())
     }
 
+    /// Slots whose header is valid, by owner (in the order first seen). Counts every version, so
+    /// a torn update shows as one slot more until the next write clears it.
+    pub fn usage(&self, m: &impl Medium) -> Vec<([u8; 32], usize)> {
+        let mut out: Vec<([u8; 32], usize)> = Vec::new();
+        for i in 0..self.slots {
+            if let Some(h) = header(self.slot(m, i)) {
+                match out.iter_mut().find(|(o, _)| *o == h.owner) {
+                    Some(e) => e.1 += 1,
+                    None => out.push((h.owner, 1)),
+                }
+            }
+        }
+        out
+    }
+
+    /// Slots in the store.
+    pub fn slots(&self) -> usize { self.slots }
+
+    /// Clears every slot `owner` holds (an app's data, when it is uninstalled). Returns how many.
+    pub fn wipe_owner(&self, m: &mut impl Medium, owner: &[u8; 32]) -> Result<usize, DataError> {
+        let mut n = 0;
+        for i in 0..self.slots {
+            if header(self.slot(m, i)).map_or(false, |h| &h.owner == owner) {
+                if !m.write(i * DATA_SLOT_LEN, &[0u8; LINE]) {
+                    return Err(DataError::WriteFailed);
+                }
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     /// Clears every version of record `id`.
     pub fn delete(&self, m: &mut impl Medium, owner: &[u8; 32], id: u16) -> Result<(), DataError> {
         let mut found = false;
@@ -382,6 +414,21 @@ mod tests {
         m.0[i * DATA_SLOT_LEN + at::OWNER..i * DATA_SLOT_LEN + at::OWNER + 32].copy_from_slice(&B);
         assert_eq!(st.read(&m, &B, 1, &key(&B)).as_deref(), Some(&b"b's"[..]));
         assert_eq!(st.list(&m, &B, &key(&B)), vec![1]);
+    }
+
+    #[test]
+    fn usage_and_wipe_owner() {
+        let (st, mut m) = setup(8);
+        for id in 0..3 {
+            st.write(&mut m, &A, id, b"a", &key(&A), &any, [0; 12], 0).unwrap();
+        }
+        st.write(&mut m, &B, 0, b"b", &key(&B), &any, [0; 12], 0).unwrap();
+        assert_eq!(st.usage(&m), vec![(A, 3), (B, 1)]);
+        assert_eq!(st.wipe_owner(&mut m, &A), Ok(3));
+        assert_eq!(st.usage(&m), vec![(B, 1)]);
+        assert!(st.list(&m, &A, &key(&A)).is_empty());
+        assert_eq!(st.read(&m, &B, 0, &key(&B)).as_deref(), Some(&b"b"[..]));
+        assert_eq!(st.wipe_owner(&mut m, &A), Ok(0));
     }
 
     #[test]

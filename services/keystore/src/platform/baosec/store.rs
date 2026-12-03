@@ -483,6 +483,27 @@ impl KeyStore {
     }
 
     #[cfg(feature = "board-dabao")]
+    /// The paired computers' names, by the same place as `tiffin_owners` (zeros: no name).
+    pub fn tiffin_owner_names(&self) -> [[u8; keystore_api::tiffin::OWNER_NAME_LEN]; keystore_api::tiffin::MAX_OWNERS] {
+        core::array::from_fn(|i| {
+            let v = self.slot_mgr.read(&Self::tiffin_slot(keystore_api::tiffin::OWNER_NAME_APP_KEYS[i]));
+            match v {
+                Ok(v) if v.len() == keystore_api::tiffin::OWNER_NAME_LEN && !v.iter().all(|&b| b == 0xff) => {
+                    v.try_into().unwrap()
+                }
+                _ => [0u8; keystore_api::tiffin::OWNER_NAME_LEN],
+            }
+        })
+    }
+
+    #[cfg(feature = "board-dabao")]
+    /// Names owner place `i`. True if it reads back.
+    pub fn set_tiffin_owner_name(&self, rram: &mut Reram, i: usize, name: &[u8; keystore_api::tiffin::OWNER_NAME_LEN]) -> bool {
+        let slot = Self::tiffin_slot(keystore_api::tiffin::OWNER_NAME_APP_KEYS[i]);
+        self.slot_mgr.write(rram, &slot, name).is_ok() && self.tiffin_owner_names()[i] == *name
+    }
+
+    #[cfg(feature = "board-dabao")]
     fn tiffin_slot(index: usize) -> bao1x_api::SlotIndex {
         use bao1x_api::{PartitionAccess, RwPerms, SlotIndex};
         SlotIndex::Data(index + bao1x_api::common::APPLICATION.get_base(), PartitionAccess::Open, RwPerms::ReadWrite)

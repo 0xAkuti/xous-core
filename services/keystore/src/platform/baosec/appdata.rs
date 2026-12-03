@@ -29,6 +29,15 @@ impl Medium for Region<'_> {
     }
 }
 
+/// The region, read only.
+struct Bytes<'a>(&'a [u8]);
+
+impl Medium for Bytes<'_> {
+    fn bytes(&self) -> &[u8] { self.0 }
+
+    fn write(&mut self, _: usize, _: &[u8]) -> bool { false }
+}
+
 struct Sealer(Aes256GcmSiv);
 
 impl Opener for Sealer {
@@ -95,6 +104,18 @@ impl AppData {
             }
         }
         ok
+    }
+
+    /// Slots in the region, and the slots each owner holds.
+    pub fn usage(&self) -> (usize, Vec<([u8; 32], usize)>) {
+        let m = unsafe { self.mem.as_slice::<u8>() };
+        (self.store.slots(), self.store.usage(&Bytes(m)))
+    }
+
+    /// Deletes every record of `owner` (an uninstalled app). Slots cleared, or None if a write failed.
+    pub fn wipe_owner(&mut self, rram: &mut Reram, owner: &[u8; 32]) -> Option<usize> {
+        let mut m = Region { mem: &self.mem, rram };
+        self.store.wipe_owner(&mut m, owner).ok()
     }
 
     /// Handles a `data_op` page for `caller`. `random` fills fresh bytes (the TRNG).

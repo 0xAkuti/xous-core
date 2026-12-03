@@ -382,9 +382,60 @@ pub fn keystore(sid: SID) -> ! {
                             },
                         };
                         store_answer(page, r);
+                    } else if page.len() >= 4096 && page[4] == store_op::WIPE_DATA {
+                        // an uninstalled app's data (owner-signed); never while it runs
+                        use keystore_api::tiffin::{OWNER_OP_WIPE_DATA, StoreResult, store_answer};
+                        use sha2::Digest;
+                        let owners = store.tiffin_owners();
+                        let ident: [u8; 32] = page[8..40].try_into().unwrap();
+                        let hash: [u8; 64] = sha2::Sha512::digest(ident).into();
+                        let r = match app_store.check_owner(&owners, OWNER_OP_WIPE_DATA, &hash, &page[40..104]) {
+                            Err(r) => r,
+                            Ok(()) if tiffin_apps.iter().any(|(_, id)| id.identity == ident) => StoreResult::Refused,
+                            Ok(()) => match app_data.as_mut().map(|d| d.wipe_owner(&mut rram, &ident)) {
+                                Some(Some(n)) => {
+                                    log::info!("app data: wiped {} slots of an app", n);
+                                    StoreResult::Ok
+                                }
+                                Some(None) => StoreResult::WriteError,
+                                None => StoreResult::NoAnswer,
+                            },
+                        };
+                        store_answer(page, r);
+                    } else if page.len() >= 4096 && page[4] == store_op::USAGE {
+                        use keystore_api::tiffin::{StoreResult, store_answer};
+                        let (have, used, apps) = app_store.usage();
+                        page[8..12].copy_from_slice(&(have as u32).to_le_bytes());
+                        page[12..16].copy_from_slice(&(used as u32).to_le_bytes());
+                        let (slots, data) = app_data.as_ref().map_or((0, Vec::new()), |d| d.usage());
+                        page[16..20].copy_from_slice(&(slots as u32).to_le_bytes());
+                        let in_use: usize = data.iter().map(|(_, n)| n).sum();
+                        page[20..24].copy_from_slice(&(in_use as u32).to_le_bytes());
+                        page[24..28].copy_from_slice(&(keystore_api::tiffin_data::DATA_SLOT_LEN as u32).to_le_bytes());
+                        page[28] = apps.len() as u8;
+                        for (k, (id, bytes)) in apps.iter().enumerate() {
+                            let at = 32 + k * store_op::USAGE_APP;
+                            page[at..at + 32].copy_from_slice(id);
+                            page[at + 32..at + 36].copy_from_slice(&(*bytes as u32).to_le_bytes());
+                        }
+                        let fit = (4096 - store_op::USAGE_DATA_AT) / store_op::USAGE_DATA;
+                        page[29] = data.len().min(fit) as u8;
+                        for (k, (id, n)) in data.iter().take(fit).enumerate() {
+                            let at = store_op::USAGE_DATA_AT + k * store_op::USAGE_DATA;
+                            page[at..at + 32].copy_from_slice(id);
+                            page[at + 32..at + 36].copy_from_slice(&(*n as u32).to_le_bytes());
+                        }
+                        store_answer(page, StoreResult::Ok);
                     } else if page.len() >= 4096 {
                         let owners = store.tiffin_owners();
-                        app_store.handle(page, &mut rram, &owners, |rram, i, k| store.set_tiffin_owner(rram, i, k));
+                        let names = store.tiffin_owner_names();
+                        app_store.handle(page, &mut rram, &owners, &names, |rram, i, k, name| {
+                            // the key last when pairing (an unnamed key is still paired), first when unpairing
+                            match k {
+                                Some(k) => store.set_tiffin_owner_name(rram, i, name) && store.set_tiffin_owner(rram, i, Some(k)),
+                                None => store.set_tiffin_owner(rram, i, None) && store.set_tiffin_owner_name(rram, i, name),
+                            }
+                        });
                     }
                 }
             }

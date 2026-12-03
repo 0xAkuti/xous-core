@@ -516,6 +516,10 @@ mod tests {
         assert!(KeyOp::parse(&page).is_none());
         assert!(SEED_APP_KEYS.iter().all(|k| RESERVED_APP_KEYS.contains(k)));
         assert!(SEED_APP_KEYS.iter().all(|k| !OWNER_APP_KEYS.contains(k) && *k != setup::ORIGIN_APP_KEY));
+        let all: Vec<usize> =
+            [&SEED_APP_KEYS[..], &OWNER_APP_KEYS[..], &OWNER_NAME_APP_KEYS[..], &[setup::ORIGIN_APP_KEY]].concat();
+        assert!(all.iter().all(|k| RESERVED_APP_KEYS.contains(k)));
+        assert!(all.iter().enumerate().all(|(i, k)| !all[i + 1..].contains(k)));
         assert!(RESERVED_APP_KEYS.contains(&setup::ORIGIN_APP_KEY));
     }
 
@@ -587,6 +591,10 @@ mod tests {
 /// the owners, any of whom may change the store and sign setup, reset, backup and restore.
 pub const OWNER_APP_KEYS: [usize; MAX_OWNERS] = [1501, 1503, 1504, 1505];
 pub const MAX_OWNERS: usize = 4;
+/// App-key indexes of the paired computers' names, by the same place as `OWNER_APP_KEYS`: UTF-8,
+/// zero-padded to `OWNER_NAME_LEN` (all zero: no name).
+pub const OWNER_NAME_APP_KEYS: [usize; MAX_OWNERS] = [1507, 1508, 1509, 1510];
+pub const OWNER_NAME_LEN: usize = 32;
 /// Largest chunk per `TiffinStore` write or read.
 pub const STORE_CHUNK: usize = 3072;
 /// The store (format 3, Tiffin `docs/app-store.md`): a directory page, then entries of whole
@@ -626,6 +634,8 @@ pub const RESET_DOMAIN: &[u8] = b"tiffin.reset.v1";
 pub const OWNER_OP_BACKUP: u8 = 5; // hash = SHA-512(backup::DOMAIN)
 pub const OWNER_OP_RESTORE: u8 = 6; // hash = SHA-512 of the backup file (header and chunks)
 pub const OWNER_OP_UNPAIR: u8 = 7; // hash = SHA-512(the key unpaired)
+pub const OWNER_OP_RENAME: u8 = 8; // hash = SHA-512(key || name [32])
+pub const OWNER_OP_WIPE_DATA: u8 = 9; // hash = SHA-512(identity)
 
 pub fn owner_message(op: u8, challenge: &[u8; 32], hash: &[u8; 64]) -> [u8; OWNER_MESSAGE_LEN] {
     const D: usize = OWNER_DOMAIN.len();
@@ -644,10 +654,13 @@ pub const OWNER_MESSAGE_LEN: usize = OWNER_DOMAIN.len() + 1 + 32 + 64;
 pub mod store_op {
     /// out: challenge[32] at 8 (single use; the next one replaces it)
     pub const CHALLENGE: u8 = 1;
-    /// out: paired computers u8 at 8, their public keys [32] each from 12
+    /// out: paired computers u8 at 8, their public keys [32] each from 12, then their names
+    /// ([`OWNER_NAME_LEN`] each, in the same order) from `OWNER_NAMES_AT`
     pub const OWNER: u8 = 2;
-    /// in: public key [32] at 8. Pairs a computer; the caller (the app manager) saw a touch in the
-    /// pairing window. A key already paired is Ok; a full list is `NoSlot`.
+    pub const OWNER_NAMES_AT: usize = 12 + 32 * super::MAX_OWNERS;
+    /// in: public key [32] at 8, name [`OWNER_NAME_LEN`] at 40 (zeros: none). Pairs a computer;
+    /// the caller (the app manager) saw a touch in the pairing window. A key already paired is Ok
+    /// (its name is left); a full list is `NoSlot`.
     pub const PAIR: u8 = 3;
     /// in: manifest [240] at 8, image length u32 at 248, host part length u32 at 252,
     /// SHA-512(manifest || image || host part) [64] at 256, owner signature [64] at 320, pad u32
@@ -702,6 +715,20 @@ pub mod store_op {
     /// page into the process from RRAM. The entry stays in place until `pid` is unregistered.
     /// out: `Identity` layout at 16.
     pub const START: u8 = 21;
+    /// in: public key [32] at 8, name [`OWNER_NAME_LEN`] at 40, owner signature [64] at 72 over
+    /// `OWNER_OP_RENAME`. Names a paired computer.
+    pub const RENAME: u8 = 22;
+    /// in: identity [32] at 8, owner signature [64] at 40 over `OWNER_OP_WIPE_DATA`. Deletes
+    /// every app data record of that identity; `Refused` while an app with it runs.
+    pub const WIPE_DATA: u8 = 23;
+    /// out: RRAM the store has u32 at 8 and uses u32 at 12 (bytes), app data slots u32 at 16,
+    /// used u32 at 20, slot length u32 at 24; stored apps u8 at 28, then per app from 32:
+    /// identity [32], bytes u32 (`USAGE_APP` each); owners of app data u8 at 29, then from
+    /// `USAGE_DATA_AT`: identity [32], slots u32 (`USAGE_DATA` each).
+    pub const USAGE: u8 = 24;
+    pub const USAGE_APP: usize = 36;
+    pub const USAGE_DATA: usize = 36;
+    pub const USAGE_DATA_AT: usize = 32 + super::MAX_STORED_APPS * USAGE_APP;
 }
 
 /// App data backup: the whole app data region, sealed in chunks under a key only a device with

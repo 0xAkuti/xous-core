@@ -21,7 +21,8 @@
 use bao1x_api::offsets::dabao::TIFFIN_STORE_RANGES;
 use bao1x_hal::rram::Reram;
 use keystore_api::tiffin::{
-    MAX_HOST_PART, MAX_OWNERS, MAX_STORED_APPS, OWNER_OP_PERSIST, OWNER_OP_REMOVE, OWNER_OP_UNPAIR, STORE_CHUNK,
+    MAX_HOST_PART, MAX_OWNERS, MAX_STORED_APPS, OWNER_NAME_LEN, OWNER_OP_PERSIST, OWNER_OP_REMOVE, OWNER_OP_RENAME,
+    OWNER_OP_UNPAIR, STORE_CHUNK,
     STORE_DIR_ENTRY, STORE_DIR_MAGIC, STORE_ENTRY_MAGIC, STORE_FORMAT, STORE_HEADER_LEN, STORE_IMAGE_OFFSET,
     STORE_LIST_ENTRY, STORE_MAGIC, StoreResult, owner_message, store_answer, store_op,
 };
@@ -51,6 +52,13 @@ pub fn verify_owner(owners: &Owners, op: u8, challenge: &[u8; 32], hash: &[u8; 6
         }
     }
     Err(if any { StoreResult::BadSignature } else { StoreResult::NotEnrolled })
+}
+
+/// A computer's name: UTF-8, zero-padded, no control characters (all zero: none).
+fn name_ok(name: &[u8; OWNER_NAME_LEN]) -> bool {
+    let end = name.iter().position(|&b| b == 0).unwrap_or(OWNER_NAME_LEN);
+    name[end..].iter().all(|&b| b == 0)
+        && core::str::from_utf8(&name[..end]).map_or(false, |t| !t.chars().any(|c| c.is_control()))
 }
 
 /// Most runs of pages an entry may take.
@@ -330,6 +338,20 @@ impl AppStore {
         None
     }
 
+    /// RRAM the store has and uses (bytes, the directory included), and each stored app's
+    /// identity and bytes (its pages).
+    pub fn usage(&self) -> (usize, usize, Vec<([u8; 32], usize)>) {
+        let mut apps = Vec::new();
+        let mut used = 1;
+        for i in 0..MAX_STORED_APPS {
+            if let Some(e) = self.entry(i) {
+                used += total(&e.runs);
+                apps.push((e.manifest.identity::<Sha512>(), total(&e.runs) * PAGE));
+            }
+        }
+        (total_pages() * PAGE, used * PAGE, apps)
+    }
+
     /// Forgets the app that ran as `pid`: its entry's pages may be written again.
     pub fn unpin(&mut self, pid: u8) { self.pinned.retain(|(p, _)| *p != pid); }
 
@@ -338,7 +360,8 @@ impl AppStore {
         page: &mut [u8],
         rram: &mut Reram,
         owners: &Owners,
-        mut set_owner: impl FnMut(&mut Reram, usize, Option<&[u8; 32]>) -> bool,
+        names: &[[u8; OWNER_NAME_LEN]; MAX_OWNERS],
+        mut set_owner: impl FnMut(&mut Reram, usize, Option<&[u8; 32]>, &[u8; OWNER_NAME_LEN]) -> bool,
     ) {
         let r = match page[4] {
             store_op::CHALLENGE => {
@@ -351,23 +374,27 @@ impl AppStore {
                 StoreResult::Ok
             }
             store_op::OWNER => {
-                let keys: Vec<[u8; 32]> = owners.iter().flatten().copied().collect();
-                page[8] = keys.len() as u8;
-                for (k, key) in keys.iter().enumerate() {
+                let placed: Vec<([u8; 32], &[u8; OWNER_NAME_LEN])> =
+                    owners.iter().zip(names.iter()).filter_map(|(k, n)| k.map(|k| (k, n))).collect();
+                page[8] = placed.len() as u8;
+                for (k, (key, name)) in placed.iter().enumerate() {
                     page[12 + 32 * k..44 + 32 * k].copy_from_slice(key);
+                    let at = store_op::OWNER_NAMES_AT + OWNER_NAME_LEN * k;
+                    page[at..at + OWNER_NAME_LEN].copy_from_slice(*name);
                 }
                 StoreResult::Ok
             }
             store_op::PAIR => {
                 let key: [u8; 32] = page[8..40].try_into().unwrap();
-                if ed25519_dalek::VerifyingKey::from_bytes(&key).is_err() {
+                let name: [u8; OWNER_NAME_LEN] = page[40..40 + OWNER_NAME_LEN].try_into().unwrap();
+                if ed25519_dalek::VerifyingKey::from_bytes(&key).is_err() || !name_ok(&name) {
                     StoreResult::BadInput
                 } else if owners.iter().flatten().any(|k| *k == key) {
                     StoreResult::Ok
                 } else {
                     match owners.iter().position(|o| o.is_none()) {
                         None => StoreResult::NoSlot,
-                        Some(i) if set_owner(rram, i, Some(&key)) => {
+                        Some(i) if set_owner(rram, i, Some(&key), &name) => {
                             log::info!("app store: a computer was paired (place {})", i);
                             StoreResult::Ok
                         }
@@ -382,12 +409,29 @@ impl AppStore {
                     Err(r) => r,
                     Ok(()) => match owners.iter().position(|o| *o == Some(key)) {
                         None => StoreResult::NotFound,
-                        Some(i) if set_owner(rram, i, None) => {
+                        Some(i) if set_owner(rram, i, None, &[0u8; OWNER_NAME_LEN]) => {
                             log::info!("app store: a computer was unpaired (place {})", i);
                             StoreResult::Ok
                         }
                         Some(_) => StoreResult::WriteError,
                     },
+                }
+            }
+            store_op::RENAME => {
+                let key: [u8; 32] = page[8..40].try_into().unwrap();
+                let name: [u8; OWNER_NAME_LEN] = page[40..40 + OWNER_NAME_LEN].try_into().unwrap();
+                let hash: [u8; 64] = Sha512::digest(&page[8..40 + OWNER_NAME_LEN]).into();
+                if !name_ok(&name) {
+                    StoreResult::BadInput
+                } else {
+                    match self.check_owner(owners, OWNER_OP_RENAME, &hash, &page[72..136]) {
+                        Err(r) => r,
+                        Ok(()) => match owners.iter().position(|o| *o == Some(key)) {
+                            None => StoreResult::NotFound,
+                            Some(i) if set_owner(rram, i, Some(&key), &name) => StoreResult::Ok,
+                            Some(_) => StoreResult::WriteError,
+                        },
+                    }
                 }
             }
             store_op::BEGIN => self.begin(page, rram, owners),
@@ -427,7 +471,8 @@ impl AppStore {
         store_answer(page, r);
     }
 
-    fn check_owner(&mut self, owners: &Owners, op: u8, hash: &[u8; 64], sig: &[u8]) -> Result<(), StoreResult> {
+    /// Checks an owner signature over this side's challenge (single use).
+    pub fn check_owner(&mut self, owners: &Owners, op: u8, hash: &[u8; 64], sig: &[u8]) -> Result<(), StoreResult> {
         // single use, whatever the outcome
         let challenge = self.challenge.take().ok_or(StoreResult::BadSignature)?;
         verify_owner(owners, op, &challenge, hash, sig)
