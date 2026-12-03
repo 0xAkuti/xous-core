@@ -10,6 +10,7 @@
 //! | 0x11 chunk | u32le offset (must follow the previous chunk), data | — |
 //! | 0x12 commit | the developer-signed manifest (240) | pid u8, identity (32) |
 //! | 0x13 unload | pid u8 | — |
+//! | 0x2d start | identity (32) of a kept app that isn't running | pid u8, identity (32) |
 //!
 //! The image is the loader's form of the app (`"TFNI"`, entry, sections, data; host:
 //! `tiffin-sign-app image`). On commit the manager hashes it exactly as the boot loader hashes an
@@ -94,6 +95,9 @@ pub const OP_USAGE: u8 = 0x2b;
 /// below) and an owner signature over it [64], after a hold of PB1: boot1 waits or not, or
 /// restart into boot1 now (to install firmware) and wait there.
 pub const OP_BOOT: u8 = 0x2c;
+/// Starts a kept app that isn't running (stopped, or ended): identity [32] -> pid u8, identity
+/// [32]. Anyone may, as with unload: the app is installed and would start at the next boot anyway.
+pub const OP_START: u8 = 0x2d;
 /// Tiffin's firmware version (a date) and build, reported in the app list.
 pub const FIRMWARE_VERSION: &str = "2026.12.03.2";
 #[cfg(feature = "ledger-compat")]
@@ -502,6 +506,10 @@ impl Router {
                 Err(s) => status(s),
             },
             Some(&OP_UNLOAD) if p.len() == 2 => status(self.unload(p[1])),
+            Some(&OP_START) if p.len() == 33 => match self.start_kept(p[1..33].try_into().unwrap()) {
+                Ok((pid, identity)) => [&[ST_OK, pid][..], &identity].concat(),
+                Err(s) => status(s),
+            },
             Some(&OP_LOCK) if p.len() == 1 => {
                 let n = self.fido.lock();
                 log::info!("manager: lock closed {} touch windows", n);
@@ -994,6 +1002,17 @@ impl Router {
         [&[ST_OK][..], text.as_bytes()].concat()
     }
 
+    /// Starts the kept app with this identity (`OP_START`, and restarts after a crash). Refused if
+    /// it already runs: the key service starts an identity once.
+    fn start_kept(&mut self, identity: [u8; 32]) -> Result<(u8, [u8; 32]), u8> {
+        let (slot, len, manifest) = self
+            .stored()
+            .into_iter()
+            .find(|(_, _, m)| tiffin_manifest::Manifest::parse(m).map_or(false, |m| m.identity::<sha2::Sha512>() == identity))
+            .ok_or(ST_BAD_REQUEST)?;
+        self.start_stored(slot, len, &manifest)
+    }
+
     /// At boot: starts every app in the store, through the same checks as `tiffin load`.
     pub fn boot_store(&mut self) {
         for (slot, len, manifest) in self.stored() {
@@ -1025,14 +1044,7 @@ impl Router {
             .map(|s| s.identity)
             .collect();
         for identity in due {
-            let found = self.stored().into_iter().find(|(_, _, m)| {
-                tiffin_manifest::Manifest::parse(m).map_or(false, |m| m.identity::<sha2::Sha512>() == identity)
-            });
-            let started = match found {
-                Some((slot, len, manifest)) => self.start_stored(slot, len, &manifest).is_ok(),
-                None => false,
-            };
-            if !started {
+            if self.start_kept(identity).is_err() {
                 // no longer kept, or it doesn't start: it stays stopped
                 if let Some(s) = self.watch.stopped.iter_mut().find(|s| s.identity == identity) {
                     s.restart_at = None;
