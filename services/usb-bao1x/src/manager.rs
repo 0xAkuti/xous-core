@@ -95,7 +95,7 @@ pub const OP_USAGE: u8 = 0x2b;
 /// restart into boot1 now (to install firmware) and wait there.
 pub const OP_BOOT: u8 = 0x2c;
 /// Tiffin's firmware version (a date) and build, reported in the app list.
-pub const FIRMWARE_VERSION: &str = "2026.12.03";
+pub const FIRMWARE_VERSION: &str = "2026.12.03.2";
 #[cfg(feature = "ledger-compat")]
 pub const FIRMWARE_BUILD: &str = "ledger";
 #[cfg(not(feature = "ledger-compat"))]
