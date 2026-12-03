@@ -454,6 +454,13 @@ impl Router {
             )
             .ok();
         }
+        // the firmware: "- firmware version build", and whether boot1 waits: "- bootwait 0|1"
+        writeln!(text, "- firmware {} {}", crate::manager::FIRMWARE_VERSION, crate::manager::FIRMWARE_BUILD).ok();
+        if let Ok(pg) = self.keystore_store(keystore_api::tiffin::store_op::BOOT, |pg| {
+            pg[8] = keystore_api::tiffin::store_op::BOOT_CHECK
+        }) {
+            writeln!(text, "- bootwait {}", pg[8]).ok();
+        }
         // RAM a new app could be given: "- room bytes"
         if let Some(room) = self.ram_room() {
             writeln!(text, "- room {}", room).ok();

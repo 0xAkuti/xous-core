@@ -90,6 +90,16 @@ pub const OP_RENAME: u8 = 0x29;
 pub const OP_WIPE_DATA: u8 = 0x2a;
 /// What uses the Dabao's RAM and storage, as text (`Router::usage`).
 pub const OP_USAGE: u8 = 0x2b;
+/// How the Dabao starts. Alone: whether boot1 waits at every start. With a mode (`BOOT_*`
+/// below) and an owner signature over it [64], after a hold of PB1: boot1 waits or not, or
+/// restart into boot1 now (to install firmware) and wait there.
+pub const OP_BOOT: u8 = 0x2c;
+/// Tiffin's firmware version (a date) and build, reported in the app list.
+pub const FIRMWARE_VERSION: &str = "2026.12.03";
+#[cfg(feature = "ledger-compat")]
+pub const FIRMWARE_BUILD: &str = "ledger";
+#[cfg(not(feature = "ledger-compat"))]
+pub const FIRMWARE_BUILD: &str = "default";
 const STREAM_LEN: usize = 1 + 64 + 64 + 240 + 8;
 /// Most bytes one `OP_STORE_READ` answers: with the status byte it must fit in a frame.
 pub const STORE_READ_MAX: usize = 1024;
@@ -120,12 +130,15 @@ pub fn needs_touch(p: &[u8]) -> bool {
             | (Some(&OP_RESTORE_COMMIT), 65)
             | (Some(&OP_PAIR), 33 | 65)
             | (Some(&OP_WIPE_DATA), 97)
+            | (Some(&OP_BOOT), 66)
     )
 }
 
 /// Whether that touch must be a hold (`presence::HOLD_MS`): what gives a computer control,
 /// erases, or replaces data. A quick tap meant for something else can't approve these.
-pub fn needs_hold(p: &[u8]) -> bool { matches!(p.first(), Some(&OP_PAIR) | Some(&OP_RESET) | Some(&OP_RESTORE_COMMIT)) }
+pub fn needs_hold(p: &[u8]) -> bool {
+    matches!(p.first(), Some(&OP_PAIR) | Some(&OP_RESET) | Some(&OP_RESTORE_COMMIT) | Some(&OP_BOOT))
+}
 
 pub fn touch_op_name(p: &[u8]) -> &'static str {
     match p.first() {
@@ -133,6 +146,7 @@ pub fn touch_op_name(p: &[u8]) -> &'static str {
         Some(&OP_RESTORE_COMMIT) => "restore",
         Some(&OP_PAIR) => "pairing",
         Some(&OP_WIPE_DATA) => "deleting app data",
+        Some(&OP_BOOT) => "changing how it starts",
         _ => "setup",
     }
 }
@@ -288,6 +302,8 @@ pub(crate) struct AppWatch {
     failures: Vec<([u8; 32], usize, u64)>,
     /// The last `app_watch` time (ms).
     pub now: u64,
+    /// When to restart the chip (into boot1, `OP_BOOT`).
+    pub reboot_at: Option<u64>,
 }
 
 /// (entry point, sections, data) of a runtime image.
@@ -501,6 +517,7 @@ impl Router {
             ),
             Some(&OP_RENAME) if p.len() == 129 => self.store_simple(store_op::RENAME, &p[1..], 0, 0),
             Some(&OP_USAGE) if p.len() == 1 => self.usage(),
+            Some(&OP_BOOT) if p.len() == 1 => self.store_simple(store_op::BOOT, &[store_op::BOOT_CHECK], 8, 1),
             Some(&OP_UNPAIR) if p.len() == 97 => self.store_simple(store_op::UNPAIR, &p[1..], 0, 0),
             Some(&OP_STORE_READ) if p.len() == 6 => match self.keystore_store(store_op::READ, |pg| {
                 pg[8] = p[1];
@@ -568,6 +585,29 @@ impl Router {
             OP_RESTORE_COMMIT => self.store_simple(store_op::RESTORE_COMMIT, &p[1..65], 0, 0),
             OP_PAIR => self.store_simple(store_op::PAIR, &p[1..], 0, 0),
             OP_WIPE_DATA => self.store_simple(store_op::WIPE_DATA, &p[1..97], 0, 0),
+            OP_BOOT => {
+                // restarting into boot1 (signed as that): it must wait there
+                let mode = p[1];
+                let restart = mode == store_op::BOOT_RESTART;
+                if !matches!(mode, store_op::BOOT_WAIT | store_op::BOOT_NO_WAIT | store_op::BOOT_RESTART) {
+                    return status(ST_BAD_REQUEST);
+                }
+                let r = self.keystore_store(store_op::BOOT, |pg| {
+                    pg[8] = mode;
+                    pg[12..76].copy_from_slice(&p[2..66]);
+                });
+                match r {
+                    Ok(pg) => {
+                        if restart {
+                            // after the answer has gone out
+                            log::info!("manager: restarting into boot1");
+                            self.watch.reboot_at = Some(self.watch.now + 1500);
+                        }
+                        vec![ST_OK, pg[8]]
+                    }
+                    Err(r) => store_status(r),
+                }
+            }
             _ => self.store_simple(store_op::RESET, &p[1..65], 0, 0),
         }
     }
@@ -968,6 +1008,14 @@ impl Router {
     /// restart are started again.
     pub fn app_watch(&mut self, now: u64) {
         self.watch.now = now;
+        if self.watch.reboot_at.is_some_and(|t| now >= t) {
+            self.watch.reboot_at = None;
+            let xns = xous_names::XousNames::new().unwrap();
+            match susres::Susres::new_without_hook(&xns).and_then(|s| s.reboot(true)) {
+                Ok(()) => {}
+                Err(e) => log::warn!("manager: couldn't restart: {:?}", e),
+            }
+        }
         self.reap();
         let due: Vec<[u8; 32]> = self
             .watch
