@@ -172,6 +172,10 @@ pub const WHY_EXIT: u8 = 1;
 pub const WHY_CRASH: u8 = 2;
 pub const WHY_OUT_OF_MEMORY: u8 = 3;
 pub const WHY_KILLED: u8 = 4;
+/// A kept app that didn't start at boot; its `code` is the manager status (`ST_NO_MEMORY`, …).
+pub const WHY_NOT_STARTED: u8 = 5;
+/// When a kept app that found too little RAM at boot is tried again.
+const BOOT_RETRY_MS: u64 = 10_000;
 /// Free pages the kernel keeps for the services (`tiffin_ram::RESERVE_PAGES`).
 const KERNEL_RESERVE: usize = 16 * PAGE;
 /// A kept app that crashes or runs out of RAM is started again after these delays (ms); after
@@ -279,6 +283,7 @@ pub fn why_name(why: u8) -> &'static str {
         WHY_CRASH => "crashed",
         WHY_OUT_OF_MEMORY => "out-of-ram",
         WHY_KILLED => "unloaded",
+        WHY_NOT_STARTED => "not-started",
         _ => "ended",
     }
 }
@@ -1018,7 +1023,22 @@ impl Router {
         for (slot, len, manifest) in self.stored() {
             match self.start_stored(slot, len, &manifest) {
                 Ok((pid, _)) => log::info!("manager: started stored app {} as PID {}", slot, pid),
-                Err(e) => log::warn!("manager: stored app {} didn't start (status {})", slot, e),
+                Err(e) => {
+                    log::warn!("manager: stored app {} didn't start (status {})", slot, e);
+                    // listed with why, so `tiffin list` and the web app can say it (and offer start)
+                    if let Ok(m) = tiffin_manifest::Manifest::parse(&manifest) {
+                        self.watch.stopped.push(Stopped {
+                            app_id: String::from_utf8_lossy(m.app_id()).into_owned(),
+                            version: m.app_version,
+                            identity: m.identity::<sha2::Sha512>(),
+                            why: WHY_NOT_STARTED,
+                            bytes: 0,
+                            code: e as u32,
+                            // RAM is short while everything starts: one more try once boot settles
+                            restart_at: (e == ST_NO_MEMORY).then(|| self.watch.now + BOOT_RETRY_MS),
+                        });
+                    }
+                }
             }
         }
     }
