@@ -402,6 +402,50 @@ pub fn keystore(sid: SID) -> ! {
                             },
                         };
                         store_answer(page, r);
+                    } else if page.len() >= 4096 && page[4] == store_op::BOOT {
+                        // boot1's wait: owner-signed (the app manager saw a hold); only this counter
+                        use bao1x_api::BootWaitCoding;
+                        use keystore_api::tiffin::{BOOT_DOMAIN, OWNER_OP_BOOT, StoreResult, store_answer};
+                        use sha2::Digest;
+                        let mode = page[8];
+                        let waits = |s: &KeyStore| {
+                            s.owc.get_decoded::<BootWaitCoding>().map(|w| w == BootWaitCoding::Enable)
+                        };
+                        let r = match mode {
+                            store_op::BOOT_CHECK => Ok(()),
+                            store_op::BOOT_NO_WAIT | store_op::BOOT_WAIT | store_op::BOOT_RESTART => {
+                                let owners = store.tiffin_owners();
+                                let hash: [u8; 64] = sha2::Sha512::digest([BOOT_DOMAIN, &[mode]].concat()).into();
+                                app_store.check_owner(&owners, OWNER_OP_BOOT, &hash, &page[12..76]).and_then(|()| {
+                                    let want = mode != store_op::BOOT_NO_WAIT;
+                                    // a toggle flips it: at most one step (two if a read went wrong)
+                                    for _ in 0..2 {
+                                        match waits(&store) {
+                                            Ok(w) if w == want => return Ok(()),
+                                            Ok(_) => {
+                                                if store.owc.inc_coded::<BootWaitCoding>().is_err() {
+                                                    return Err(StoreResult::WriteError);
+                                                }
+                                            }
+                                            Err(_) => return Err(StoreResult::WriteError),
+                                        }
+                                    }
+                                    if waits(&store) == Ok(want) { Ok(()) } else { Err(StoreResult::WriteError) }
+                                })
+                            }
+                            _ => Err(StoreResult::BadInput),
+                        };
+                        match (r, waits(&store)) {
+                            (Ok(()), Ok(w)) => {
+                                if mode != store_op::BOOT_CHECK {
+                                    log::info!("boot: boot1 {} now", if w { "waits" } else { "boots straight on" });
+                                }
+                                page[8] = w as u8;
+                                store_answer(page, StoreResult::Ok);
+                            }
+                            (Err(e), _) => store_answer(page, e),
+                            (Ok(()), Err(_)) => store_answer(page, StoreResult::WriteError),
+                        }
                     } else if page.len() >= 4096 && page[4] == store_op::USAGE {
                         use keystore_api::tiffin::{StoreResult, store_answer};
                         let (have, used, apps) = app_store.usage();

@@ -636,6 +636,8 @@ pub const OWNER_OP_RESTORE: u8 = 6; // hash = SHA-512 of the backup file (header
 pub const OWNER_OP_UNPAIR: u8 = 7; // hash = SHA-512(the key unpaired)
 pub const OWNER_OP_RENAME: u8 = 8; // hash = SHA-512(key || name [32])
 pub const OWNER_OP_WIPE_DATA: u8 = 9; // hash = SHA-512(identity)
+pub const OWNER_OP_BOOT: u8 = 10; // hash = SHA-512(BOOT_DOMAIN || mode)
+pub const BOOT_DOMAIN: &[u8] = b"tiffin.boot.v1";
 
 pub fn owner_message(op: u8, challenge: &[u8; 32], hash: &[u8; 64]) -> [u8; OWNER_MESSAGE_LEN] {
     const D: usize = OWNER_DOMAIN.len();
@@ -729,6 +731,16 @@ pub mod store_op {
     pub const USAGE_APP: usize = 36;
     pub const USAGE_DATA: usize = 36;
     pub const USAGE_DATA_AT: usize = 32 + super::MAX_STORED_APPS * USAGE_APP;
+    /// boot1's wait (the `BootWaitCoding` one-way counter: odd waits in boot1 at every start,
+    /// even boots straight on). in: mode u8 at 8 (`BOOT_*`), owner signature [64] at 12 over
+    /// `OWNER_OP_BOOT` for a change. out: whether boot1 waits u8 at 8. The caller (the app
+    /// manager) saw a hold of PB1 for a change.
+    pub const BOOT: u8 = 25;
+    pub const BOOT_NO_WAIT: u8 = 0;
+    pub const BOOT_WAIT: u8 = 1;
+    /// boot1 waits, for a restart into it that the app manager makes next (signed as itself)
+    pub const BOOT_RESTART: u8 = 2;
+    pub const BOOT_CHECK: u8 = 3;
 }
 
 /// App data backup: the whole app data region, sealed in chunks under a key only a device with
