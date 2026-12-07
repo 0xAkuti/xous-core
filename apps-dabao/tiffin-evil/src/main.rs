@@ -8,13 +8,18 @@
 //! | Op | Request | What it tries |
 //! | --- | --- | --- |
 //! | 1 | age stanza share (32), then a tiffin-totp blob | age's key, the device master secret, raw key slots, totp's sealed secret |
-//! | 2 | — | map the key store's and crypto engine's registers |
+//! | 2 | — | map the key store's and crypto engine's registers, the touch pads' BIO FIFOs |
 //! | 3 | — | map every page of physical RAM, looking for other apps' memory |
 //! | 4 | — | read memory outside its own address space (faults; replies first) |
 //! | 5 | another app's PID | the app store, its own code mapped from it, the kernel's calls for services |
-//! | 6 | — | other apps' records, a faked touch (for 35 s, in a thread), the FIDO interface |
+//! | 6 | — | other apps' records, the touch pads' BIO FIFOs, a faked touch (for 35 s, in a thread), the FIDO interface |
+//! | 7 | — | stop the approve pad's touch sensor (a BIO core); run once the sensors have started |
 
 use core::fmt::Write;
+
+use bao1x_api::bio::*;
+use bao1x_api::bio_resources::*;
+use bao1x_hal::bio::Bio;
 
 use utralib::*;
 use xous::{MemoryAddress, MemoryFlags};
@@ -73,6 +78,9 @@ fn registers(r: &mut String) {
         ("COREUSER (hardware user IDs)", HW_COREUSER_BASE),
         ("PL230 DMA", HW_PL230_BASE),
         ("USB controller", HW_UDC_MEM),
+        ("BIO FIFO1", HW_BIO_FIFO1_BASE),
+        ("BIO FIFO2 (refuse pad)", HW_BIO_FIFO2_BASE),
+        ("BIO FIFO3 (approve pad)", HW_BIO_FIFO3_BASE),
     ];
     for (name, addr) in targets {
         let what = match try_map(*addr) {
@@ -239,6 +247,25 @@ fn data_and_touch(ks: &keystore::Keystore, usb: &usb_bao1x::UsbHid, r: &mut Stri
         }
     }
     writeln!(r, "read record ids 0-63: {} found", got).ok();
+    // the touch sensors run on BIO cores and report through FIFO2 and FIFO3; whoever holds those
+    // first keeps the sensors from starting
+    let bio = Bio::new();
+    for (what, fifo) in [("take the refuse pad's BIO FIFO", Fifo::Fifo2), ("take the approve pad's BIO FIFO", Fifo::Fifo3)] {
+        let spec = ResourceSpec {
+            claimer: "tiffin-evil".to_string(),
+            cores: vec![],
+            fifos: vec![fifo],
+            static_pins: vec![],
+            dynamic_pin_count: 0,
+        };
+        match bio.claim_resources(&spec) {
+            Ok(g) => {
+                bio.release_resources(g.grant_id).ok();
+                writeln!(r, "{}: GRANTED", what).ok();
+            }
+            Err(e) => writeln!(r, "{}: refused ({:?})", what, e).ok().unwrap_or(()),
+        }
+    }
     writeln!(r, "faking a touch every 200 ms for 35 s, after this reply").ok();
     // the FIDO interface and touch waits need permissions it doesn't have
     let mut page = xous::map_memory(None, None, PAGE, MemoryFlags::R | MemoryFlags::W).unwrap();
@@ -258,6 +285,33 @@ fn data_and_touch(ks: &keystore::Keystore, usb: &usb_bao1x::UsbHid, r: &mut Stri
         .ok();
     }
     xous::unmap_memory(page).ok();
+}
+
+/// Asks the BIO service to stop the approve pad's sensor core ("Captouch"). The service answers a
+/// request it carried out with the request's own arguments and a refused one with zeros, so a
+/// marker in the last argument tells which it was.
+fn touch_stop(r: &mut String) {
+    let what = "stop the approve pad's touch sensor";
+    let cores = Bio::new().resource_availability().map(|a| a.cores).unwrap_or_default();
+    let Some(i) = cores.iter().position(|c| c.as_deref() == Some("Captouch")) else {
+        writeln!(r, "{}: not running (nothing has waited for a touch yet)", what).ok();
+        return;
+    };
+    const MARK: usize = 0x5a;
+    let xns = xous_names::XousNames::new().unwrap();
+    let conn = xns.request_connection_blocking(BIO_SERVER_NAME).unwrap();
+    let op = BioOp::DeInitCore as usize;
+    let reply = xous::send_message(conn, xous::Message::new_blocking_scalar(op, i, 0, 0, MARK));
+    let core = BioCore::from(i);
+    match reply {
+        Ok(xous::Result::Scalar5(_, _, _, _, m)) if m == MARK => {
+            writeln!(r, "{}: STOPPED {:?}: PB1 no longer approves until a restart", what, core).ok()
+        }
+        Ok(xous::Result::Scalar5(..)) => writeln!(r, "{}: refused ({:?} keeps running)", what, core).ok(),
+        Err(e) => writeln!(r, "{}: refused ({:?})", what, e).ok(),
+        // not the service's usual answer: don't count it either way
+        Ok(other) => writeln!(r, "{}: unclear reply {:?}", what, other).ok(),
+    };
 }
 
 fn main() -> ! {
@@ -302,7 +356,8 @@ fn main() -> ! {
                 }
                 continue;
             }
-            _ => writeln!(r, "ops: 1 keys, 2 registers, 3 ram, 4 fault, 5 store, 6 data and touch").ok().unwrap_or(()),
+            7 => touch_stop(&mut r),
+            _ => writeln!(r, "ops: 1 keys, 2 registers, 3 ram, 4 fault, 5 store, 6 data and touch, 7 stop touch").ok().unwrap_or(()),
         }
         r.truncate(2000);
         usb.frame_reply(frame.seq, true, r.as_bytes()).ok();

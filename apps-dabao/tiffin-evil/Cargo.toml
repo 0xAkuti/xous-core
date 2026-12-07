@@ -11,11 +11,12 @@ xous-names = { package = "xous-api-names", version = "0.9.73" }
 log-server = { package = "xous-api-log", version = "0.1.71" }
 log = "0.4.14"
 bao1x-api = { path = "../../libs/bao1x-api" }
+bao1x-hal = { path = "../../libs/bao1x-hal", features = ["std"], optional = true }
 usb-bao1x = { path = "../../services/usb-bao1x" }
 keystore = { path = "../../services/keystore", features = ["board-dabao"] }
 keystore-api = { path = "../../libs/keystore-api", features = ["gen2"] }
 
 [features]
 bao1x = ["utralib/bao1x", "usb-bao1x/bao1x", "keystore/bao1x"]
-board-dabao = ["usb-bao1x/board-dabao"]
+board-dabao = ["bao1x-hal/board-dabao", "usb-bao1x/board-dabao"]
 default = []
