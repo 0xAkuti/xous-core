@@ -805,7 +805,9 @@ impl Router {
                 return Err(ST_NO_MEMORY);
             }
         };
-        // the process waits in the trampoline: its limit is set before it runs
+        // the process waits in the trampoline: the PID's last owner is forgotten and its limit is
+        // set before it runs
+        forget_waits(pid);
         if !set_ram_limit(pid, layout.limit) {
             log::warn!("manager: the kernel refused a RAM limit for PID {}", pid);
             kill(pid);
@@ -1146,6 +1148,19 @@ impl Router {
                 self.watch.stopped.remove(0);
             }
         }
+    }
+}
+
+/// Has the ticktimer forget what the process that had `pid` before waited for.
+fn forget_waits(pid: u8) {
+    let sent = xous::connect(xous::SID::from_bytes(b"ticktimer-server").unwrap()).and_then(|cid| {
+        xous::send_message(
+            cid,
+            xous::Message::new_blocking_scalar(bao1x_api::dabao::TICKTIMER_FORGET_PID_OPCODE, pid as usize, 0, 0, 0),
+        )
+    });
+    if let Err(e) = sent {
+        log::warn!("manager: the ticktimer didn't forget PID {}: {:?}", pid, e);
     }
 }
 

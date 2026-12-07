@@ -91,3 +91,11 @@ pub const APP_BIO_PINS_INDEX: usize = 1;
 pub const APP_BIO_CODE_VALID: usize = 2;
 // total length is 0xf00 = 120 slots
 pub const APP_BIO_CODE_INDICES: core::ops::Range<usize> = 3..123;
+
+/// PID of usb-bao1x, which starts Tiffin's apps.
+pub const USB_SERVICE_PID: u32 = 6;
+
+/// Ticktimer opcode, from usb-bao1x only: blocking scalar, arg1 = the PID a new app got. The
+/// ticktimer forgets the waits of the process that had the PID before. (Not in its `Opcode` enum,
+/// which is the published `xous-api-ticktimer`'s.)
+pub const TICKTIMER_FORGET_PID_OPCODE: usize = 0x100;

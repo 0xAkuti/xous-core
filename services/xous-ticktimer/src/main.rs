@@ -125,6 +125,53 @@ fn main() -> ! {
         let msg = msg_opt.as_mut().unwrap();
         let opcode = num_traits::FromPrimitive::from_usize(msg.body.id()).unwrap_or(api::Opcode::InvalidCall);
         log::trace!("msg {:?}: {:x?}", opcode, msg);
+
+        // Tiffin: a new app got a PID another process had. What that one waited for when it ended
+        // must not be left for the new one, whose locks are often at the same addresses: a wake-up
+        // would go to the dead thread, and a leftover unlock would let two threads into one lock.
+        #[cfg(feature = "board-dabao")]
+        if msg.body.id() == bao1x_api::dabao::TICKTIMER_FORGET_PID_OPCODE {
+            let from = msg.sender.pid().map(|p| p.get() as u32);
+            let Some(scalar) = msg.body.scalar_message_mut() else { continue };
+            scalar.id = 0;
+            let pid = xous::PID::new(scalar.arg1 as u8);
+            if from != Some(bao1x_api::dabao::USB_SERVICE_PID) || pid.is_none() {
+                log::error!("PID {:?} may not have waits forgotten", from);
+                continue;
+            }
+            ticktimer.stop_sleep(&mut sleep_heap);
+            // answered, to nobody, so that the kernel frees the messages
+            let mut answer = Vec::new();
+            for sender in notify_table.remove(&pid).unwrap_or_default().into_values().flatten() {
+                // a timeout that isn't in the heap any more has fired: that answered it
+                if notifications_with_timeouts.remove(&sender.to_usize())
+                    && !sleep_heap.values().any(|v| v.sender == sender)
+                {
+                    continue;
+                }
+                answer.push(sender);
+            }
+            sleep_heap.retain(|_, v| {
+                if v.sender.pid() != pid {
+                    return true;
+                }
+                if v.kind == RequestKind::Sleep {
+                    answer.push(v.sender);
+                }
+                false
+            });
+            answer.extend(mutex_hash.remove(&pid).unwrap_or_default().into_values().flatten());
+            mutex_ready_table.remove(&pid);
+            if !answer.is_empty() {
+                log::info!("forgot {} waits of the process that was PID {:?}", answer.len(), pid);
+            }
+            for sender in answer {
+                xous::return_scalar(sender, 0).ok();
+            }
+            ticktimer.start_sleep(&mut sleep_heap);
+            continue;
+        }
+
         match opcode {
             api::Opcode::ElapsedMs => {
                 if let Some(scalar) = msg.body.scalar_message_mut() {
