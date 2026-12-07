@@ -267,6 +267,8 @@ fn main() {
         // to complete their initializations.
         let mut i2c_conn: Option<xous::CID> = None;
         let mut peri_conn: Option<xous::CID> = None;
+        #[cfg(feature = "board-dabao")]
+        let mut app_perms = bao1x_hal::board::AppPermissions::new();
 
         let mut msg_opt = None;
         log::debug!("Starting main loop");
@@ -284,6 +286,21 @@ fn main() {
                 num_traits::FromPrimitive::from_usize(msg.body.id()).unwrap_or(HalOpcode::InvalidCall)
             };
             log::debug!("{:?}", opcode);
+            // Any process can connect here; on dabao only services and apps whose manifest grants
+            // `io` may change pins, IRQs, UDMA, resets or preemption: PB1 and PC1 are the touch
+            // pads, and PROG shares its pin with the USB switch (usb-bao1x `presence.rs`).
+            #[cfg(feature = "board-dabao")]
+            if !matches!(opcode, HalOpcode::GetGpioBank) {
+                let msg = msg_opt.as_mut().unwrap();
+                let pid = msg.sender.pid().map(|p| p.get() as u32);
+                if !app_perms.allows(pid, tiffin_manifest::perm::IO) {
+                    log::warn!("refused hardware op {:?} from PID {:?}", opcode, pid);
+                    if let Some(s) = msg.body.scalar_message_mut() {
+                        (s.arg1, s.arg2, s.arg3, s.arg4) = (0, 0, 0, 0);
+                    }
+                    continue;
+                }
+            }
             match opcode {
                 HalOpcode::MapIfram => {
                     let sender = msg_opt.as_ref().unwrap().sender;

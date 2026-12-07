@@ -20,6 +20,8 @@ fn bio_service() {
 
     let clk_mgr = bao1x_hal_service::ClockManager::new();
     let mut bio_ss = bio_hw::BioSharedState::new(clk_mgr.get_fclk());
+    #[cfg(feature = "board-dabao")]
+    let mut app_perms = bao1x_hal::board::AppPermissions::new();
     let mut msg_opt = None;
     loop {
         xous::reply_and_receive_next(sid, &mut msg_opt).unwrap();
@@ -28,6 +30,21 @@ fn bio_service() {
             num_traits::FromPrimitive::from_usize(msg.body.id()).unwrap_or(BioOp::InvalidCall)
         };
         log::debug!("{:?}", opcode);
+        // Any process can connect here; on dabao only services and apps whose manifest grants
+        // `io` may change anything: the touch pads run on BIO cores (usb-bao1x `touch.rs`).
+        #[cfg(feature = "board-dabao")]
+        if !bio_op_reads_only(&opcode) {
+            let msg = msg_opt.as_mut().unwrap();
+            let pid = msg.sender.pid().map(|p| p.get() as u32);
+            if !app_perms.allows(pid, tiffin_manifest::perm::IO) {
+                log::warn!("refused BIO op {:?} from PID {:?}", opcode, pid);
+                // a refused blocking scalar answers zeros (no handle, no frequency)
+                if let Some(s) = msg.body.scalar_message_mut() {
+                    (s.arg1, s.arg2, s.arg3, s.arg4) = (0, 0, 0, 0);
+                }
+                continue;
+            }
+        }
         match opcode {
             BioOp::InitCore => {
                 let mut buf = unsafe {
@@ -624,4 +641,19 @@ impl Clone for ResourceTracker {
 /// BIO program may read and write. Opening them for a caller lets that caller's BIO code read
 /// every other process's memory, keys included. No process in the dabao image needs BIO DMA,
 /// so the windows stay closed there whoever asks.
+/// Ops that only read the BIO's state; any process may use them. An unknown opcode isn't one:
+/// the server panics on it.
+#[cfg(feature = "board-dabao")]
+fn bio_op_reads_only(op: &BioOp) -> bool {
+    matches!(
+        op,
+        BioOp::GetBioFreq
+            | BioOp::GetCoreFreq
+            | BioOp::GetVersion
+            | BioOp::ResourceAvailability
+            | BioOp::CheckResources
+            | BioOp::CheckResourcesBatch
+    )
+}
+
 fn dma_windows_allowed(_sender: Option<xous::PID>) -> bool { cfg!(not(feature = "board-dabao")) }
