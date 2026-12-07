@@ -241,7 +241,8 @@ impl BioLoader {
         if code_found {
             log::info!("Set core to run {:?}", self.resource_grant);
             self.bio_ss.set_core_run_state(&self.resource_grant, true);
-        } else {
+        } else if self.core_init {
+            // (without a program of ours on it the core may do Keccak: Tiffin)
             log::info!("Set core to halt {:?}", self.resource_grant);
             self.bio_ss.set_core_run_state(&self.resource_grant, false);
         }
