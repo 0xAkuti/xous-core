@@ -16,13 +16,19 @@ use crate::{PAGE_SIZE, XousPid, println};
 const RESERVED_OWNER: XousPid = 1;
 /// usb-bao1x, which runs the touch pads (`bao1x_hal::board::USB_SERVICE_PID`, checked there).
 const USB_PID: XousPid = 6;
+/// bao1x-hal-service (`bao1x_hal::board::LAST_SERVICE_PID`, checked there).
+const HAL_PID: XousPid = 7;
 
 /// `(name, start, length, owner)`. Lengths are rounded up to whole pages.
 const RESERVED: &[(&str, usize, usize, XousPid)] = &[
     // Crypto engine segment RAM and SFRs, except the TRNG page (0x4002e000), which the
-    // hal-service maps at runtime.
-    ("SCE segment RAM", 0x4002_0000, 0x8000, RESERVED_OWNER),
-    ("SCE global, DMA, hash, PKE, AES", 0x4002_8000, 0x6000, RESERVED_OWNER),
+    // hal-service maps at runtime. Its Keccak server (`servers/keccak.rs`) has the hash engine and
+    // the first page of segment RAM; the DMA stays out of everyone's reach.
+    ("SCE segment RAM (hash)", 0x4002_0000, PAGE_SIZE, HAL_PID),
+    ("SCE segment RAM", 0x4002_1000, 0x7000, RESERVED_OWNER),
+    ("SCE global, DMA", 0x4002_8000, 0x3000, RESERVED_OWNER),
+    ("SCE hash", 0x4002_b000, PAGE_SIZE, HAL_PID),
+    ("SCE PKE, AES", 0x4002_c000, 0x2000, RESERVED_OWNER),
     ("SCE ALU", utralib::HW_ALU_BASE, PAGE_SIZE, RESERVED_OWNER),
     ("PL230 DMA", utralib::HW_PL230_BASE, PAGE_SIZE, RESERVED_OWNER),
     ("MDMA", utralib::HW_MDMA_BASE, PAGE_SIZE, RESERVED_OWNER),

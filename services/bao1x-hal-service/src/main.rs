@@ -152,6 +152,8 @@ fn main() {
     // these two servers need to start so that update_perclk calls can succeed
     servers::i2c::start_i2c_service();
     servers::others::start_peri_service();
+    #[cfg(feature = "board-dabao")]
+    servers::keccak::start_keccak_service();
 
     std::thread::spawn(move || {
         let xns = xous_names::XousNames::new().unwrap();
