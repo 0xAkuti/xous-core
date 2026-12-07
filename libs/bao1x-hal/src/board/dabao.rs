@@ -147,6 +147,9 @@ pub const BOOKEND_END: &str = "_|TE|_";
 
 /// PID of bao1x-hal-service, the last service in the kernel image.
 pub const LAST_SERVICE_PID: u32 = 7;
+/// PID of usb-bao1x, which runs the touch pads: the loader gives it their BIO FIFO pages
+/// (`loader/src/reserve.rs` `USB_PID`); usb-bao1x checks it at startup.
+pub const USB_SERVICE_PID: u32 = 6;
 
 /// True for the kernel image's services.
 pub fn is_service_pid(pid: Option<u32>) -> bool { matches!(pid, Some(p) if p >= 2 && p <= LAST_SERVICE_PID) }

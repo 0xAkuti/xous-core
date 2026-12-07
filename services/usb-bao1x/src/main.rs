@@ -90,6 +90,13 @@ pub(crate) fn main_hw() -> ! {
     log_server::init_wait().unwrap();
     log::set_max_level(log::LevelFilter::Info);
     log::info!("my PID is {}", xous::process::id());
+    // the loader reserves the touch pads' BIO FIFO pages for this PID
+    #[cfg(feature = "board-dabao")]
+    assert_eq!(
+        xous::process::id() as u32,
+        bao1x_hal::board::USB_SERVICE_PID,
+        "image layout changed: update bao1x_hal::board::USB_SERVICE_PID and the loader's USB_PID"
+    );
 
     let xns = xous_names::XousNames::new().unwrap();
     let usbdev_sid = xns.register_name(api::SERVER_NAME_USB_DEVICE, None).expect("can't register server");

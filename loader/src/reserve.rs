@@ -14,6 +14,8 @@ use crate::{PAGE_SIZE, XousPid, println};
 
 /// Owner recorded for pages no process may map. The kernel never maps these pages itself.
 const RESERVED_OWNER: XousPid = 1;
+/// usb-bao1x, which runs the touch pads (`bao1x_hal::board::USB_SERVICE_PID`, checked there).
+const USB_PID: XousPid = 6;
 
 /// `(name, start, length, owner)`. Lengths are rounded up to whole pages.
 const RESERVED: &[(&str, usize, usize, XousPid)] = &[
@@ -28,6 +30,13 @@ const RESERVED: &[(&str, usize, usize, XousPid)] = &[
     ("mailbox (CSR)", utralib::HW_MAILBOX_BASE, PAGE_SIZE, RESERVED_OWNER),
     ("watchdog", utralib::HW_WDG_INTF_BASE, PAGE_SIZE, RESERVED_OWNER),
     ("COREUSER", utralib::HW_COREUSER_BASE, PAGE_SIZE, RESERVED_OWNER),
+    // BIO FIFO pages: a process maps these itself once the BIO service grants it a FIFO, so the
+    // service's bookkeeping alone doesn't keep apps out. FIFO2 and FIFO3 carry the touch pads'
+    // readings (usb-bao1x, which starts them on first use); FIFO1 is unused. FIFO0 is the dev
+    // console's BIO loader's, mapped as it starts.
+    ("BIO FIFO1", utralib::HW_BIO_FIFO1_BASE, PAGE_SIZE, RESERVED_OWNER),
+    ("BIO FIFO2 (refuse pad)", utralib::HW_BIO_FIFO2_BASE, PAGE_SIZE, USB_PID),
+    ("BIO FIFO3 (approve pad)", utralib::HW_BIO_FIFO3_BASE, PAGE_SIZE, USB_PID),
     // Pages of the USB controller window that usb-bao1x does not map.
     ("USB controller (unused head)", utralib::HW_UDC_MEM, 0x2000, RESERVED_OWNER),
     // Header page of the apps image, with the apps' Tiffin manifests: the keystore reads it to
