@@ -61,14 +61,16 @@ impl Captouch {
     /// As `new`, reporting on `fifo` (FIFO3 or FIFO2), so that two sensors can run at once, each
     /// on a core of its own (Tiffin: the Dabao's approve and refuse pads).
     pub fn new_on(pin: u5, io_mode: Option<IoConfigMode>, fifo: Fifo) -> Result<Self, BioError> {
-        let code = match fifo {
-            Fifo::Fifo3 => captouch_sense_code(),
-            Fifo::Fifo2 => captouch_sense_fifo2_code(),
+        // each on the core that resets its own FIFO when it starts; 0 and 1 do Keccak
+        let (code, core) = match fifo {
+            Fifo::Fifo3 => (captouch_sense_code(), BioCore::Core3),
+            Fifo::Fifo2 => (captouch_sense_fifo2_code(), BioCore::Core2),
             _ => return Err(BioError::InternalError),
         };
         // pins are reserved by claimer name: the second sensor has its own
         let claimer = if fifo == Fifo::Fifo2 { "Captouch FIFO2".to_string() } else { Self::resource_spec().claimer };
-        let spec = ResourceSpec { claimer, fifos: vec![fifo], ..Self::resource_spec() };
+        let cores = vec![CoreRequirement::Specific(core)];
+        let spec = ResourceSpec { claimer, cores, fifos: vec![fifo], ..Self::resource_spec() };
         let iox = bao1x_api::iox::IoxHal::new();
         let port_config = bao1x_api::bio::bio_bit_to_port_and_pin(pin);
         log::debug!("port config: {:?}", port_config);
