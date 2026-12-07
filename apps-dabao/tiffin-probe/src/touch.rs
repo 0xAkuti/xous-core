@@ -57,3 +57,27 @@ pub fn run(r: &mut Report) {
         }
     }
 }
+
+/// Asks the BIO service to stop the approve pad's sensor core (found by its claimer,
+/// "Captouch"), which this app doesn't hold. If the service does it, touches of PB1 stop
+/// counting until the Dabao restarts: run only to show whether the service checks who asks.
+pub fn stop(r: &mut Report) {
+    say!(r, "== touch-stop: stop the approve pad's sensor core (not this app's) ==");
+    let mut bio = Bio::new();
+    let cores = match bio.resource_availability() {
+        Ok(a) => a.cores,
+        Err(e) => {
+            say!(r, "  BIO resource list: {:?}", e);
+            return;
+        }
+    };
+    let Some(i) = cores.iter().position(|c| c.as_deref() == Some("Captouch")) else {
+        say!(r, "  the approve pad's sensor isn't running yet (nothing has waited for a touch)");
+        return;
+    };
+    let core = BioCore::from(i);
+    // the reply carries no result either way: whether touches still count is the test
+    let sent = bio.de_init_core(core);
+    say!(r, "  asked the BIO service to stop {:?} (claimed by Captouch): sent {:?}", core, sent);
+    say!(r, "  now touch PB1 during a touch wait: if it no longer counts, the service didn't check");
+}

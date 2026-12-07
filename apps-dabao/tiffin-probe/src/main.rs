@@ -44,6 +44,8 @@ pub const OP_SEAL: usize = 13;
 pub const SEAL_IN: usize = 600;
 /// What the touch pads use: their BIO FIFOs and a core (`touch.rs`).
 pub const OP_TOUCH: usize = 14;
+/// Stops the approve pad's sensor core through the BIO service (`touch.rs`; ends touch until restart).
+pub const OP_TOUCH_STOP: usize = 15;
 
 /// Buffer layout (little-endian u32 words unless noted):
 ///   [0]      in:  canary needle for the BIO search (0 = no search)
@@ -96,6 +98,7 @@ fn run(op: usize, needle: u32, sender: Option<xous::PID>, target_va: u32, foreig
         OP_AGE => age::run(r),
         OP_SEAL => seal::run(r, foreign),
         OP_TOUCH => touch::run(r),
+        OP_TOUCH_STOP => touch::stop(r),
         OP_ALL => {
             map::run(r);
             keys::run(r, false);
