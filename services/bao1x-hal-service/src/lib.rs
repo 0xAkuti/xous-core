@@ -85,6 +85,22 @@ impl Hal {
         Hal { conn }
     }
 
+    /// Like `set_preemption`, without waiting for the reply. For callers the HAL server itself
+    /// waits on: on Dabao it asks the keystore whether an app may use it.
+    pub fn set_preemption_nowait(&self, on: bool) {
+        xous::send_message(
+            self.conn,
+            xous::Message::new_scalar(
+                HalOpcode::SetPreemptionState.to_usize().unwrap(),
+                if on { 1 } else { 0 },
+                0,
+                0,
+                0,
+            ),
+        )
+        .ok();
+    }
+
     pub fn set_preemption(&self, on: bool) {
         xous::send_message(
             self.conn,

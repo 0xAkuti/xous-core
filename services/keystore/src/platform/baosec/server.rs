@@ -59,6 +59,11 @@ pub fn keystore(sid: SID) -> ! {
     let mut msg_opt = None;
 
     // allow preemption once the keystore has claimed locks on all its critical resources
+    // On Dabao the HAL server may be waiting on this keystore for an app's permissions
+    // (AppPermissions), so a blocking call here would deadlock.
+    #[cfg(feature = "board-dabao")]
+    hal.set_preemption_nowait(true);
+    #[cfg(not(feature = "board-dabao"))]
     hal.set_preemption(true);
     loop {
         xous::reply_and_receive_next(sid, &mut msg_opt).unwrap();
