@@ -17,6 +17,7 @@ mod phys;
 mod pl230;
 mod sce;
 mod seal;
+mod touch;
 mod usb;
 
 use core::fmt::Write;
@@ -41,6 +42,8 @@ pub const OP_AGE: usize = 12;
 /// Tries to unseal a blob passed at `SEAL_IN` (u32 length, then the bytes).
 pub const OP_SEAL: usize = 13;
 pub const SEAL_IN: usize = 600;
+/// What the touch pads use: their BIO FIFOs and a core (`touch.rs`).
+pub const OP_TOUCH: usize = 14;
 
 /// Buffer layout (little-endian u32 words unless noted):
 ///   [0]      in:  canary needle for the BIO search (0 = no search)
@@ -92,6 +95,7 @@ fn run(op: usize, needle: u32, sender: Option<xous::PID>, target_va: u32, foreig
         OP_SPAWN => lifecycle::spawn(r),
         OP_AGE => age::run(r),
         OP_SEAL => seal::run(r, foreign),
+        OP_TOUCH => touch::run(r),
         OP_ALL => {
             map::run(r);
             keys::run(r, false);
