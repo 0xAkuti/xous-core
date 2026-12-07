@@ -21,6 +21,8 @@ fn bio_service() {
     let clk_mgr = bao1x_hal_service::ClockManager::new();
     let mut bio_ss = bio_hw::BioSharedState::new(clk_mgr.get_fclk());
     #[cfg(feature = "board-dabao")]
+    super::keccak_bio::start(&mut bio_ss);
+    #[cfg(feature = "board-dabao")]
     let mut app_perms = bao1x_hal::board::AppPermissions::new();
     let mut msg_opt = None;
     loop {
@@ -43,6 +45,13 @@ fn bio_service() {
                     (s.arg1, s.arg2, s.arg3, s.arg4) = (0, 0, 0, 0);
                 }
                 continue;
+            }
+            // Two cores do Keccak, on secrets, with no one else's code next to them: a BIO program
+            // can read their FIFO. The touch sensors' may stay.
+            if matches!(opcode, BioOp::InitCore | BioOp::DeInitCore | BioOp::CoreState)
+                && pid != Some(bao1x_hal::board::USB_SERVICE_PID)
+            {
+                super::keccak_bio::stop(&mut bio_ss);
             }
         }
         match opcode {

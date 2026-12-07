@@ -38,8 +38,10 @@ const RESERVED: &[(&str, usize, usize, XousPid)] = &[
     ("COREUSER", utralib::HW_COREUSER_BASE, PAGE_SIZE, RESERVED_OWNER),
     // BIO FIFO pages: a process maps these itself once the BIO service grants it a FIFO, so the
     // service's bookkeeping alone doesn't keep apps out. FIFO2 and FIFO3 carry the touch pads'
-    // readings (usb-bao1x, which starts them on first use); FIFO1 is unused. FIFO0 is the dev
-    // console's BIO loader's, mapped as it starts.
+    // readings (usb-bao1x, which starts them on first use); FIFO1 carries the states of the
+    // hal-service's Keccak (`servers/keccak_bio.rs`), which uses the BIO's main page. FIFO0 is the dev
+    // console's BIO loader's, mapped as it starts: whoever has it can also disturb that Keccak's
+    // events.
     ("BIO FIFO1", utralib::HW_BIO_FIFO1_BASE, PAGE_SIZE, RESERVED_OWNER),
     ("BIO FIFO2 (refuse pad)", utralib::HW_BIO_FIFO2_BASE, PAGE_SIZE, USB_PID),
     ("BIO FIFO3 (approve pad)", utralib::HW_BIO_FIFO3_BASE, PAGE_SIZE, USB_PID),

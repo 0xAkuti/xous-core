@@ -7,6 +7,8 @@ pub mod bio;
 pub mod i2c;
 #[cfg(feature = "board-dabao")]
 pub mod keccak;
+#[cfg(feature = "board-dabao")]
+pub mod keccak_bio;
 pub mod others;
 pub mod rtc;
 pub mod susres;

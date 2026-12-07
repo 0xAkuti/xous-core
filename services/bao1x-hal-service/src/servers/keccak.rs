@@ -1,11 +1,12 @@
-//! Keccak-f[1600] for apps (Tiffin `docs/ethpq.md`): many states at a time, on the crypto engine
-//! and the CPU at once.
+//! Keccak-f[1600] for apps (Tiffin `docs/ethpq.md`): many states at a time, on the crypto engine,
+//! two BIO cores (`keccak_bio.rs`) and the CPU at once.
 //!
-//! The engine needs 68 us for one, the CPU 45, so a batch is worked on by both: about 28 us each.
+//! The engine needs 68 us for one, a BIO core 99, the CPU 45, so a batch is worked on by all of them.
 //! The engine is only ever started for Keccak-f on segments 0 of its message and hash RAM; its DMA
 //! and other functions stay reserved (`loader/src/reserve.rs`). What is asked for is the caller's
 //! own lent memory, so no permission is needed. States may be secret: what a batch leaves in the
-//! engine's RAM and here is cleared before the caller gets its answer.
+//! engine's RAM and here is cleared before the caller gets its answer; what it leaves on the BIO, before
+//! anyone else's code runs there.
 //!
 //! One operation, a mutable lend (tiffin-sdk `docs/app-abi.md`): opcode 0, `valid` states of 25
 //! little-endian lanes from the start of the memory. Each is permuted; its first `offset` lanes
@@ -15,7 +16,9 @@
 use utralib::utra::combohash::*;
 use utralib::{CSR, HW_SEG_LKEY_MEM};
 
-type State = [u64; 25];
+use super::keccak_bio::{self, Helpers};
+
+pub type State = [u64; 25];
 
 const SERVER_NAME: &str = "_Tiffin Keccak_";
 const OP_PERMUTE: usize = 0;
@@ -32,7 +35,7 @@ const ALL_FLAGS: u32 = 0x7f;
 /// Reads of the flag register before the engine is given up (it needs about 1000).
 const PATIENCE: usize = 1_000_000;
 /// Rounds the CPU does between looks at the engine.
-const STRIDE: usize = 6;
+const STRIDE: usize = 4;
 
 const RC: [u64; 24] = [
     0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000, 0x000000000000808b,
@@ -48,9 +51,11 @@ unsafe extern "C" {
     fn tiffin_keccak_rv32(state: *mut u64, buffer: *mut u64, first: *const u64, end: *const u64);
 }
 
-/// The lanes the assembly keeps complemented.
+/// The lanes the assembly (the BIO's, too) keeps complemented.
+pub const COMPLEMENTED: [usize; 6] = [1, 2, 8, 12, 17, 20];
+
 fn flip(a: &mut State) {
-    for i in [1, 2, 8, 12, 17, 20] {
+    for i in COMPLEMENTED {
         a[i] = !a[i];
     }
 }
@@ -66,6 +71,8 @@ fn rounds(a: &mut State, buffer: &mut State, round: usize) {
 struct Engine {
     csr: CSR<u32>,
     ram: *mut u32,
+    /// What is in its message RAM, which a permutation leaves as it was.
+    last: State,
 }
 
 impl Engine {
@@ -74,7 +81,9 @@ impl Engine {
             xous::map_memory(xous::MemoryAddress::new(addr), None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)
         };
         let (csr, ram) = (map(HW_COMBOHASH_BASE)?, map(HW_SEG_LKEY_MEM)?);
-        Ok(Engine { csr: CSR::new(csr.as_mut_ptr() as *mut u32), ram: ram.as_mut_ptr() as *mut u32 })
+        let mut e = Engine { csr: CSR::new(csr.as_mut_ptr() as *mut u32), ram: ram.as_mut_ptr() as *mut u32, last: [0; 25] };
+        e.clear();
+        Ok(e)
     }
 
     fn write(&mut self, at: usize, i: usize, w: u32) {
@@ -94,9 +103,12 @@ impl Engine {
 
     /// Starts on `s`. The engine takes a lane's high word first.
     fn start(&mut self, s: &State) {
-        for (i, l) in s.iter().enumerate() {
-            self.write(MSG, 2 * i, (l >> 32) as u32);
-            self.write(MSG, 2 * i + 1, *l as u32);
+        for (i, &l) in s.iter().enumerate() {
+            if self.last[i] != l {
+                self.last[i] = l;
+                self.write(MSG, 2 * i, (l >> 32) as u32);
+                self.write(MSG, 2 * i + 1, l as u32);
+            }
         }
         self.csr.wo(SFR_FR, ALL_FLAGS);
         self.csr.wo(SFR_AR, START);
@@ -118,6 +130,7 @@ impl Engine {
             self.write(MSG, i, 0);
             self.write(HOUT, i, 0);
         }
+        self.last = core::hint::black_box([0; 25]);
     }
 }
 
@@ -131,25 +144,45 @@ impl Keccak {
     fn new() -> Self {
         let engine = Engine::new().map_err(|e| log::error!("no hash engine: {:?}", e)).ok();
         let mut k = Keccak { engine, buffer: [0; 25] };
-        // the engine against the CPU
-        let test: [State; 4] = core::array::from_fn(|n| {
-            core::array::from_fn(|i| ((n * 25 + i) as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
-        });
-        let mut both = test;
-        k.permute(&mut both, 25);
-        let engine = k.engine.take();
-        let mut alone = test;
-        k.permute(&mut alone, 25);
-        if both == alone {
-            k.engine = engine;
-        } else {
+        if !k.right(None) {
             log::error!("the hash engine is wrong: the CPU works alone");
+            k.engine = None;
         }
         k
     }
 
+    /// Whether the engine, and these helpers, get what the CPU gets.
+    fn right(&mut self, helpers: Option<&mut Helpers>) -> bool {
+        // states have some lanes in common with the one before, as usual
+        let test: [State; 32] = core::array::from_fn(|n| {
+            core::array::from_fn(|i| ((n / (i % 7 + 1) * 25 + i) as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        });
+        let mut all = Box::new(test);
+        self.work(&mut all[..], 25, helpers);
+        let engine = self.engine.take();
+        let mut alone = Box::new(test);
+        self.work(&mut alone[..], 25, None);
+        self.engine = engine;
+        all == alone
+    }
+
     /// Keccak-f on every state: the first `lanes` lanes are right, the others undefined.
     fn permute(&mut self, states: &mut [State], lanes: usize) {
+        let mut helpers = keccak_bio::helpers();
+        if let Some(h) = helpers.as_mut().filter(|h| !h.tested) {
+            h.tested = true;
+            if !self.right(Some(&mut *h)) {
+                log::error!("the BIO cores' Keccak is wrong");
+                h.broken = true;
+            } else if !h.broken {
+                log::info!("Keccak: on two BIO cores, too");
+            }
+        }
+        self.work(states, lanes, helpers.as_mut().filter(|h| !h.broken));
+    }
+
+    /// `permute` with these helpers.
+    fn work(&mut self, states: &mut [State], lanes: usize, mut helpers: Option<&mut Helpers>) {
         if let Some(e) = &mut self.engine {
             e.set_up();
         }
@@ -157,6 +190,8 @@ impl Keccak {
         // the state the engine is on; the one the CPU is on, and its next round
         let mut hard: Option<usize> = None;
         let mut soft: Option<(usize, usize)> = None;
+        // states the CPU must do after all, still as they were
+        let mut again = [None; 3];
         let mut waited = 0;
         let mut broken = false;
         loop {
@@ -173,10 +208,24 @@ impl Keccak {
                     waited = 0;
                 }
             }
-            if soft.is_none() && next < states.len() {
-                flip(&mut states[next]);
-                soft = Some((next, 0));
-                next += 1;
+            if let Some(h) = helpers.as_mut() {
+                if h.step(states, lanes, &mut next).is_err() {
+                    log::error!("the BIO cores' Keccak stopped");
+                    for (a, i) in again.iter_mut().zip(h.states()) {
+                        *a = Some(i);
+                    }
+                    h.clear();
+                    h.broken = true;
+                    helpers = None;
+                }
+            }
+            if soft.is_none() {
+                let i = again.iter_mut().find_map(|a| a.take()).or((next < states.len()).then_some(next));
+                next += (i == Some(next)) as usize;
+                if let Some(i) = i {
+                    flip(&mut states[i]);
+                    soft = Some((i, 0));
+                }
             }
             match (soft, hard) {
                 (Some((i, round)), _) => {
@@ -188,18 +237,17 @@ impl Keccak {
                         soft = Some((i, round + STRIDE));
                     }
                 }
-                // everything else is done
+                // everything else is done, or on the BIO
                 (None, Some(i)) => {
                     waited += 1;
                     if waited > PATIENCE {
-                        // the state is still as it was: the CPU does it
-                        log::error!("the hash engine stopped: the CPU works alone");
+                        log::error!("the hash engine stopped");
                         broken = true;
                         hard = None;
-                        flip(&mut states[i]);
-                        soft = Some((i, 0));
+                        again[2] = Some(i);
                     }
                 }
+                (None, None) if helpers.as_ref().is_some_and(|h| h.states().next().is_some()) => {}
                 (None, None) => break,
             }
         }
