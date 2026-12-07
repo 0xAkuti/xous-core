@@ -76,6 +76,9 @@ pub mod perm {
     /// Raw keystore operations: app-key slots outside the Tiffin range, wrap/unwrap oracle,
     /// ephemeral key, flags, bootwait, counters.
     pub const KEYSTORE_ADMIN: u32 = 1 << 10;
+    /// The BIO cores (the BIO service) and the I/O pins (the hardware service): what the touch
+    /// pads and the PROG button run on, so only the firmware's own tools get it.
+    pub const IO: u32 = 1 << 11;
 
     /// (name, bit) for tools that read and print permissions.
     pub const NAMES: &[(&str, u32)] = &[
@@ -90,6 +93,7 @@ pub mod perm {
         ("host-console", HOST_CONSOLE),
         ("reset", RESET),
         ("keystore-admin", KEYSTORE_ADMIN),
+        ("io", IO),
     ];
 }
 
