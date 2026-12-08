@@ -338,9 +338,7 @@ pub(crate) fn main_hw() -> ! {
     });
     // the presence touch pads (touch.rs), started on first use: PB1 approves, PC1 refuses
     #[cfg(feature = "board-dabao")]
-    let mut touch_pad = touch::Touch::approve();
-    #[cfg(feature = "board-dabao")]
-    let mut refuse_pad = touch::Touch::refuse();
+    let (mut touch_pad, mut refuse_pad) = touch::pads();
     // FIDO/presence ticker (fido.rs): sends FidoTick every presence::TICK_MS while `ticking`
     #[cfg(feature = "board-dabao")]
     let ticking = Arc::new(AtomicBool::new(false));
