@@ -54,6 +54,9 @@ const RESET_WINDOW_MS: u64 = 15_000;
 const PRESS_SAMPLES: u8 = 2;
 /// Touch sensor samples that must read touched in a row.
 const TOUCH_SAMPLES: u8 = 2;
+/// A touch counts for a request that comes at most this long after it began, or after the last
+/// request stopped waiting (apps wait in short slices). A finger that was there before doesn't.
+const EARLY_MS: u64 = 1_000;
 /// How long a hold keeps PB1 touched.
 pub const HOLD_MS: u64 = 2_000;
 /// How long a window opened by a hold lasts.
@@ -105,8 +108,13 @@ pub struct Presence {
     press: Option<(u64, u32)>,
     grant_until: Option<u64>,
     touch_on: u8,
-    /// This touch already answered a waiter, or the sensor hasn't been seen untouched yet.
+    /// This touch already answered a waiter or came too early for one, or the sensor hasn't been
+    /// seen untouched yet.
     touch_used: bool,
+    /// When the sensor was last sampled.
+    touch_sampled: u64,
+    /// When someone was last waiting.
+    waited: u64,
     /// When the current touch began (for a hold).
     touch_since: Option<u64>,
     /// The current touch is for a wait that tells a tap from a hold (a window may cover it, or it
@@ -145,6 +153,8 @@ impl Presence {
             grant_until: None,
             touch_on: 0,
             touch_used: true,
+            touch_sampled: 0,
+            waited: 0,
             touch_since: None,
             tapping: false,
             refuse_until: None,
@@ -257,7 +267,15 @@ impl Presence {
             self.used = false;
         }
         let mut answer = None;
+        if self.waiter.is_some() {
+            self.waited = now;
+        }
         if let Some(t) = touched {
+            if now > self.touch_sampled + EARLY_MS {
+                // nobody looked for a while: a finger may have come since
+                self.touch_restarted();
+            }
+            self.touch_sampled = now;
             self.touch_on = if t { self.touch_on.saturating_add(1) } else { 0 };
             if !t {
                 if self.tapping {
@@ -286,6 +304,10 @@ impl Presence {
                         self.touch_used = true;
                         answer = self.approve(false, now);
                     }
+                } else if now > since.max(self.waited) + EARLY_MS {
+                    // not for a request that hasn't come yet
+                    self.touch_used = true;
+                    self.tapping = false;
                 }
             }
         }
@@ -584,6 +606,55 @@ mod tests {
         assert!(touch(&mut p, &mut t, true, 1).is_empty());
         assert!(touch(&mut p, &mut t, false, 5).is_empty());
         assert!(p.waiting());
+    }
+
+    #[test]
+    fn a_finger_that_was_there_before_the_request_approves_nothing() {
+        for (hold, window) in [(false, None), (false, Some([1; 32])), (true, None)] {
+            // it came while the sensor wasn't sampled: seen untouched for the last request, long ago
+            let (mut p, mut t) = (Presence::new(), 0);
+            p.wait(5, t, 200, hold, window);
+            assert_eq!(touch(&mut p, &mut t, false, 5), vec![Answer::Timeout]);
+            t += 10_000;
+            p.wait(5, t, 30_000, hold, window);
+            assert!(touch(&mut p, &mut t, true, 50).is_empty());
+            assert!(touch(&mut p, &mut t, false, 1).is_empty());
+            assert_eq!(p.waiting(), true);
+            // let go and touched again, it counts
+            touch(&mut p, &mut t, true, HOLD);
+            touch(&mut p, &mut t, false, 1);
+            assert!(!p.waiting());
+
+            // it came while the sensor was sampled (a window is open) but nothing waited
+            let (mut p, mut t) = (Presence::new(), 0);
+            touch(&mut p, &mut t, false, 2);
+            touch(&mut p, &mut t, true, 50);
+            p.wait(5, t, 30_000, hold, window);
+            assert!(touch(&mut p, &mut t, true, 50).is_empty());
+            assert!(touch(&mut p, &mut t, false, 1).is_empty());
+            assert!(p.waiting());
+
+            // it was for a request that ended
+            let (mut p, mut t) = (Presence::new(), 0);
+            touch(&mut p, &mut t, false, 2);
+            p.wait(5, t, 300, true, None);
+            assert_eq!(touch(&mut p, &mut t, true, 50), vec![Answer::Timeout]);
+            p.wait(5, t, 30_000, hold, window);
+            assert!(touch(&mut p, &mut t, true, 50).is_empty());
+            assert!(touch(&mut p, &mut t, false, 1).is_empty());
+            assert!(p.waiting());
+        }
+    }
+
+    #[test]
+    fn a_hold_goes_on_from_one_slice_of_a_wait_to_the_next() {
+        let (mut p, mut t) = (Presence::new(), 0);
+        touch(&mut p, &mut t, false, 2);
+        p.wait(5, t, 1_500, true, None);
+        assert_eq!(touch(&mut p, &mut t, true, 25), vec![Answer::Timeout]);
+        assert!(touch(&mut p, &mut t, true, 3).is_empty());
+        p.wait(5, t, 30_000, true, None);
+        assert_eq!(touch(&mut p, &mut t, true, HOLD - 28), vec![Answer::Pressed]);
     }
 
     #[test]
