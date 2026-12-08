@@ -155,12 +155,12 @@ def show(i):
 
 HEAD = """# Keccak-f[1600] for a BIO core. Written by keccak_bio.py: change that, not this.
 #
-# Two cores run this, 0 and 1, and share FIFO1. Over and over, core k
+# Three cores run this, 0 to 2, and share FIFO1. Over and over, core k
 #   - waits for event 8 + k, then puts the last job's result into the FIFO (at first there is none)
-#   - waits for event 10 + k, then takes a job from it: a word with how many words of the result are
+#   - waits for event 11 + k, then takes a job from it: a word with how many words of the result are
 #     wanted (bits 31:25) and which lanes of the state differ from its last job's (24:0), then
 #     two words for each of those
-# The host sets and clears the events (a core that set one could miss the other core's), so it decides
+# The host sets and clears the events (a core that set one could miss another's), so it decides
 # which core uses the FIFO. Six lanes of states and results are complemented (1 2 8 12 17 20).
 """
 
@@ -192,9 +192,9 @@ def text(first, rest):
     addi x7, x7, 4
     bne x7, x5, 1b
 2:
-    slli x6, x6, 2
+    slli x6, x6, 3
     mv x27, x6
-    mv x0, x30                  # wait for event 10 + k
+    mv x0, x30                  # wait for event 11 + k
     mv x5, x17
     srli x6, x5, 25
     sw x6, {COUNT}(x0)

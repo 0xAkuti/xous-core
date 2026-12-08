@@ -1,5 +1,5 @@
 //! Keccak-f[1600] for apps (Tiffin `docs/ethpq.md`): many states at a time, on the crypto engine,
-//! two BIO cores (`keccak_bio.rs`) and the CPU at once.
+//! three BIO cores (`keccak_bio.rs`) and the CPU at once.
 //!
 //! The engine needs 68 us for one, a BIO core 99, the CPU 45, so a batch is worked on by all of them.
 //! The engine is only ever started for Keccak-f on segments 0 of its message and hash RAM; its DMA
@@ -16,7 +16,7 @@
 use utralib::utra::combohash::*;
 use utralib::{CSR, HW_SEG_LKEY_MEM};
 
-use super::keccak_bio::{self, Helpers};
+use super::keccak_bio::{self, CORES, Helpers};
 
 pub type State = [u64; 25];
 
@@ -175,7 +175,7 @@ impl Keccak {
                 log::error!("the BIO cores' Keccak is wrong");
                 h.broken = true;
             } else if !h.broken {
-                log::info!("Keccak: on two BIO cores, too");
+                log::info!("Keccak: on three BIO cores, too");
             }
         }
         self.work(states, lanes, helpers.as_mut().filter(|h| !h.broken));
@@ -191,7 +191,7 @@ impl Keccak {
         let mut hard: Option<usize> = None;
         let mut soft: Option<(usize, usize)> = None;
         // states the CPU must do after all, still as they were
-        let mut again = [None; 3];
+        let mut again = [None; CORES.len() + 1];
         let mut waited = 0;
         let mut broken = false;
         loop {
@@ -244,7 +244,7 @@ impl Keccak {
                         log::error!("the hash engine stopped");
                         broken = true;
                         hard = None;
-                        again[2] = Some(i);
+                        again[CORES.len()] = Some(i);
                     }
                 }
                 (None, None) if helpers.as_ref().is_some_and(|h| h.states().next().is_some()) => {}

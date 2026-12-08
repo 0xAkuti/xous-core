@@ -46,7 +46,7 @@ fn bio_service() {
                 }
                 continue;
             }
-            // Two cores do Keccak, on secrets, with no one else's code next to them: a BIO program
+            // Three cores do Keccak, on secrets, with no one else's code next to them: a BIO program
             // can read their FIFO. The touch sensors' may stay.
             if matches!(opcode, BioOp::InitCore | BioOp::DeInitCore | BioOp::CoreState)
                 && pid != Some(bao1x_hal::board::USB_SERVICE_PID)

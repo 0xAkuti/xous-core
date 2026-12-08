@@ -1,11 +1,11 @@
-//! BIO cores 0 and 1 as helpers of the Keccak server (`keccak.rs`), with the code in `keccak_bio.S`
+//! BIO cores 0 to 2 as helpers of the Keccak server (`keccak.rs`), with the code in `keccak_bio.S`
 //! (99 us a permutation each). The BIO service loads and starts them; the Keccak server talks to them
-//! through FIFO1 and four event bits, on the BIO's main register page, which only this process has.
+//! through FIFO1 and six event bits, on the BIO's main register page, which only this process has.
 //! Those registers are slow, 90 ns for a write and 160 for a read, so a helper keeps the last
 //! state it got and is sent only the lanes that differ.
 //!
 //! The states may be secret, and any BIO core's code can read any FIFO. So the helpers are only there
-//! while nobody else's code runs on the BIO but the touch sensors': before someone else may
+//! while nobody else's code runs on the BIO but the touch pads', on core 3: before someone else may
 //! run any, they are stopped and cleared, for good ([`stop`]). Other processes can't map FIFO1's
 //! page (`loader/src/reserve.rs`). DMA isn't used.
 
@@ -27,18 +27,19 @@ bao1x_api::bio_code!(clear_code, KECCAK_BIO_CLEAR_START, KECCAK_BIO_CLEAR_END,
     "20: j 20b"
 );
 
-const CORES: [BioCore; 2] = [BioCore::Core0, BioCore::Core1];
+pub const CORES: [BioCore; 3] = [BioCore::Core0, BioCore::Core1, BioCore::Core2];
 const CONFIG: CoreConfig = CoreConfig { clock_mode: ClockMode::FixedDivider(0, 0) };
 const START: [CoreRunSetting; 4] =
-    [CoreRunSetting::Start, CoreRunSetting::Start, CoreRunSetting::Unchanged, CoreRunSetting::Unchanged];
+    [CoreRunSetting::Start, CoreRunSetting::Start, CoreRunSetting::Start, CoreRunSetting::Unchanged];
 /// Helper k's events: it may put its result into the FIFO; it may take its next job from there.
 const GIVE: u32 = 1 << 8;
-const TAKE: u32 = 1 << 10;
+const TAKE: u32 = GIVE << CORES.len();
+const ALL: u32 = (1 << CORES.len()) - 1;
 const FIFO_DEPTH: usize = 8;
 /// Looks at the FIFO before the helpers are given up (about 10 are normal).
 const PATIENCE: usize = 1_000_000;
 /// A helper gets a state only if this many are left: the CPU and the engine do fewer sooner.
-const WORTH: usize = 4;
+const WORTH: usize = 3;
 
 /// A BIO core doesn't answer.
 pub struct Stuck;
@@ -49,10 +50,10 @@ pub struct Helpers {
     /// They don't work (any more).
     pub broken: bool,
     /// Which state of the batch at hand each helper is on.
-    jobs: [Option<usize>; 2],
+    jobs: [Option<usize>; CORES.len()],
     /// The last state each got.
-    last: [Option<State>; 2],
-    /// The helper to see to next; if both have a job, the one that got it first.
+    last: [Option<State>; CORES.len()],
+    /// The helper to see to next: the one that got its job first.
     turn: usize,
     /// It was asked for its result.
     asked: bool,
@@ -81,8 +82,8 @@ pub fn start(bio: &mut BioSharedState) {
         csr: CSR::new(unsafe { bio.bio.base() } as *mut u32),
         tested: false,
         broken: false,
-        jobs: [None; 2],
-        last: [None; 2],
+        jobs: [None; CORES.len()],
+        last: [None; CORES.len()],
         turn: 0,
         asked: false,
         looks: 0,
@@ -110,7 +111,7 @@ pub fn stop(bio: &mut BioSharedState) {
 impl Helpers {
     /// Empties the FIFO.
     pub fn clear(&mut self) {
-        self.csr.wo(SFR_EVENT_CLR, (GIVE | TAKE) * 0b11);
+        self.csr.wo(SFR_EVENT_CLR, (GIVE | TAKE) * ALL);
         self.csr.wo(SFR_FIFO_CLR, 1 << 1);
     }
 
@@ -146,7 +147,7 @@ impl Helpers {
                 self.jobs[self.turn] = Some(*next);
                 *next += 1;
             }
-            self.turn ^= 1;
+            self.turn = (self.turn + 1) % CORES.len();
         }
         Ok(())
     }
@@ -199,7 +200,7 @@ impl Helpers {
             self.csr.wo(SFR_TXF1, (l >> 32) as u32);
             room -= 2;
         }
-        // before the other may use the FIFO
+        // before another may use the FIFO
         self.until(|l| l == 0)
     }
 }
