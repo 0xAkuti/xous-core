@@ -34,6 +34,9 @@ const CALIBRATION: usize = 5;
 /// A touch must read this far above the baseline: a quarter of it, at least `MIN_THRESHOLD`.
 /// Measured on a Dabao's bare PB1 pin: baseline 49, untouched 51, touched 63-381.
 const MIN_THRESHOLD: u32 = 8;
+/// The baseline before the first calibration. One that would be a touch, compared with the one
+/// before, isn't taken: a finger was on the pad.
+const FIRST_BASELINE: u32 = 160;
 
 const CORE: BioCore = BioCore::Core3;
 /// Measurements of one reading, as many as fit into the FIFO; its value is their median.
@@ -198,7 +201,7 @@ pub struct Touch {
 /// The approve pad (PB1) and the refuse pad (PC1).
 pub fn pads() -> (Touch, Touch) {
     let sensors = Rc::new(RefCell::new(None));
-    let touch = |pad| Touch { pad, sensors: sensors.clone(), baseline: 0, last: 0, failed_at: None, n: 0 };
+    let touch = |pad| Touch { pad, sensors: sensors.clone(), baseline: FIRST_BASELINE, last: 0, failed_at: None, n: 0 };
     (touch(&APPROVE), touch(&REFUSE))
 }
 
@@ -223,6 +226,11 @@ impl Touch {
             return Sample { touched: None, restarted };
         }
         match self.read() {
+            // so the baseline is too high: there was a finger, or no calibration yet
+            Some(r) if is_touch(self.baseline, r) => {
+                self.last = 0;
+                Sample { touched: None, restarted: true }
+            }
             Some(r) => Sample { touched: Some(is_touch(r, self.baseline)), restarted },
             None => self.failed(now),
         }
@@ -245,8 +253,15 @@ impl Touch {
             *r = reading;
         }
         readings.sort_unstable();
-        self.baseline = readings[CALIBRATION / 2];
-        log::info!("presence: {} sensor calibrated (baseline {})", self.pad.name, self.baseline);
+        let reading = readings[CALIBRATION / 2];
+        if is_touch(reading, self.baseline) {
+            // a resting finger would approve by pressing harder: to the old baseline it's a touch, which counts
+            // only once it was let go
+            log::info!("presence: {} sensor not calibrated ({}, touched)", self.pad.name, reading);
+        } else {
+            self.baseline = reading;
+            log::info!("presence: {} sensor calibrated (baseline {})", self.pad.name, reading);
+        }
         true
     }
 
