@@ -6,7 +6,7 @@ A BIO core is a PicoRV32 at 700 MHz with 15 registers and 4 KiB of memory for co
 4 clocks for an instruction, 7 for a load or store, half a clock less for most 16-bit ones.
 
 Memory: two states of 200 bytes, at 16 and 2064, each followed by theta's D words (40 bytes); the
-round constants at 256; the last job at 456; code around them. A round reads one state and writes the other. Round i has
+round constants at 256; the last job at 456, and after it what later steps of a chain need; code around them. A round reads one state and writes the other. Round i has
 x2 = 16 + 2048 * k with k = 24 - i: the memory repeats every 4 KiB, so x2 is the state to read,
 x2 - 2048 the one to write, and x2 / 256 = 8 * k finds the constant. Round k = 1 writes to 16.
 Six lanes are kept complemented (the XKCP's "lane complementing"), so chi needs one NOT a plane.
@@ -40,9 +40,14 @@ CHI = [
 # plane 0 ends with lane 0, whose round constant goes into a register free by then
 ORDER = [[1, 2, 3, 4, 0], [0, 1, 2, 3, 4], [0, 1, 2, 3, 4], [0, 1, 2, 3, 4], [4, 0, 1, 2, 3]]
 
-STATE, D, RC_AT, JOB = 16, 200, 256, 456
-# where the core keeps how many words to give back, and its event
-COUNT, EVENT = 4, 8
+STATE, D, RC_AT, JOB, STEPS = 16, 200, 256, 456, 656
+# a later step of a chain: its lanes 4 to 10
+STEP = 56
+# where the core keeps how many words to give back, its event, and how many steps chains have after the first
+COUNT, EVENT, MORE = 4, 8, 12
+# and, while on a job, where the next step is and how many are left
+NEXT, LEFT = STEPS + 3 * STEP, STEPS + 3 * STEP + 4
+CODE = LEFT + 4
 # x2: see above. D[0] stays in registers, the other D words are in memory.
 T, U = "x8", "x9"
 D0 = ("x1", "x3")
@@ -158,8 +163,13 @@ HEAD = """# Keccak-f[1600] for a BIO core. Written by keccak_bio.py: change that
 # Three cores run this, 0 to 2, and share FIFO1. Over and over, core k
 #   - waits for event 8 + k, then puts the last job's result into the FIFO (at first there is none)
 #   - waits for event 11 + k, then takes a job from it: a word with how many words of the result are
-#     wanted (bits 31:25) and which lanes of the state differ from its last job's (24:0), then
+#     wanted (bits 30:25) and which lanes of the state differ from its last job's (24:0), then
 #     two words for each of those
+#   - if that first word's bit 31 is set, takes a word with how many hashes each job is after the first
+#     (30:29) and which lanes of those steps differ from what it has (20:0), then two words for each of those
+# A job is a chain of up to four hashes. A step after the first has seven lanes, for lanes 4 to 10 of its
+# state: 4 and 5 are XORed with the job's, 6 and 7 with the result so far (lanes 0 and 1, the second of
+# them complemented). Its other lanes are the job's.
 # The host sets and clears the events (a core that set one could miss another's), so it decides
 # which core uses the FIFO. Six lanes of states and results are complemented (1 2 8 12 17 20).
 """
@@ -170,48 +180,23 @@ def text(first, rest):
            f"    .org keccak_bio + {RC_AT + 8}"]
     for c in reversed(RC):  # k = 1 is the last round
         out.append(f"    .word 0x{c & 0xFFFFFFFF:08x}, 0x{c >> 32:08x}")
-    out.append(f"    .org keccak_bio + {JOB + 200}")
+    out.append(f"    .org keccak_bio + {CODE}")
     out += f"""
-.Linit:
-    sw x0, {COUNT}(x0)
-    srli x5, x31, 30            # the core's number
-    li x6, 256
-    sll x6, x6, x5
-    sw x6, {EVENT}(x0)
-.Lnext:
-    lw x5, {COUNT}(x0)
-    lw x6, {EVENT}(x0)
+.Lstep:
+    addi x8, x8, -1
+    sw x8, {LEFT}(x0)
+    lw x3, {NEXT}(x0)
+    addi x4, x3, {STEP}
+    sw x4, {NEXT}(x0)
     li x7, {STATE}
-    slli x5, x5, 2
-    add x5, x5, x7
-    mv x27, x6
-    mv x0, x30                  # wait for event 8 + k
-    beq x5, x7, 2f
-1:
-    lw x17, 0(x7)
-    addi x7, x7, 4
-    bne x7, x5, 1b
-2:
-    slli x6, x6, 3
-    mv x27, x6
-    mv x0, x30                  # wait for event 11 + k
-    mv x5, x17
-    srli x6, x5, 25
-    sw x6, {COUNT}(x0)
-    slli x5, x5, 7
-    srli x5, x5, 7
-    li x7, {JOB}
-3:
-    beq x5, x0, .Lcopy
-    andi x6, x5, 1
-    beq x6, x0, 4f
-    sw x17, 0(x7)
-    sw x17, 4(x7)
-4:
-    addi x7, x7, 8
-    srli x5, x5, 1
-    beq x0, x0, 3b
+    lw x4, 0(x7)
+    lw x5, 4(x7)
+    lw x6, 8(x7)
+    lw x7, 12(x7)
+    beq x0, x0, .Lcopy
 .Llast:
+    lw x8, {LEFT}(x0)
+    bne x8, x0, .Lstep
     # plane 0 is all that's needed for up to ten words
     lw x8, {COUNT}(x0)
     li x9, 11
@@ -247,7 +232,78 @@ def text(first, rest):
 """.strip("\n").split("\n")
     for i in range(25):
         out += [f"    lw x10, {4 * i}(x8)", f"    lw x11, {4 * i}(x9)", f"    sw x10, {4 * i}(x2)", f"    sw x11, {100 + 4 * i}(x2)"]
-    out += ["    .option norvc", "    beq x0, x0, .Lround", "    .option pop"]
+    out += ["    .option norvc", "    beq x3, x0, .Lround", "    mv x9, x3", "    .option rvc"]
+    for i in range(14):
+        lane, at = 4 + i // 2, 32 + 4 * i
+        out.append(f"    lw x10, {4 * i}(x9)")
+        if lane in (6, 7):
+            out += [f"    xor x10, x10, x{i}", f"    sw x10, {at}(x2)"]
+        elif lane in (4, 5):
+            out += [f"    lw x11, {at}(x2)", "    xor x10, x10, x11", f"    sw x10, {at}(x2)"]
+        else:
+            out.append(f"    sw x10, {at}(x2)")
+    out += ["    .option norvc", "    beq x0, x0, .Lround"]
+    out += f"""
+.Linit:
+    sw x0, {COUNT}(x0)
+    sw x0, {MORE}(x0)
+    srli x5, x31, 30            # the core's number
+    li x6, 256
+    sll x6, x6, x5
+    sw x6, {EVENT}(x0)
+.Lnext:
+    lw x5, {COUNT}(x0)
+    lw x6, {EVENT}(x0)
+    li x7, {STATE}
+    slli x5, x5, 2
+    add x5, x5, x7
+    mv x27, x6
+    mv x0, x30                  # wait for event 8 + k
+    beq x5, x7, 2f
+1:
+    lw x17, 0(x7)
+    addi x7, x7, 4
+    bne x7, x5, 1b
+2:
+    slli x6, x6, 3
+    mv x27, x6
+    mv x0, x30                  # wait for event 11 + k
+    mv x5, x17
+    mv x4, x5                   # negative: another word comes
+    slli x6, x5, 1
+    srli x6, x6, 26
+    sw x6, {COUNT}(x0)
+    slli x5, x5, 7
+    srli x5, x5, 7
+    li x7, {JOB}
+3:
+    beq x5, x0, 5f
+    andi x6, x5, 1
+    beq x6, x0, 4f
+    sw x17, 0(x7)
+    sw x17, 4(x7)
+4:
+    addi x7, x7, 8
+    srli x5, x5, 1
+    beq x0, x0, 3b
+5:
+    bge x4, x0, 6f
+    mv x5, x17
+    srli x4, x5, 29
+    sw x4, {MORE}(x0)
+    slli x5, x5, 11
+    srli x5, x5, 11
+    li x7, {STEPS}
+    beq x0, x0, 3b
+6:
+    lw x8, {MORE}(x0)
+    li x3, {STEPS}
+    sw x8, {LEFT}(x0)
+    sw x3, {NEXT}(x0)
+    li x3, 0                    # the first step
+    beq x0, x0, .Lcopy
+""".strip("\n").split("\n")
+    out.append("    .option pop")
     return "\n".join(out) + "\n"
 
 

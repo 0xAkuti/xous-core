@@ -3,8 +3,13 @@
 # Three cores run this, 0 to 2, and share FIFO1. Over and over, core k
 #   - waits for event 8 + k, then puts the last job's result into the FIFO (at first there is none)
 #   - waits for event 11 + k, then takes a job from it: a word with how many words of the result are
-#     wanted (bits 31:25) and which lanes of the state differ from its last job's (24:0), then
+#     wanted (bits 30:25) and which lanes of the state differ from its last job's (24:0), then
 #     two words for each of those
+#   - if that first word's bit 31 is set, takes a word with how many hashes each job is after the first
+#     (30:29) and which lanes of those steps differ from what it has (20:0), then two words for each of those
+# A job is a chain of up to four hashes. A step after the first has seven lanes, for lanes 4 to 10 of its
+# state: 4 and 5 are XORed with the job's, 6 and 7 with the result so far (lanes 0 and 1, the second of
+# them complemented). Its other lanes are the job's.
 # The host sets and clears the events (a core that set one could miss another's), so it decides
 # which core uses the FIFO. Six lanes of states and results are complemented (1 2 8 12 17 20).
     .option push
@@ -37,47 +42,22 @@ keccak_bio:
     .word 0x0000808a, 0x80000000
     .word 0x00008082, 0x00000000
     .word 0x00000001, 0x00000000
-    .org keccak_bio + 656
-.Linit:
-    sw x0, 4(x0)
-    srli x5, x31, 30            # the core's number
-    li x6, 256
-    sll x6, x6, x5
-    sw x6, 8(x0)
-.Lnext:
-    lw x5, 4(x0)
-    lw x6, 8(x0)
+    .org keccak_bio + 832
+.Lstep:
+    addi x8, x8, -1
+    sw x8, 828(x0)
+    lw x3, 824(x0)
+    addi x4, x3, 56
+    sw x4, 824(x0)
     li x7, 16
-    slli x5, x5, 2
-    add x5, x5, x7
-    mv x27, x6
-    mv x0, x30                  # wait for event 8 + k
-    beq x5, x7, 2f
-1:
-    lw x17, 0(x7)
-    addi x7, x7, 4
-    bne x7, x5, 1b
-2:
-    slli x6, x6, 3
-    mv x27, x6
-    mv x0, x30                  # wait for event 11 + k
-    mv x5, x17
-    srli x6, x5, 25
-    sw x6, 4(x0)
-    slli x5, x5, 7
-    srli x5, x5, 7
-    li x7, 456
-3:
-    beq x5, x0, .Lcopy
-    andi x6, x5, 1
-    beq x6, x0, 4f
-    sw x17, 0(x7)
-    sw x17, 4(x7)
-4:
-    addi x7, x7, 8
-    srli x5, x5, 1
-    beq x0, x0, 3b
+    lw x4, 0(x7)
+    lw x5, 4(x7)
+    lw x6, 8(x7)
+    lw x7, 12(x7)
+    beq x0, x0, .Lcopy
 .Llast:
+    lw x8, 828(x0)
+    bne x8, x0, .Lstep
     # plane 0 is all that's needed for up to ten words
     lw x8, 4(x0)
     li x9, 11
@@ -796,5 +776,107 @@ keccak_bio:
     sw x10, 96(x2)
     sw x11, 196(x2)
     .option norvc
+    beq x3, x0, .Lround
+    mv x9, x3
+    .option rvc
+    lw x10, 0(x9)
+    lw x11, 32(x2)
+    xor x10, x10, x11
+    sw x10, 32(x2)
+    lw x10, 4(x9)
+    lw x11, 36(x2)
+    xor x10, x10, x11
+    sw x10, 36(x2)
+    lw x10, 8(x9)
+    lw x11, 40(x2)
+    xor x10, x10, x11
+    sw x10, 40(x2)
+    lw x10, 12(x9)
+    lw x11, 44(x2)
+    xor x10, x10, x11
+    sw x10, 44(x2)
+    lw x10, 16(x9)
+    xor x10, x10, x4
+    sw x10, 48(x2)
+    lw x10, 20(x9)
+    xor x10, x10, x5
+    sw x10, 52(x2)
+    lw x10, 24(x9)
+    xor x10, x10, x6
+    sw x10, 56(x2)
+    lw x10, 28(x9)
+    xor x10, x10, x7
+    sw x10, 60(x2)
+    lw x10, 32(x9)
+    sw x10, 64(x2)
+    lw x10, 36(x9)
+    sw x10, 68(x2)
+    lw x10, 40(x9)
+    sw x10, 72(x2)
+    lw x10, 44(x9)
+    sw x10, 76(x2)
+    lw x10, 48(x9)
+    sw x10, 80(x2)
+    lw x10, 52(x9)
+    sw x10, 84(x2)
+    .option norvc
     beq x0, x0, .Lround
+.Linit:
+    sw x0, 4(x0)
+    sw x0, 12(x0)
+    srli x5, x31, 30            # the core's number
+    li x6, 256
+    sll x6, x6, x5
+    sw x6, 8(x0)
+.Lnext:
+    lw x5, 4(x0)
+    lw x6, 8(x0)
+    li x7, 16
+    slli x5, x5, 2
+    add x5, x5, x7
+    mv x27, x6
+    mv x0, x30                  # wait for event 8 + k
+    beq x5, x7, 2f
+1:
+    lw x17, 0(x7)
+    addi x7, x7, 4
+    bne x7, x5, 1b
+2:
+    slli x6, x6, 3
+    mv x27, x6
+    mv x0, x30                  # wait for event 11 + k
+    mv x5, x17
+    mv x4, x5                   # negative: another word comes
+    slli x6, x5, 1
+    srli x6, x6, 26
+    sw x6, 4(x0)
+    slli x5, x5, 7
+    srli x5, x5, 7
+    li x7, 456
+3:
+    beq x5, x0, 5f
+    andi x6, x5, 1
+    beq x6, x0, 4f
+    sw x17, 0(x7)
+    sw x17, 4(x7)
+4:
+    addi x7, x7, 8
+    srli x5, x5, 1
+    beq x0, x0, 3b
+5:
+    bge x4, x0, 6f
+    mv x5, x17
+    srli x4, x5, 29
+    sw x4, 12(x0)
+    slli x5, x5, 11
+    srli x5, x5, 11
+    li x7, 656
+    beq x0, x0, 3b
+6:
+    lw x8, 12(x0)
+    li x3, 656
+    sw x8, 828(x0)
+    sw x3, 824(x0)
+    li x3, 0                    # the first step
+    beq x0, x0, .Lcopy
     .option pop

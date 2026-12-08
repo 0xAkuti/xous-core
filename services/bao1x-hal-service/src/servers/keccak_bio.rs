@@ -1,8 +1,9 @@
 //! BIO cores 0 to 2 as helpers of the Keccak server (`keccak.rs`), with the code in `keccak_bio.S`
-//! (99 us a permutation each). The BIO service loads and starts them; the Keccak server talks to them
-//! through FIFO1 and six event bits, on the BIO's main register page, which only this process has.
+//! (99 us a hash each). A helper does a whole chain of hashes by itself. The BIO service loads and starts
+//! them; the Keccak server talks to them through FIFO1 and six event bits, on the BIO's main register page,
+//! which only this process has.
 //! Those registers are slow, 90 ns for a write and 160 for a read, so a helper keeps the last
-//! state it got and is sent only the lanes that differ.
+//! state it got, and what later hashes of a chain need, and is sent only the lanes that differ.
 //!
 //! The states may be secret, and any BIO core's code can read any FIFO. So the helpers are only there
 //! while nobody else's code runs on the BIO but the touch pads', on core 3: before someone else may
@@ -16,7 +17,7 @@ use bao1x_hal::bio_hw::BioSharedState;
 use utralib::CSR;
 use utralib::utra::bio_bdma::*;
 
-use super::keccak::{COMPLEMENTED, State};
+use super::keccak::{Batch, COMPLEMENTED, STEP_LANES, STEPS, State};
 
 bao1x_api::bio_code!(keccak_bio_code, KECCAK_BIO_START, KECCAK_BIO_END, include_str!("keccak_bio.S"));
 
@@ -38,26 +39,61 @@ const ALL: u32 = (1 << CORES.len()) - 1;
 const FIFO_DEPTH: usize = 8;
 /// Looks at the FIFO before the helpers are given up (about 10 are normal).
 const PATIENCE: usize = 1_000_000;
-/// A helper gets a state only if this many are left: the CPU and the engine do fewer sooner.
+/// A helper gets a job only if this many are left: the CPU and the engine do fewer sooner.
 const WORTH: usize = 3;
+/// How often a helper needn't be looked at after getting a job, for each of its hashes (about 14 of
+/// the CPU's strides).
+const STRIDES: usize = 12;
+/// Lanes of a chain's later hashes.
+const LATER: usize = (STEPS - 1) * STEP_LANES;
+/// Words of the longest job.
+const WORDS: usize = 2 + 2 * (25 + LATER);
+
+/// The complemented lanes, as bits.
+const COMPLEMENT: u32 = {
+    let (mut bits, mut i) = (0, 0);
+    while i < COMPLEMENTED.len() {
+        bits |= 1 << COMPLEMENTED[i];
+        i += 1;
+    }
+    bits
+};
 
 /// A BIO core doesn't answer.
 pub struct Stuck;
+
+/// What is known of one helper.
+struct Helper {
+    /// The job of the batch at hand it is on.
+    job: Option<usize>,
+    /// It was given a job before: then it has `last` and is at the end of that.
+    started: bool,
+    /// It has had a job of the batch at hand.
+    current: bool,
+    last: State,
+    /// The lanes of a chain's later hashes as it has them, where `known`; and how many of these hashes.
+    later: [u64; LATER],
+    known: u32,
+    more: usize,
+    /// Not done before that (`Helpers::now`).
+    due: usize,
+}
 
 pub struct Helpers {
     csr: CSR<u32>,
     pub tested: bool,
     /// They don't work (any more).
     pub broken: bool,
-    /// Which state of the batch at hand each helper is on.
-    jobs: [Option<usize>; CORES.len()],
-    /// The last state each got.
-    last: [Option<State>; CORES.len()],
+    each: [Helper; CORES.len()],
     /// The helper to see to next: the one that got its job first.
     turn: usize,
     /// It was asked for its result.
     asked: bool,
     looks: usize,
+    /// Calls of `step`.
+    now: usize,
+    /// The last job's words.
+    words: [u32; WORDS],
 }
 
 // safety: the registers stay mapped for good
@@ -82,11 +118,23 @@ pub fn start(bio: &mut BioSharedState) {
         csr: CSR::new(unsafe { bio.bio.base() } as *mut u32),
         tested: false,
         broken: false,
-        jobs: [None; CORES.len()],
-        last: [None; CORES.len()],
+        each: [const {
+            Helper {
+                job: None,
+                started: false,
+                current: false,
+                last: [0; 25],
+                later: [0; LATER],
+                known: 0,
+                more: 0,
+                due: 0,
+            }
+        }; CORES.len()],
         turn: 0,
         asked: false,
         looks: 0,
+        now: 0,
+        words: [0; WORDS],
     });
 }
 
@@ -115,8 +163,18 @@ impl Helpers {
         self.csr.wo(SFR_FIFO_CLR, 1 << 1);
     }
 
-    /// The states of the batch that are on a helper.
-    pub fn states(&self) -> impl Iterator<Item = usize> { self.jobs.into_iter().flatten() }
+    /// The jobs of the batch that are on a helper.
+    pub fn jobs(&self) -> impl Iterator<Item = usize> + '_ { self.each.iter().filter_map(|h| h.job) }
+
+    /// A new batch.
+    pub fn begin(&mut self) {
+        for h in &mut self.each {
+            h.current = false;
+        }
+    }
+
+    /// The end of a batch.
+    pub fn end(&mut self) { self.words = core::hint::black_box([0; WORDS]) }
 
     fn level(&self) -> usize { self.csr.rf(SFR_FLEVEL_PCLK_REGFIFO_LEVEL1) as usize }
 
@@ -124,11 +182,17 @@ impl Helpers {
         if (0..PATIENCE).any(|_| ok(self.level())) { Ok(()) } else { Err(Stuck) }
     }
 
-    /// Takes results, if there are, and gives their helpers the states `next` and on. Called
+    /// Takes results, if there are, and gives their helpers the jobs `next` and on. Called
     /// every now and then while working on a batch, and until no helper has one.
-    pub fn step(&mut self, states: &mut [State], lanes: usize, next: &mut usize) -> Result<(), Stuck> {
+    pub fn step(&mut self, b: &mut Batch, next: &mut usize) -> Result<(), Stuck> {
+        self.now = self.now.wrapping_add(1);
         for _ in CORES {
-            if let Some(i) = self.jobs[self.turn] {
+            let h = &self.each[self.turn];
+            if let Some(i) = h.job {
+                // (either may have wrapped around)
+                if (self.now.wrapping_sub(h.due) as isize) < 0 {
+                    return Ok(());
+                }
                 if !self.asked {
                     self.csr.wo(SFR_EVENT_SET, GIVE << self.turn);
                     self.asked = true;
@@ -138,13 +202,15 @@ impl Helpers {
                     self.looks += 1;
                     return if self.looks < PATIENCE { Ok(()) } else { Err(Stuck) };
                 }
-                self.take(&mut states[i][..lanes])?;
+                self.take(b.result(i))?;
                 self.asked = false;
-                self.jobs[self.turn] = None;
+                self.each[self.turn].job = None;
             }
-            if *next + WORTH <= states.len() {
-                self.give(&states[*next], lanes)?;
-                self.jobs[self.turn] = Some(*next);
+            if *next + WORTH <= b.len() {
+                self.give(b, *next)?;
+                let h = &mut self.each[self.turn];
+                h.job = Some(*next);
+                h.due = self.now.wrapping_add(STRIDES * b.steps());
                 *next += 1;
             }
             self.turn = (self.turn + 1) % CORES.len();
@@ -155,52 +221,106 @@ impl Helpers {
     /// The result of the helper whose turn it is; `out` is as it was if it doesn't come.
     fn take(&mut self, out: &mut [u64]) -> Result<(), Stuck> {
         let mut words = [0u32; 50];
-        for some in words[..2 * out.len()].chunks_mut(FIFO_DEPTH) {
+        let words = &mut words[..2 * out.len()];
+        for some in words.chunks_mut(FIFO_DEPTH) {
             self.until(|l| l >= some.len())?;
             some.fill_with(|| self.csr.r(SFR_RXF1));
         }
-        for (n, l) in out.iter_mut().enumerate() {
-            *l = words[2 * n] as u64 | (words[2 * n + 1] as u64) << 32;
-            if COMPLEMENTED.contains(&n) {
-                *l = !*l;
-            }
+        for (n, (l, w)) in out.iter_mut().zip(words.chunks_exact(2)).enumerate() {
+            let c = complement(n);
+            *l = (w[0] ^ c) as u64 | ((w[1] ^ c) as u64) << 32;
         }
         Ok(())
     }
 
-    /// A state for the helper whose turn it is, and how many lanes of the result are wanted.
-    fn give(&mut self, s: &State, lanes: usize) -> Result<(), Stuck> {
-        let mut differ = 1; // one at least, for the end below
-        let last = &mut self.last[self.turn];
-        for n in 0..25 {
-            if last.as_ref().is_none_or(|l| l[n] != s[n]) {
-                differ |= 1 << n;
+    /// Job `i` for the helper whose turn it is (`keccak_bio.S` says how).
+    fn give(&mut self, b: &Batch, i: usize) -> Result<(), Stuck> {
+        let h = &mut self.each[self.turn];
+        let words = &mut self.words;
+        let mut n = 1;
+        let mut add = |word| {
+            words[n] = word;
+            n += 1;
+        };
+        let mut differ = 0;
+        for l in if h.current { b.own() } else { 0..25 } {
+            let lane = b.lane(i, 0, [0; 2], l);
+            if h.last[l] != lane || !h.started {
+                h.last[l] = lane;
+                differ |= 1 << l;
+                let c = complement(l);
+                add(lane as u32 ^ c);
+                add((lane >> 32) as u32 ^ c);
             }
         }
+        let mut other = 0;
+        if !h.current {
+            let more = b.steps() - 1;
+            let mut later = [(0, 0); LATER];
+            let mut count = 0;
+            for step in 1..=more {
+                let Some(lanes) = b.later(step) else { break };
+                for (j, &lane) in lanes.iter().enumerate() {
+                    // It XORs 4 and 5 with the job's, 6 and 7 with the result, whose lane 1 is complemented.
+                    // It keeps these, so there should be no secret in them: 8 to 10, where the first hash
+                    // may have one, are as they come.
+                    let l = match j + 4 {
+                        n @ (4 | 5) => lane ^ b.first(n),
+                        7 | 8 => !lane,
+                        _ => lane,
+                    };
+                    let at = (step - 1) * STEP_LANES + j;
+                    if h.known >> at & 1 == 0 || h.later[at] != l {
+                        h.later[at] = l;
+                        h.known |= 1 << at;
+                        later[count] = (at, l);
+                        count += 1;
+                    }
+                }
+            }
+            if count > 0 || more != h.more {
+                h.more = more;
+                other = 1 << 31;
+                add(later[..count].iter().fold((more as u32) << 29, |m, (at, _)| m | 1 << at));
+                for (_, l) in &later[..count] {
+                    add(*l as u32);
+                    add((*l >> 32) as u32);
+                }
+            }
+        }
+        if differ == 0 && other == 0 {
+            // one lane at least, for the end below
+            let l = b.own().start;
+            let (lane, c) = (h.last[l], complement(l));
+            differ = 1 << l;
+            add(lane as u32 ^ c);
+            add((lane >> 32) as u32 ^ c);
+        }
         // it's still waiting to give a result if it was only just started: it has none
-        let start = if last.is_none() { GIVE | TAKE } else { TAKE };
-        *last = Some(*s);
+        let start = if h.started { TAKE } else { GIVE | TAKE };
+        h.started = true;
+        h.current = true;
+        words[0] = other | (2 * b.lanes() as u32) << 25 | differ;
+
         self.csr.wo(SFR_EVENT_SET, start << self.turn);
-        self.csr.wo(SFR_TXF1, (2 * lanes as u32) << 25 | differ);
-        let mut room = FIFO_DEPTH - 1;
-        let top = 31 - differ.leading_zeros() as usize;
-        for n in (0..=top).filter(|n| differ >> n & 1 != 0) {
-            let l = if COMPLEMENTED.contains(&n) { !s[n] } else { s[n] };
-            if room < 2 {
+        let mut room = FIFO_DEPTH;
+        for at in 0..n - 1 {
+            if room == 0 {
                 self.until(|l| l == 0)?;
                 room = FIFO_DEPTH;
             }
-            self.csr.wo(SFR_TXF1, l as u32);
-            if n == top {
-                // All but the last word taken: now it needs no event, and can't be done yet. Later it might
-                // be, for this thread may be interrupted, and would go on with what the events allow.
-                self.until(|l| l == 0)?;
-                self.csr.wo(SFR_EVENT_CLR, (GIVE | TAKE) << self.turn);
-            }
-            self.csr.wo(SFR_TXF1, (l >> 32) as u32);
-            room -= 2;
+            self.csr.wo(SFR_TXF1, self.words[at]);
+            room -= 1;
         }
+        // All but the last word taken: now it needs no event, and can't be done yet. Later it might
+        // be, for this thread may be interrupted, and would go on with what the events allow.
+        self.until(|l| l == 0)?;
+        self.csr.wo(SFR_EVENT_CLR, (GIVE | TAKE) << self.turn);
+        self.csr.wo(SFR_TXF1, self.words[n - 1]);
         // before another may use the FIFO
         self.until(|l| l == 0)
     }
 }
+
+/// What turns a word of lane `n` into the helpers' form, and back.
+fn complement(n: usize) -> u32 { if COMPLEMENT >> n & 1 != 0 { !0 } else { 0 } }
