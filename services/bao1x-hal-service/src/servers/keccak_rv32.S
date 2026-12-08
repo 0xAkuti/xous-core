@@ -1,4 +1,4 @@
-# Keccak-f[1600] rounds for RV32I, written by tiffin-apps libs/tiffin-leansphincs/asm/gen.py.
+# Keccak-f[1600] rounds for RV32I. Written by gen.py: change that, not this.
 #
 # tiffin_keccak_rv32(a0: state, a1: buffer, a2: first round constant, a3: end of the round constants)
 # state and buffer are 25 lanes, six of them complemented (1 2 8 12 17 20). Every round reads one and
@@ -200,42 +200,42 @@ tiffin_keccak_rv32:
     or t0, t0, t4
     or t1, t1, t5
     xori ra, a7, -1
-    or t2, a5, a7
-    xor t2, t2, a2
     or t3, ra, s10
     xor t3, t3, a5
+    sw t3, 8(a1)
     and t4, s10, t0
     xor t4, t4, a7
+    sw t4, 16(a1)
     or t5, t0, a2
     xor t5, t5, s10
+    sw t5, 24(a1)
     and t6, a2, a5
     xor t6, t6, t0
-    lw ra, 52(sp)
-    sw t3, 8(a1)
-    sw t4, 16(a1)
-    sw t5, 24(a1)
     sw t6, 32(a1)
-    lw ra, 0(ra)
-    xor t2, t2, ra
+    lw t3, 52(sp)
+    or t2, a5, a7
+    xor t2, t2, a2
+    lw t3, 0(t3)
+    xor t2, t2, t3
     sw t2, 0(a1)
     xori ra, a6, -1
-    or t2, a4, a6
-    xor t2, t2, a3
     or t3, ra, s11
     xor t3, t3, a4
+    sw t3, 12(a1)
     and t4, s11, t1
     xor t4, t4, a6
+    sw t4, 20(a1)
     or t5, t1, a3
     xor t5, t5, s11
+    sw t5, 28(a1)
     and t6, a3, a4
     xor t6, t6, t1
-    lw ra, 52(sp)
-    sw t3, 12(a1)
-    sw t4, 20(a1)
-    sw t5, 28(a1)
     sw t6, 36(a1)
-    lw ra, 4(ra)
-    xor t2, t2, ra
+    lw t3, 52(sp)
+    or t2, a4, a6
+    xor t2, t2, a3
+    lw t3, 4(t3)
+    xor t2, t2, t3
     sw t2, 4(a1)
     lw a2, 24(a0)
     lw a3, 28(a0)
@@ -290,34 +290,34 @@ tiffin_keccak_rv32:
     xori ra, t1, -1
     or t2, a4, a6
     xor t2, t2, a2
+    sw t2, 40(a1)
     and t3, a6, s11
     xor t3, t3, a4
+    sw t3, 48(a1)
     or t4, s11, ra
     xor t4, t4, a6
+    sw t4, 56(a1)
     or t5, t1, a2
     xor t5, t5, s11
+    sw t5, 64(a1)
     and t6, a2, a4
     xor t6, t6, t1
-    sw t2, 40(a1)
-    sw t3, 48(a1)
-    sw t4, 56(a1)
-    sw t5, 64(a1)
     sw t6, 72(a1)
     xori ra, t0, -1
     or t2, a5, a7
     xor t2, t2, a3
+    sw t2, 44(a1)
     and t3, a7, s10
     xor t3, t3, a5
+    sw t3, 52(a1)
     or t4, s10, ra
     xor t4, t4, a7
+    sw t4, 60(a1)
     or t5, t0, a3
     xor t5, t5, s10
+    sw t5, 68(a1)
     and t6, a3, a5
     xor t6, t6, t0
-    sw t2, 44(a1)
-    sw t3, 52(a1)
-    sw t4, 60(a1)
-    sw t5, 68(a1)
     sw t6, 76(a1)
     lw a2, 8(a0)
     lw a3, 12(a0)
@@ -372,34 +372,34 @@ tiffin_keccak_rv32:
     xori ra, s10, -1
     or t2, a4, a6
     xor t2, t2, a2
+    sw t2, 80(a1)
     and t3, a6, s10
     xor t3, t3, a4
+    sw t3, 88(a1)
     and t4, ra, t0
     xor t4, t4, a6
+    sw t4, 96(a1)
     or t5, t0, a2
     xor t5, t5, ra
+    sw t5, 104(a1)
     and t6, a2, a4
     xor t6, t6, t0
-    sw t2, 80(a1)
-    sw t3, 88(a1)
-    sw t4, 96(a1)
-    sw t5, 104(a1)
     sw t6, 112(a1)
     xori ra, s11, -1
     or t2, a5, a7
     xor t2, t2, a3
+    sw t2, 84(a1)
     and t3, a7, s11
     xor t3, t3, a5
+    sw t3, 92(a1)
     and t4, ra, t1
     xor t4, t4, a7
+    sw t4, 100(a1)
     or t5, t1, a3
     xor t5, t5, ra
+    sw t5, 108(a1)
     and t6, a3, a5
     xor t6, t6, t1
-    sw t2, 84(a1)
-    sw t3, 92(a1)
-    sw t4, 100(a1)
-    sw t5, 108(a1)
     sw t6, 116(a1)
     lw a2, 32(a0)
     lw a3, 36(a0)
@@ -454,34 +454,34 @@ tiffin_keccak_rv32:
     xori ra, s10, -1
     and t2, a5, a6
     xor t2, t2, a2
+    sw t2, 120(a1)
     or t3, a6, s10
     xor t3, t3, a5
+    sw t3, 128(a1)
     or t4, ra, t1
     xor t4, t4, a6
+    sw t4, 136(a1)
     and t5, t1, a2
     xor t5, t5, ra
+    sw t5, 144(a1)
     or t6, a2, a5
     xor t6, t6, t1
-    sw t2, 120(a1)
-    sw t3, 128(a1)
-    sw t4, 136(a1)
-    sw t5, 144(a1)
     sw t6, 152(a1)
     xori ra, s11, -1
     and t2, a4, a7
     xor t2, t2, a3
+    sw t2, 124(a1)
     or t3, a7, s11
     xor t3, t3, a4
+    sw t3, 132(a1)
     or t4, ra, t0
     xor t4, t4, a7
+    sw t4, 140(a1)
     and t5, t0, a3
     xor t5, t5, ra
+    sw t5, 148(a1)
     or t6, a3, a4
     xor t6, t6, t0
-    sw t2, 124(a1)
-    sw t3, 132(a1)
-    sw t4, 140(a1)
-    sw t5, 148(a1)
     sw t6, 156(a1)
     lw a2, 16(a0)
     lw a3, 20(a0)
@@ -536,34 +536,34 @@ tiffin_keccak_rv32:
     xori ra, a5, -1
     and t2, ra, a7
     xor t2, t2, a3
+    sw t2, 160(a1)
     or t3, a7, s11
     xor t3, t3, ra
+    sw t3, 168(a1)
     and t4, s11, t0
     xor t4, t4, a7
+    sw t4, 176(a1)
     or t5, t0, a3
     xor t5, t5, s11
+    sw t5, 184(a1)
     and t6, a3, a5
     xor t6, t6, t0
-    sw t2, 160(a1)
-    sw t3, 168(a1)
-    sw t4, 176(a1)
-    sw t5, 184(a1)
     sw t6, 192(a1)
     xori ra, a4, -1
     and t2, ra, a6
     xor t2, t2, a2
+    sw t2, 164(a1)
     or t3, a6, s10
     xor t3, t3, ra
+    sw t3, 172(a1)
     and t4, s10, t1
     xor t4, t4, a6
+    sw t4, 180(a1)
     or t5, t1, a2
     xor t5, t5, s10
+    sw t5, 188(a1)
     and t6, a2, a4
     xor t6, t6, t1
-    sw t2, 164(a1)
-    sw t3, 172(a1)
-    sw t4, 180(a1)
-    sw t5, 188(a1)
     sw t6, 196(a1)
     lw t2, 52(sp)
     lw t3, 56(sp)
