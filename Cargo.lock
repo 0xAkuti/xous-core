@@ -7081,10 +7081,11 @@ version = "0.1.0"
 
 [[package]]
 name = "tiffin-manifest"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b41fb9ae0c559111ebd44e22ce6f21a214d443e022864b87c9cd7fd47be697a9"
 dependencies = [
  "digest 0.10.7",
- "sha2 0.10.8",
 ]
 
 [[package]]

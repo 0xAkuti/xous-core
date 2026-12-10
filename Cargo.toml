@@ -120,7 +120,6 @@ members = [
   "libs/ux-api",
   "services/bao1x-emu",
   "libs/bao1x-api",
-  "libs/tiffin-manifest",
   "services/keystore",
   "libs/precursor-hal",
   "apps-baosec/vault2",
