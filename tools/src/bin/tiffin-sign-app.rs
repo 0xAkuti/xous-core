@@ -85,7 +85,7 @@ fn main() -> Res<()> {
             .map_err(|e| format!("{e:?}: app id must be 1-64 chars of [a-z0-9.-], ram 4K-256M"))?;
             let (msg, n) = m.signed_message();
             m.signature = key.sign(&msg[..n]).to_bytes();
-            fs::write(out, &*m.to_bytes())?;
+            fs::write(out, m.to_bytes())?;
             println!(
                 "{} v{} identity {} code {}",
                 app_id,
