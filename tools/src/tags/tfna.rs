@@ -24,10 +24,11 @@ impl fmt::Display for TfnA {
 impl XousArgument for TfnA {
     fn code(&self) -> XousArgumentCode { u32::from_le_bytes(tiffin_manifest::TAG) }
 
-    fn length(&self) -> XousSize { tiffin_manifest::TAG_LEN as XousSize }
+    fn length(&self) -> XousSize { (4 + self.manifest.len()) as XousSize }
 
     fn serialize(&self, output: &mut dyn io::Write) -> io::Result<usize> {
-        output.write_all(&self.manifest.to_tag(self.index))?;
-        Ok(tiffin_manifest::TAG_LEN)
+        let tag = self.manifest.to_tag(self.index);
+        output.write_all(&tag)?;
+        Ok(tag.len())
     }
 }

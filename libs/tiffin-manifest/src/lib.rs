@@ -9,17 +9,24 @@
 
 use digest::Digest;
 
-/// Tag name in the detached-app image. Tag data: `u32le(index)` then [`LEN`] manifest bytes.
+/// Tag name in the detached-app image. Tag data: `u32le(index)` then the manifest bytes.
 pub const TAG: [u8; 4] = *b"TfnA";
-/// Size of a serialized manifest.
+/// Size of a serialized format 2 manifest.
 pub const LEN: usize = 240;
-/// Size of the tag data: the app index, then the manifest.
+/// Size of a serialized format 3 manifest: format 2's bytes, then the wallet paths.
+pub const LEN_WALLETS: usize = LEN + wallet::AREA;
+/// Size of the longest manifest.
+pub const MAX_LEN: usize = LEN_WALLETS;
+/// Size of the tag data of a format 2 manifest: the app index, then the manifest.
 pub const TAG_LEN: usize = 4 + LEN;
 /// The manifest format: permissions are a u16 at offset 8, then the RAM the app may hold beyond
 /// its image, in 4 KiB pages (u16, nonzero): heap, stacks and what it maps. Its code and data
 /// are counted from the image (Tiffin `docs/ram.md`). Format 1 (the RAM covered the whole app)
 /// is no longer accepted.
 pub const FORMAT: u32 = 2;
+/// Format 3: format 2, then the wallet paths the app may use ([`wallet`]), signed with the rest.
+/// Only for apps that declare wallet paths; one without any is format 2.
+pub const FORMAT_WALLETS: u32 = 3;
 /// RAM page size for [`Manifest::ram_bytes`].
 pub const RAM_PAGE: usize = 4096;
 /// The least RAM an app may hold beyond its image: a page of stack and a page of heap.
@@ -35,7 +42,7 @@ const MSG_DOMAIN: &[u8] = b"tiffin.app.v1\0";
 pub const CODE_DOMAIN: &[u8] = b"tiffin.code.v1\0";
 const ID_DOMAIN: &[u8] = b"tiffin.id.v1\0";
 /// Longest signed message (`signed_message`).
-pub const MAX_MESSAGE: usize = MSG_DOMAIN.len() + 16 + MAX_APP_ID + 32 + 64;
+pub const MAX_MESSAGE: usize = MSG_DOMAIN.len() + 16 + MAX_APP_ID + 32 + 64 + wallet::AREA;
 
 /// Section flag (in the top byte of `size_and_flags`): the section has no bytes in the image.
 pub const SECTION_NOCOPY: u32 = 1 << 25;
@@ -64,7 +71,8 @@ pub mod perm {
     pub const WALLET_NOSTR: u32 = 1 << 7;
 
     /// Wallet permissions and the BIP44 coin type each gives (`m/44'/coin'` only, as a Ledger app
-    /// is limited to its coin's paths).
+    /// is limited to its coin's paths). Format 2 only: a format 3 manifest names its wallet
+    /// paths ([`super::wallet`]) and has neither bit.
     pub const WALLETS: &[(u32, u32)] = &[(WALLET_ETH, 60), (WALLET_NOSTR, 1237)];
 
     // System permissions, for development tools like dabao-console. They replace trust by
@@ -97,6 +105,98 @@ pub mod perm {
     ];
 }
 
+/// Wallet paths (format 3): branches of the device's BIP39 seed the key service hands to the app
+/// (Tiffin `docs/app-identity.md`, "Wallet paths"). Each is `m/purpose'/coin'` or
+/// `m/purpose'/coin'/account'`, every step hardened, so the app holds a whole branch and nothing
+/// above it: no path reaches another coin's keys, and no key the app holds, with any public key
+/// that leaves the device, gives a parent's private key. Tiffin's own keys don't come from BIP32
+/// paths at all.
+pub mod wallet {
+    /// Paths a manifest can name.
+    pub const SLOTS: usize = 3;
+    /// Bytes of one path: scheme u8, depth u8, 2 zero bytes, purpose u32, coin u32, account u32
+    /// (zero at depth 2). Indexes without the hardened bit. An unused path is all zero.
+    pub const SLOT_LEN: usize = 16;
+    /// Bytes of a format 3 manifest's wallet paths.
+    pub const AREA: usize = SLOTS * SLOT_LEN;
+    /// BIP32 on secp256k1 (Bitcoin, Ethereum, Nostr, ...). The only scheme so far.
+    pub const BIP32_SECP256K1: u8 = 1;
+    /// Purposes a path may start with: BIP44, BIP48 (multisig), BIP49, BIP84, BIP86.
+    pub const PURPOSES: &[u32] = &[44, 48, 49, 84, 86];
+    /// The hardened bit of a BIP32 index.
+    pub const HARDENED: u32 = 0x8000_0000;
+}
+
+/// A wallet path a manifest names (see [`wallet`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalletPath {
+    pub scheme: u8,
+    pub purpose: u32,
+    pub coin: u32,
+    pub account: Option<u32>,
+}
+
+impl WalletPath {
+    /// `m/purpose'/coin'` (`account` None) or `m/purpose'/coin'/account'` with BIP32 on secp256k1.
+    pub fn new(purpose: u32, coin: u32, account: Option<u32>) -> Result<Self, Error> {
+        let p = WalletPath { scheme: wallet::BIP32_SECP256K1, purpose, coin, account };
+        if !p.valid() {
+            return Err(Error::Wallet);
+        }
+        Ok(p)
+    }
+
+    fn valid(&self) -> bool {
+        self.scheme == wallet::BIP32_SECP256K1
+            && wallet::PURPOSES.contains(&self.purpose)
+            && self.coin < wallet::HARDENED
+            && self.account.map_or(true, |a| a < wallet::HARDENED)
+    }
+
+    /// The path's indexes (without the hardened bit) and how many there are.
+    pub fn indexes(&self) -> ([u32; 3], usize) {
+        match self.account {
+            Some(a) => ([self.purpose, self.coin, a], 3),
+            None => ([self.purpose, self.coin, 0], 2),
+        }
+    }
+
+    /// True if `path` (indexes without the hardened bit) is this path or below it.
+    pub fn covers(&self, path: &[u32]) -> bool {
+        let (ix, n) = self.indexes();
+        path.len() >= n && path[..n] == ix[..n]
+    }
+
+    /// Writes the path's [`wallet::SLOT_LEN`] bytes to the start of `b`.
+    pub fn encode(&self, b: &mut [u8]) {
+        b[..wallet::SLOT_LEN].fill(0);
+        let (_, n) = self.indexes();
+        b[0] = self.scheme;
+        b[1] = n as u8;
+        b[4..8].copy_from_slice(&self.purpose.to_le_bytes());
+        b[8..12].copy_from_slice(&self.coin.to_le_bytes());
+        b[12..16].copy_from_slice(&self.account.unwrap_or(0).to_le_bytes());
+    }
+
+    /// Reads a path from [`wallet::SLOT_LEN`] bytes; `None` for an unused one (all zero).
+    pub fn decode(b: &[u8]) -> Result<Option<Self>, Error> {
+        let b = b.get(..wallet::SLOT_LEN).ok_or(Error::Length)?;
+        if b.iter().all(|&x| x == 0) {
+            return Ok(None);
+        }
+        let account = match (b[1], u32_at(b, 12)) {
+            (2, 0) => None,
+            (3, a) => Some(a),
+            _ => return Err(Error::Wallet),
+        };
+        let p = WalletPath { scheme: b[0], purpose: u32_at(b, 4), coin: u32_at(b, 8), account };
+        if b[2] != 0 || b[3] != 0 || !p.valid() {
+            return Err(Error::Wallet);
+        }
+        Ok(Some(p))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     /// Not `LEN` (or `TAG_LEN`) bytes.
@@ -107,6 +207,9 @@ pub enum Error {
     Ram,
     /// The app id is empty, too long, or uses characters outside `[a-z0-9.-]`.
     AppId,
+    /// Format 3: a wallet path that isn't allowed or is malformed, none at all, unused ones
+    /// before used ones, one that is another or below it, or a format 2 wallet permission bit.
+    Wallet,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -121,6 +224,35 @@ pub struct Manifest {
     pub dev_pubkey: [u8; 32],
     pub code_hash: [u8; 64],
     pub signature: [u8; 64],
+    /// Format 3's wallet paths, used ones first (all `None` in format 2).
+    wallets: [Option<WalletPath>; wallet::SLOTS],
+}
+
+/// A serialized manifest: format 2's 240 bytes or format 3's 288.
+#[derive(Clone)]
+pub struct Encoded {
+    buf: [u8; 4 + MAX_LEN],
+    len: usize,
+}
+
+impl core::ops::Deref for Encoded {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] { &self.buf[..self.len] }
+}
+
+impl core::ops::DerefMut for Encoded {
+    fn deref_mut(&mut self) -> &mut [u8] { &mut self.buf[..self.len] }
+}
+
+/// The length of the manifest `b` starts with, from its format word; `None` for a format this
+/// crate doesn't read or fewer than 4 bytes.
+pub fn encoded_len(b: &[u8]) -> Option<usize> {
+    match b.get(..4).map(|w| u32_at(w, 0)) {
+        Some(FORMAT) => Some(LEN),
+        Some(FORMAT_WALLETS) => Some(LEN_WALLETS),
+        _ => None,
+    }
 }
 
 impl core::fmt::Debug for Manifest {
@@ -130,6 +262,7 @@ impl core::fmt::Debug for Manifest {
             .field("app_version", &self.app_version)
             .field("permissions", &self.permissions)
             .field("ram_pages", &self.ram_pages)
+            .field("wallets", &self.wallets)
             .finish_non_exhaustive()
     }
 }
@@ -173,17 +306,65 @@ impl Manifest {
             dev_pubkey,
             code_hash,
             signature: [0u8; 64],
+            wallets: [None; wallet::SLOTS],
         })
     }
 
-    /// Parses and checks the fields. Does not check the signature or the code hash.
-    pub fn parse(b: &[u8]) -> Result<Self, Error> {
-        if b.len() != LEN {
-            return Err(Error::Length);
+    /// Makes this a format 3 manifest naming `paths` (1 to [`wallet::SLOTS`]), in that order.
+    /// Refused if one path is another or below it, or with a format 2 wallet permission bit.
+    pub fn with_wallets(mut self, paths: &[WalletPath]) -> Result<Self, Error> {
+        if paths.is_empty() || paths.len() > wallet::SLOTS {
+            return Err(Error::Wallet);
         }
-        let format = u32_at(b, 0);
-        if format != FORMAT {
-            return Err(Error::Format);
+        for (i, slot) in self.wallets.iter_mut().enumerate() {
+            *slot = paths.get(i).copied();
+        }
+        self.format = FORMAT_WALLETS;
+        self.check_wallets()?;
+        Ok(self)
+    }
+
+    /// Format 3's rules for the wallet paths (see [`Error::Wallet`]).
+    fn check_wallets(&self) -> Result<(), Error> {
+        let legacy = perm::WALLETS.iter().fold(0, |a, &(p, _)| a | p);
+        let used = self.wallets.iter().take_while(|w| w.is_some()).count();
+        if self.permissions & legacy != 0 || used == 0 || self.wallets[used..].iter().any(|w| w.is_some()) {
+            return Err(Error::Wallet);
+        }
+        for (i, a) in self.wallets.iter().flatten().enumerate() {
+            if !a.valid() {
+                return Err(Error::Wallet);
+            }
+            for b in self.wallets.iter().flatten().skip(i + 1) {
+                let (ai, an) = a.indexes();
+                let (bi, bn) = b.indexes();
+                if a.covers(&bi[..bn]) || b.covers(&ai[..an]) {
+                    return Err(Error::Wallet);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The wallet paths the app may use: format 3's, or in format 2 those its wallet
+    /// permission bits give (`m/44'/coin'`, [`perm::WALLETS`]).
+    pub fn wallets(&self) -> impl Iterator<Item = WalletPath> + '_ {
+        let legacy = perm::WALLETS.iter().filter(move |&&(p, _)| self.format == FORMAT && self.permissions & p != 0).map(
+            |&(_, coin)| WalletPath { scheme: wallet::BIP32_SECP256K1, purpose: 44, coin, account: None },
+        );
+        self.wallets.iter().flatten().copied().chain(legacy)
+    }
+
+    /// Bytes of this manifest serialized: [`LEN`] or [`LEN_WALLETS`].
+    pub fn len(&self) -> usize { if self.format == FORMAT_WALLETS { LEN_WALLETS } else { LEN } }
+
+    /// Parses and checks the fields. Does not check the signature or the code hash. `b` is
+    /// exactly one manifest: [`LEN`] bytes in format 2, [`LEN_WALLETS`] in format 3.
+    pub fn parse(b: &[u8]) -> Result<Self, Error> {
+        let format = u32_at(b.get(..4).ok_or(Error::Length)?, 0);
+        let len = encoded_len(b).ok_or(Error::Format)?;
+        if b.len() != len {
+            return Err(Error::Length);
         }
         let (permissions, ram_pages) = (u16::from_le_bytes([b[8], b[9]]) as u32, u16::from_le_bytes([b[10], b[11]]));
         if ram_pages == 0 {
@@ -210,23 +391,44 @@ impl Manifest {
             dev_pubkey: [0u8; 32],
             code_hash: [0u8; 64],
             signature: [0u8; 64],
+            wallets: [None; wallet::SLOTS],
         };
         m.dev_pubkey.copy_from_slice(&b[80..112]);
         m.code_hash.copy_from_slice(&b[112..176]);
         m.signature.copy_from_slice(&b[176..240]);
+        if format == FORMAT_WALLETS {
+            for (i, slot) in b[LEN..].chunks_exact(wallet::SLOT_LEN).enumerate() {
+                m.wallets[i] = WalletPath::decode(slot)?;
+            }
+            m.check_wallets()?;
+        }
         Ok(m)
     }
 
     /// Parses `TfnA` tag data: the app index, then the manifest.
     pub fn parse_tag(b: &[u8]) -> Result<(u32, Self), Error> {
-        if b.len() != TAG_LEN {
+        if b.len() < 4 {
             return Err(Error::Length);
         }
         Ok((u32_at(b, 0), Self::parse(&b[4..])?))
     }
 
-    pub fn to_bytes(&self) -> [u8; LEN] {
-        let mut b = [0u8; LEN];
+    pub fn to_bytes(&self) -> Encoded {
+        let mut e = Encoded { buf: [0u8; 4 + MAX_LEN], len: self.len() };
+        self.write(&mut e.buf[..self.len()]);
+        e
+    }
+
+    fn write_wallets(&self, b: &mut [u8]) {
+        for (i, w) in self.wallets.iter().enumerate() {
+            match w {
+                Some(w) => w.encode(&mut b[i * wallet::SLOT_LEN..]),
+                None => b[i * wallet::SLOT_LEN..(i + 1) * wallet::SLOT_LEN].fill(0),
+            }
+        }
+    }
+
+    fn write(&self, b: &mut [u8]) {
         b[0..4].copy_from_slice(&self.format.to_le_bytes());
         b[4..8].copy_from_slice(&self.app_version.to_le_bytes());
         b[8..12].copy_from_slice(&self.perm_word().to_le_bytes());
@@ -235,14 +437,17 @@ impl Manifest {
         b[80..112].copy_from_slice(&self.dev_pubkey);
         b[112..176].copy_from_slice(&self.code_hash);
         b[176..240].copy_from_slice(&self.signature);
-        b
+        if self.format == FORMAT_WALLETS {
+            self.write_wallets(&mut b[LEN..LEN_WALLETS]);
+        }
     }
 
-    pub fn to_tag(&self, index: u32) -> [u8; TAG_LEN] {
-        let mut b = [0u8; TAG_LEN];
-        b[0..4].copy_from_slice(&index.to_le_bytes());
-        b[4..].copy_from_slice(&self.to_bytes());
-        b
+    /// `TfnA` tag data: the app index, then the manifest.
+    pub fn to_tag(&self, index: u32) -> Encoded {
+        let mut e = Encoded { buf: [0u8; 4 + MAX_LEN], len: 4 + self.len() };
+        e.buf[0..4].copy_from_slice(&index.to_le_bytes());
+        self.write(&mut e.buf[4..4 + self.len()]);
+        e
     }
 
     pub fn app_id(&self) -> &[u8] { &self.app_id[..self.app_id_len as usize] }
@@ -269,6 +474,11 @@ impl Manifest {
         put(self.app_id());
         put(&self.dev_pubkey);
         put(&self.code_hash);
+        if self.format == FORMAT_WALLETS {
+            let mut w = [0u8; wallet::AREA];
+            self.write_wallets(&mut w);
+            put(&w);
+        }
         (m, n)
     }
 
@@ -397,6 +607,8 @@ pub fn stored_pages(sections: impl Iterator<Item = (u32, u32)> + Clone, image_ad
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use sha2::Sha512;
 
     use super::*;
@@ -418,7 +630,7 @@ mod tests {
     #[test]
     fn rejects_bad_fields() {
         let mut b = sample().to_bytes();
-        b[0] = 3;
+        b[0] = 4;
         assert_eq!(Manifest::parse(&b), Err(Error::Format));
         let mut b = sample().to_bytes();
         b[16] = b'A';
@@ -430,6 +642,7 @@ mod tests {
         b[12] = 65;
         assert_eq!(Manifest::parse(&b), Err(Error::AppId));
         assert_eq!(Manifest::parse(&b[..239]), Err(Error::Length));
+        assert_eq!(Manifest::parse(&b[..3]), Err(Error::Length));
         assert!(Manifest::new(b"", 0, 0, 4096, [0; 32], [0; 64]).is_err());
     }
 
@@ -458,6 +671,98 @@ mod tests {
         let mut b = m.to_bytes();
         b[0] = 1;
         assert_eq!(Manifest::parse(&b), Err(Error::Format));
+    }
+
+    fn btc() -> WalletPath { WalletPath::new(84, 0, None).unwrap() }
+
+    #[test]
+    fn wallet_paths_round_trip_and_are_signed() {
+        let m = sample().with_wallets(&[btc(), WalletPath::new(44, 60, Some(2)).unwrap()]).unwrap();
+        assert_eq!((m.format, m.len()), (FORMAT_WALLETS, LEN_WALLETS));
+        let b = m.to_bytes();
+        assert_eq!(b.len(), LEN_WALLETS);
+        assert_eq!(encoded_len(&b), Some(LEN_WALLETS));
+        assert_eq!(&b[240..256], &[1, 2, 0, 0, 84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&b[256..272], &[1, 3, 0, 0, 44, 0, 0, 0, 60, 0, 0, 0, 2, 0, 0, 0]);
+        let back = Manifest::parse(&b).unwrap();
+        assert_eq!(back, m);
+        assert_eq!(back.wallets().collect::<std::vec::Vec<_>>(), [btc(), WalletPath::new(44, 60, Some(2)).unwrap()]);
+        let (i, t) = Manifest::parse_tag(&m.to_tag(3)).unwrap();
+        assert_eq!((i, t), (3, m.clone()));
+        // the paths are signed
+        let (a, n) = m.signed_message();
+        let other = sample().with_wallets(&[WalletPath::new(84, 1, None).unwrap()]).unwrap();
+        let (c, k) = other.signed_message();
+        assert_eq!(n, k);
+        assert_ne!(&a[..n], &c[..k]);
+        // a format 3 manifest cut to format 2's length doesn't parse
+        assert_eq!(Manifest::parse(&b[..LEN]), Err(Error::Length));
+    }
+
+    #[test]
+    fn format_2_wallet_bits_are_paths() {
+        let m = Manifest::new(b"a.b", 1, perm::WALLET_ETH | perm::WALLET_NOSTR, 4096, [0; 32], [0; 64]).unwrap();
+        assert_eq!(m.len(), LEN);
+        let w: std::vec::Vec<_> = Manifest::parse(&m.to_bytes()).unwrap().wallets().collect();
+        assert_eq!(w, [WalletPath::new(44, 60, None).unwrap(), WalletPath::new(44, 1237, None).unwrap()]);
+        assert_eq!(sample().wallets().count(), 0);
+    }
+
+    #[test]
+    fn wallet_rules() {
+        // purposes, hardened range
+        assert_eq!(WalletPath::new(0, 0, None), Err(Error::Wallet));
+        assert_eq!(WalletPath::new(45, 0, None), Err(Error::Wallet));
+        assert_eq!(WalletPath::new(44, 0x8000_0000, None), Err(Error::Wallet));
+        assert_eq!(WalletPath::new(44, 0, Some(0x8000_0000)), Err(Error::Wallet));
+        // none, too many, overlapping, format 2 bits alongside
+        assert!(sample().with_wallets(&[]).is_err());
+        let four = [btc(), WalletPath::new(84, 1, None).unwrap(), WalletPath::new(44, 0, None).unwrap(), WalletPath::new(44, 1, None).unwrap()];
+        assert!(sample().with_wallets(&four).is_err());
+        assert!(sample().with_wallets(&four[..3]).is_ok());
+        assert!(sample().with_wallets(&[btc(), btc()]).is_err());
+        assert!(sample().with_wallets(&[btc(), WalletPath::new(84, 0, Some(0)).unwrap()]).is_err());
+        assert!(sample().with_wallets(&[WalletPath::new(84, 0, Some(0)).unwrap(), btc()]).is_err());
+        assert!(sample().with_wallets(&[WalletPath::new(84, 0, Some(0)).unwrap(), WalletPath::new(84, 0, Some(1)).unwrap()]).is_ok());
+        let eth = Manifest::new(b"a.b", 1, perm::WALLET_ETH, 4096, [0; 32], [0; 64]).unwrap();
+        assert!(eth.with_wallets(&[btc()]).is_err());
+
+        let good = sample().with_wallets(&[btc()]).unwrap().to_bytes();
+        let bad = |at: usize, v: u8| {
+            let mut b: std::vec::Vec<u8> = good.to_vec();
+            b[at] = v;
+            Manifest::parse(&b)
+        };
+        assert!(bad(240, 2).is_err()); // unknown scheme
+        assert!(bad(241, 1).is_err()); // depth 1
+        assert!(bad(241, 4).is_err()); // depth 4
+        assert!(bad(242, 1).is_err()); // reserved
+        assert!(bad(244, 45).is_err()); // purpose
+        assert!(bad(251, 0x80).is_err()); // coin with the hardened bit
+        assert!(bad(252, 1).is_err()); // an account at depth 2
+        assert!(bad(256, 1).is_err()); // half an unused slot
+        assert!(bad(8, perm::WALLET_ETH as u8).is_err()); // a format 2 bit
+        // used after unused
+        let mut b: std::vec::Vec<u8> = good.to_vec();
+        b.copy_within(240..256, 272);
+        b[240..256].fill(0);
+        assert_eq!(Manifest::parse(&b), Err(Error::Wallet));
+        // no paths at all
+        b[272..288].fill(0);
+        assert_eq!(Manifest::parse(&b), Err(Error::Wallet));
+        // format 3 tag with format 2's length, and the other way round
+        let mut b: std::vec::Vec<u8> = sample().to_bytes().to_vec();
+        b[0] = 3;
+        assert_eq!(Manifest::parse(&b), Err(Error::Length));
+    }
+
+    #[test]
+    fn covers() {
+        let p = WalletPath::new(44, 60, None).unwrap();
+        assert!(p.covers(&[44, 60]) && p.covers(&[44, 60, 0]));
+        assert!(!p.covers(&[44]) && !p.covers(&[44, 61]) && !p.covers(&[84, 60]));
+        let a = WalletPath::new(44, 60, Some(1)).unwrap();
+        assert!(a.covers(&[44, 60, 1]) && !a.covers(&[44, 60]) && !a.covers(&[44, 60, 0]));
     }
 
     #[test]
