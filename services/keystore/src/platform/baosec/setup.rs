@@ -9,7 +9,8 @@
 //!
 //! The device keeps the phrase's BIP39 seed (`tiffin-wallet`, no passphrase), the root every
 //! wallet makes from the same words; Tiffin's own keys come from it through the master
-//! (`tiffin.rs`). The words and their entropy are not kept: they can't be shown again. A reset
+//! (`tiffin.rs`). The words and their entropy are not kept: they can't be shown again, only
+//! checked (verify: the owner's words in, whether they make this seed out). A reset
 //! (owner-signed, with a touch) erases the seed and all app data; only then can setup run
 //! again. The touch is checked by the caller (the app manager in usb-bao1x).
 
@@ -17,7 +18,7 @@ use aes_gcm_siv::aead::KeyInit;
 use aes_gcm_siv::{AeadInPlace, Aes256GcmSiv, Nonce, Tag};
 use keystore_api::tiffin::setup::{self, mode, origin, request};
 use keystore_api::tiffin::{
-    OWNER_OP_RESET, OWNER_OP_SETUP, RESET_DOMAIN, StoreResult, store_answer, store_op,
+    OWNER_OP_RESET, OWNER_OP_SETUP, OWNER_OP_VERIFY_PHRASE, RESET_DOMAIN, StoreResult, store_answer, store_op,
 };
 use sha2::{Digest, Sha256, Sha512};
 use zeroize::Zeroizing;
@@ -63,14 +64,16 @@ impl Setup {
     }
 
     /// Handles a setup `TiffinStore` page. `current`: the device's origin now; `random` fills
-    /// bytes from the TRNG; `write` stores a seed and its origin, or erases the seed and all app
-    /// data (`None`), returning whether it worked. Returns true if the seed changed.
+    /// bytes from the TRNG; `stored` reads the device's seed; `write` stores a seed and its
+    /// origin, or erases the seed and all app data (`None`), returning whether it worked.
+    /// Returns true if the seed changed.
     pub fn handle(
         &mut self,
         page: &mut [u8],
         current: u8,
         owners: &super::appstore::Owners,
         random: &mut dyn FnMut(&mut [u8]),
+        stored: &dyn Fn() -> Option<Zeroizing<[u8; 64]>>,
         write: &mut dyn FnMut(Option<(&[u8; 64], u8)>) -> bool,
     ) -> bool {
         let mut changed = false;
@@ -91,7 +94,7 @@ impl Setup {
                 self.session = Some(Session { challenge, secret, public });
                 Ok(())
             }
-            store_op::SETUP => self.setup(page, current, owners, random, write, &mut changed),
+            store_op::SETUP => self.setup(page, current, owners, random, stored, write, &mut changed),
             store_op::SETUP_CONFIRM => self.confirm(page, current, write, &mut changed),
             store_op::RESET => self.reset(page, owners, write, &mut changed),
             _ => Err(StoreResult::BadInput),
@@ -106,6 +109,7 @@ impl Setup {
         current: u8,
         owners: &super::appstore::Owners,
         random: &mut dyn FnMut(&mut [u8]),
+        stored: &dyn Fn() -> Option<Zeroizing<[u8; 64]>>,
         write: &mut dyn FnMut(Option<(&[u8; 64], u8)>) -> bool,
         changed: &mut bool,
     ) -> Result<(), StoreResult> {
@@ -119,15 +123,18 @@ impl Setup {
             }
             h.finalize().into()
         };
+        let (m, len) = (page[request::MODE], page[request::LEN] as usize);
         let sig = &page[request::SIGNATURE..request::SIGNATURE + 64];
-        if let Err(r) = verify_owner(owners, OWNER_OP_SETUP, &s.challenge, &hash, sig) {
+        let op = if m == mode::VERIFY { OWNER_OP_VERIFY_PHRASE } else { OWNER_OP_SETUP };
+        if let Err(r) = verify_owner(owners, op, &s.challenge, &hash, sig) {
             log::warn!("setup: not signed by the owner ({:?})", r);
             return Err(r);
         }
-        if current != origin::NONE {
-            return Err(StoreResult::AlreadySetUp);
+        match (m == mode::VERIFY, current != origin::NONE) {
+            (true, false) => return Err(StoreResult::NoMaster),
+            (false, true) => return Err(StoreResult::AlreadySetUp),
+            _ => {}
         }
-        let (m, len) = (page[request::MODE], page[request::LEN] as usize);
         if !setup::entropy_len_ok(len) {
             return Err(StoreResult::BadInput);
         }
@@ -154,7 +161,7 @@ impl Setup {
                 log::info!("setup: generated a {}-word phrase; waiting for the owner to confirm it", len * 3 / 4);
                 Ok(())
             }
-            mode::IMPORT => {
+            mode::IMPORT | mode::VERIFY => {
                 let at = request::SEALED;
                 let mut entropy = Zeroizing::new(page[at..at + len].to_vec());
                 let tag = Tag::clone_from_slice(&page[at + len..at + len + 16]);
@@ -162,7 +169,18 @@ impl Setup {
                     .map_err(|_| StoreResult::BadInput)?;
                 page[at..at + len + 16].fill(0);
                 page[8] = 0; // no phrase in the answer
-                self.commit(&entropy, origin::IMPORTED, write, changed)
+                if m == mode::IMPORT {
+                    return self.commit(&entropy, origin::IMPORTED, write, changed);
+                }
+                let seed = tiffin_wallet::seed(&entropy).ok_or(StoreResult::BadInput)?;
+                let ours = stored().ok_or(StoreResult::NoMaster)?;
+                if ct_eq(&seed[..], &ours[..]) {
+                    log::info!("setup: the phrase checked is the device's");
+                    Ok(())
+                } else {
+                    log::warn!("setup: the phrase checked is not the device's");
+                    Err(StoreResult::WrongPhrase)
+                }
             }
             _ => Err(StoreResult::BadInput),
         }

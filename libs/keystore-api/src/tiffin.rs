@@ -568,7 +568,7 @@ mod tests {
         assert_eq!(backup::parse(&bad, 64 * backup::CHUNK), None);
         assert_eq!(backup::nonce(&[7; 16], 3), [7, 7, 7, 7, 7, 7, 7, 7, 3, 0, 0, 0]);
         assert_eq!(&backup::aad(&h, 258)[backup::HEADER_LEN..], &[2, 1]);
-        for r in [StoreResult::NoMaster, StoreResult::WrongDevice] {
+        for r in [StoreResult::NoMaster, StoreResult::WrongDevice, StoreResult::WrongPhrase] {
             assert_eq!(StoreResult::from_u32(r as u32), r);
         }
     }
@@ -693,6 +693,7 @@ pub const OWNER_OP_RENAME: u8 = 8; // hash = SHA-512(key || name [32])
 pub const OWNER_OP_WIPE_DATA: u8 = 9; // hash = SHA-512(identity)
 pub const OWNER_OP_BOOT: u8 = 10; // hash = SHA-512(BOOT_DOMAIN || mode)
 pub const BOOT_DOMAIN: &[u8] = b"tiffin.boot.v1";
+pub const OWNER_OP_VERIFY_PHRASE: u8 = 11; // hash = SHA-512 of setup::signed_parts
 
 pub fn owner_message(op: u8, challenge: &[u8; 32], hash: &[u8; 64]) -> [u8; OWNER_MESSAGE_LEN] {
     const D: usize = OWNER_DOMAIN.len();
@@ -747,6 +748,7 @@ pub mod store_op {
     /// one replaces it and drops a generated phrase that wasn't confirmed.
     pub const SETUP_START: u8 = 11;
     /// in: `setup::request` layout. out (generate): entropy length u8 at 8, sealed entropy at 12.
+    /// Verify answers `Ok` if the phrase is the device's, `WrongPhrase` if not; nothing changes.
     /// The caller (the app manager) has seen a touch.
     pub const SETUP: u8 = 12;
     /// in: proof [32] at 8 (`setup::CONFIRM_INFO`): stores the master made from the phrase that
@@ -857,7 +859,7 @@ pub mod backup {
 
 /// Device setup: the master secret comes from a BIP39 phrase the board makes (shown once) or the
 /// owner brings, or from random bytes never shown (Tiffin docs/recovery.md). The words are turned
-/// into entropy on the host; the board keeps only `HKDF(entropy)`, so they can't be read back.
+/// into entropy on the host; the board keeps only the phrase's BIP39 seed, so they can't be read back.
 pub mod setup {
     /// App-key index (inside `RESERVED_APP_KEYS`) recording how the master was made:
     /// `MAGIC`, origin u8, zeros.
@@ -877,10 +879,15 @@ pub mod setup {
     pub mod mode {
         pub const GENERATE: u8 = 1;
         pub const IMPORT: u8 = 2;
+        /// Checks a phrase against the device's seed (owner op `OWNER_OP_VERIFY_PHRASE`).
+        pub const VERIFY: u8 = 3;
     }
 
+    /// Whether a mode sends the owner's words (sealed) to the device.
+    pub fn sends_phrase(m: u8) -> bool { m == mode::IMPORT || m == mode::VERIFY }
+
     /// `SETUP` request: mode u8 at 8, entropy length u8 at 9, host one-time X25519 key [32] at 12,
-    /// sealed entropy [len + 16] at 44 (import only; zeros otherwise), owner signature [64] at 92.
+    /// sealed entropy [len + 16] at 44 (import and verify; zeros otherwise), owner signature [64] at 92.
     pub mod request {
         pub const MODE: usize = 8;
         pub const LEN: usize = 9;
@@ -905,11 +912,11 @@ pub mod setup {
     /// The master of Tiffin's own keys: `HKDF-SHA256(ikm = BIP39 seed, salt = MASTER_SALT,
     /// info = "")`, 32 bytes. The seed (`tiffin-wallet`, no passphrase) is what the device stores.
     pub const MASTER_SALT: &[u8] = b"tiffin.master.v2";
-    /// What the owner signs for `SETUP` (op `OWNER_OP_SETUP`): SHA-512 of
-    /// `mode || len || host key || device key || sealed[..len + 16 if import]`.
+    /// What the owner signs for `SETUP` (op `OWNER_OP_SETUP`, or `OWNER_OP_VERIFY_PHRASE` for
+    /// verify): SHA-512 of `mode || len || host key || device key || sealed[..len + 16 if sent]`.
     pub fn signed_parts<'a>(page: &'a [u8], device_key: &'a [u8; 32]) -> [&'a [u8]; 4] {
         let len = page[request::LEN] as usize;
-        let sealed = if page[request::MODE] == mode::IMPORT && entropy_len_ok(len) { len + 16 } else { 0 };
+        let sealed = if sends_phrase(page[request::MODE]) && entropy_len_ok(len) { len + 16 } else { 0 };
         [
             &page[request::MODE..request::MODE + 2],
             &page[request::HOST_KEY..request::HOST_KEY + 32],
@@ -946,6 +953,8 @@ pub enum StoreResult {
     NoMaster = 14,
     /// Restore: a chunk doesn't open: the backup is from another device or setup, or damaged.
     WrongDevice = 15,
+    /// Verify: the phrase is not the device's.
+    WrongPhrase = 16,
     NoAnswer = 0xffff_ffff,
 }
 
@@ -969,6 +978,7 @@ impl StoreResult {
             NotConfirmed,
             NoMaster,
             WrongDevice,
+            WrongPhrase,
         ]
             .into_iter()
             .find(|r| *r as u32 == v)

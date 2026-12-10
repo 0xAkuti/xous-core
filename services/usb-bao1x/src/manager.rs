@@ -52,7 +52,9 @@ pub const OP_SETUP_STATUS: u8 = 0x1a;
 /// -> challenge (32), the device's one-time X25519 key (32); for the next setup or reset
 pub const OP_SETUP_START: u8 = 0x1b;
 /// setup, after a touch: mode u8, entropy length u8, host one-time key (32), sealed entropy (48,
-/// import only), owner signature (64) -> generate: entropy length u8, sealed entropy (len + 16)
+/// import and verify), owner signature (64) -> generate: entropy length u8, sealed entropy
+/// (len + 16). Verify (mode 3) checks a phrase and changes nothing: ok, or store answer
+/// `WrongPhrase`.
 pub const OP_SETUP: u8 = 0x1c;
 /// confirm a generated phrase: proof (32)
 pub const OP_SETUP_CONFIRM: u8 = 0x1d;
@@ -157,6 +159,7 @@ pub fn touch_op_name(p: &[u8]) -> &'static str {
         Some(&OP_PAIR) => "pairing",
         Some(&OP_WIPE_DATA) => "deleting app data",
         Some(&OP_BOOT) => "changing how it starts",
+        Some(&OP_SETUP) if p.get(1) == Some(&keystore_api::tiffin::setup::mode::VERIFY) => "checking the recovery phrase",
         _ => "setup",
     }
 }

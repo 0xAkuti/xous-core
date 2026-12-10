@@ -339,7 +339,8 @@ pub fn keystore(sid: SID) -> ! {
                                 erased && wiped
                             }
                         };
-                        if setup.handle(page, current, &owners, &mut random, &mut write) {
+                        let stored = || store.tiffin_seed();
+                        if setup.handle(page, current, &owners, &mut random, &stored, &mut write) {
                             tiffin_keys = super::tiffin::KeyService::new(store.tiffin_seed(), store.is_developer());
                         }
                     } else if page.len() >= 4096 && (store_op::BACKUP_BEGIN..=store_op::RESTORE_COMMIT).contains(&page[4]) {
