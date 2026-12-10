@@ -100,8 +100,25 @@ pub const OP_BOOT: u8 = 0x2c;
 /// Starts a kept app that isn't running (stopped, or ended): identity [32] -> pid u8, identity
 /// [32]. Anyone may, as with unload: the app is installed and would start at the next boot anyway.
 pub const OP_START: u8 = 0x2d;
-/// Tiffin's firmware version (a date) and build, reported in the app list.
-pub const FIRMWARE_VERSION: &str = "2026.12.10";
+/// Tiffin's firmware version, reported in the app list: `YYYY.MM.DD.N`, the date and that day's
+/// build number from 1. Bump N for every build that behaves differently (host tools gate features
+/// on it), even on the same day.
+pub const FIRMWARE_VERSION: &str = "2026.12.10.1";
+const _: () = assert!(version_ok(FIRMWARE_VERSION.as_bytes()), "FIRMWARE_VERSION must be YYYY.MM.DD.N");
+/// `YYYY.MM.DD.N`: digits in groups of 4, 2, 2 and at least 1, N not starting with 0.
+const fn version_ok(v: &[u8]) -> bool {
+    if v.len() < 12 || v[4] != b'.' || v[7] != b'.' || v[10] != b'.' || v[11] == b'0' {
+        return false;
+    }
+    let mut i = 0;
+    while i < v.len() {
+        if !(i == 4 || i == 7 || i == 10 || v[i].is_ascii_digit()) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 #[cfg(feature = "ledger-compat")]
 pub const FIRMWARE_BUILD: &str = "ledger";
 #[cfg(not(feature = "ledger-compat"))]
