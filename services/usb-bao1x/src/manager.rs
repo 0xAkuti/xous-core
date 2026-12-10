@@ -8,7 +8,7 @@
 //! | --- | --- | --- |
 //! | 0x10 begin | u32le image length | — |
 //! | 0x11 chunk | u32le offset (must follow the previous chunk), data | — |
-//! | 0x12 commit | the developer-signed manifest (240) | pid u8, identity (32) |
+//! | 0x12 commit | the developer-signed manifest (240, or 288 with wallet paths) | pid u8, identity (32) |
 //! | 0x13 unload | pid u8 | — |
 //! | 0x2d start | identity (32) of a kept app that isn't running | pid u8, identity (32) |
 //!
@@ -80,7 +80,7 @@ pub const OP_STORE_READ: u8 = 0x26;
 pub const OP_LOCK: u8 = 0x27;
 /// Stream a kept app into the store as it is uploaded (Tiffin `docs/app-store.md`): owner
 /// signature (64), the hash it signs (64: SHA-512 of manifest, image and host part), manifest
-/// (240), total length u32 (image, then its host part), image length u32. The chunks that follow
+/// (240, or 288 in format 3), total length u32 (image, then its host part), image length u32. The chunks that follow
 /// (`OP_CHUNK`) go to the store as they come, not to RAM; the last one answers with the store's
 /// commit, and `OP_COMMIT` then starts the app from the store.
 pub const OP_PERSIST_STREAM: u8 = 0x28;
@@ -104,7 +104,14 @@ pub const FIRMWARE_VERSION: &str = "2026.12.03.3";
 pub const FIRMWARE_BUILD: &str = "ledger";
 #[cfg(not(feature = "ledger-compat"))]
 pub const FIRMWARE_BUILD: &str = "default";
-const STREAM_LEN: usize = 1 + 64 + 64 + 240 + 8;
+/// `OP_PERSIST_STREAM`'s length with a manifest of `n` bytes.
+const fn stream_len(n: usize) -> usize { 1 + 64 + 64 + n + 8 }
+
+/// The manifest `p[at..]` starts with, if it is exactly `p[at..at + its length + rest]`.
+fn manifest_at(p: &[u8], at: usize, rest: usize) -> Option<&[u8]> {
+    let n = tiffin_manifest::encoded_len(p.get(at..)?)?;
+    (p.len() == at + n + rest).then(|| &p[at..at + n])
+}
 /// Most bytes one `OP_STORE_READ` answers: with the status byte it must fit in a frame.
 pub const STORE_READ_MAX: usize = 1024;
 const _: () = assert!(1 + STORE_READ_MAX <= tiffin_frames::MAX_PAYLOAD);
@@ -235,7 +242,7 @@ impl Drop for Upload {
 pub struct Stream {
     sig: [u8; 64],
     hash: [u8; 64],
-    manifest: [u8; 240],
+    manifest: Vec<u8>,
     total: usize,
     image_len: usize,
     /// Bytes written. The store's session starts with the first chunk, which holds the section
@@ -476,9 +483,11 @@ impl Router {
                     None => status(ST_NO_MEMORY),
                 }
             }
-            Some(&OP_PERSIST_STREAM) if p.len() == STREAM_LEN => {
+            Some(&OP_PERSIST_STREAM) if manifest_at(p, 129, 8).is_some() => {
+                let manifest = manifest_at(p, 129, 8).unwrap().to_vec();
+                let end = stream_len(manifest.len());
                 let word = |at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap()) as usize;
-                let (total, image) = (word(369), word(373));
+                let (total, image) = (word(end - 8), word(end - 4));
                 // an earlier upload's pages go back first
                 self.upload = None;
                 self.stream = None;
@@ -488,7 +497,7 @@ impl Router {
                 self.stream = Some(Stream {
                     sig: p[1..65].try_into().unwrap(),
                     hash: p[65..129].try_into().unwrap(),
-                    manifest: p[129..369].try_into().unwrap(),
+                    manifest,
                     total,
                     image_len: image,
                     written: 0,
@@ -506,7 +515,7 @@ impl Router {
                 }
                 status(ST_OK)
             }
-            Some(&OP_COMMIT) if p.len() == 1 + 240 => match self.commit(&p[1..]) {
+            Some(&OP_COMMIT) if manifest_at(p, 1, 0).is_some() => match self.commit(&p[1..]) {
                 Ok((pid, identity)) => [&[ST_OK, pid][..], &identity].concat(),
                 Err(s) => status(s),
             },
@@ -668,7 +677,7 @@ impl Router {
     /// Starts the app stored in `slot` (`len`: its image's length): its read-only pages are mapped
     /// from the store by the key service, which checks the stored image as for a load; only its
     /// data, bss, heap and stack take RAM.
-    fn start_stored(&mut self, slot: u8, len: usize, manifest: &[u8; 240]) -> Result<(u8, [u8; 32]), u8> {
+    fn start_stored(&mut self, slot: u8, len: usize, manifest: &[u8]) -> Result<(u8, [u8; 32]), u8> {
         self.reap();
         let m = check_manifest(manifest)?;
         let head = self.read_stored(slot, 0, len.min(12 + 8 * MAX_SECTIONS)).ok_or(ST_BAD_IMAGE)?;
@@ -898,13 +907,17 @@ impl Router {
         sections: &[(u32, u32)],
     ) -> Result<(), StoreResult> {
         let pad = tiffin_manifest::store_pad(sections[0].0, sections.len());
+        use store_op::{BEGIN_HASH, BEGIN_IMAGE, BEGIN_PAD, BEGIN_SIG};
+        if manifest.len() > keystore_api::tiffin::MAX_MANIFEST {
+            return Err(StoreResult::BadInput);
+        }
         self.keystore_store(store_op::BEGIN, |pg| {
-            pg[8..248].copy_from_slice(manifest);
-            pg[248..252].copy_from_slice(&(image_len as u32).to_le_bytes());
-            pg[252..256].copy_from_slice(&(host_len as u32).to_le_bytes());
-            pg[256..320].copy_from_slice(hash);
-            pg[320..384].copy_from_slice(sig);
-            pg[384..388].copy_from_slice(&(pad as u32).to_le_bytes());
+            pg[8..8 + manifest.len()].copy_from_slice(manifest);
+            pg[BEGIN_IMAGE..BEGIN_IMAGE + 4].copy_from_slice(&(image_len as u32).to_le_bytes());
+            pg[BEGIN_IMAGE + 4..BEGIN_HASH].copy_from_slice(&(host_len as u32).to_le_bytes());
+            pg[BEGIN_HASH..BEGIN_SIG].copy_from_slice(hash);
+            pg[BEGIN_SIG..BEGIN_PAD].copy_from_slice(sig);
+            pg[BEGIN_PAD..BEGIN_PAD + 4].copy_from_slice(&(pad as u32).to_le_bytes());
         })
         .map(|_| ())
     }
@@ -922,20 +935,33 @@ impl Router {
     }
 
     /// (slot, image length, host part length, manifest) of every stored app.
-    fn stored_ex(&mut self) -> Vec<(u8, usize, usize, [u8; 240])> {
-        let Ok(pg) = self.keystore_store(store_op::LIST, |_| {}) else { return Vec::new() };
-        let n = u32::from_le_bytes(pg[8..12].try_into().unwrap()) as usize;
+    fn stored_ex(&mut self) -> Vec<(u8, usize, usize, Vec<u8>)> {
         let word = |e: &[u8], at: usize| u32::from_le_bytes(e[at..at + 4].try_into().unwrap()) as usize;
-        (0..n.min(keystore_api::tiffin::MAX_STORED_APPS))
-            .filter_map(|i| {
-                let e = &pg[12 + i * STORE_LIST_ENTRY..12 + (i + 1) * STORE_LIST_ENTRY];
-                (e[0] == 1).then(|| (i as u8, word(e, 4), word(e, 8), e[12..252].try_into().unwrap()))
-            })
-            .collect()
+        let mut out = Vec::new();
+        let mut first = 0;
+        // as many entries as fit in a page at a time
+        while first < keystore_api::tiffin::MAX_STORED_APPS {
+            let Ok(pg) = self.keystore_store(store_op::LIST, |pg| pg[8..12].copy_from_slice(&(first as u32).to_le_bytes()))
+            else {
+                break;
+            };
+            let n = (u32::from_le_bytes(pg[8..12].try_into().unwrap()) as usize).min(store_op::LIST_PER_PAGE);
+            if n == 0 {
+                break;
+            }
+            for k in 0..n {
+                let e = &pg[12 + k * STORE_LIST_ENTRY..12 + (k + 1) * STORE_LIST_ENTRY];
+                if let (1, Some(n)) = (e[0], tiffin_manifest::encoded_len(&e[12..])) {
+                    out.push(((first + k) as u8, word(e, 4), word(e, 8), e[12..12 + n].to_vec()));
+                }
+            }
+            first += n;
+        }
+        out
     }
 
     /// (slot, image length, manifest) of every stored app.
-    fn stored(&mut self) -> Vec<(u8, usize, [u8; 240])> {
+    fn stored(&mut self) -> Vec<(u8, usize, Vec<u8>)> {
         self.stored_ex().into_iter().map(|(slot, image, _, m)| (slot, image, m)).collect()
     }
 

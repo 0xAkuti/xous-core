@@ -23,8 +23,8 @@ use bao1x_hal::rram::Reram;
 use keystore_api::tiffin::{
     MAX_HOST_PART, MAX_OWNERS, MAX_STORED_APPS, OWNER_NAME_LEN, OWNER_OP_PERSIST, OWNER_OP_REMOVE, OWNER_OP_RENAME,
     OWNER_OP_UNPAIR, STORE_CHUNK,
-    STORE_DIR_ENTRY, STORE_DIR_MAGIC, STORE_ENTRY_MAGIC, STORE_FORMAT, STORE_HEADER_LEN, STORE_IMAGE_OFFSET,
-    STORE_LIST_ENTRY, STORE_MAGIC, StoreResult, owner_message, store_answer, store_op,
+    MAX_MANIFEST, STORE_DIR_ENTRY, STORE_DIR_MAGIC, STORE_ENTRY_MAGIC, STORE_FORMAT, STORE_FORMAT_2,
+    STORE_HEADER_LEN, STORE_IMAGE_OFFSET, STORE_LIST_ENTRY, STORE_MAGIC, StoreResult, owner_message, store_answer, store_op,
 };
 use sha2::{Digest, Sha512};
 use tiffin_manifest::{Manifest, PageSource};
@@ -92,6 +92,24 @@ fn phys(runs: &[Extent], mut lp: usize) -> Option<usize> {
 
 fn total(runs: &[Extent]) -> usize { runs.iter().map(|r| r.pages).sum() }
 
+/// The manifest at the start of `area` (a page field of `MAX_MANIFEST` bytes): its bytes, if the
+/// rest of the field is zero.
+fn manifest_in(area: &[u8]) -> Option<&[u8]> {
+    let n = tiffin_manifest::encoded_len(area).filter(|&n| n <= area.len())?;
+    area[n..].iter().all(|&b| b == 0).then_some(&area[..n])
+}
+
+/// An entry header's manifest bytes and pad: format 5 (a `MAX_MANIFEST` field), or format 4
+/// (format 2 manifests only, 240 bytes, as stored before wallet paths).
+fn header_parts(h: &[u8]) -> Option<(&[u8], usize)> {
+    let word = |at: usize| u32::from_le_bytes(h[at..at + 4].try_into().unwrap()) as usize;
+    match word(4) as u32 {
+        STORE_FORMAT => Some((manifest_in(&h[80..80 + MAX_MANIFEST])?, word(80 + MAX_MANIFEST))),
+        STORE_FORMAT_2 => Some((&h[80..320], word(320))),
+        _ => None,
+    }
+}
+
 /// A valid entry.
 struct Entry {
     runs: Vec<Extent>,
@@ -110,7 +128,8 @@ struct Session {
     image: usize,
     len: usize,
     written: usize,
-    manifest: [u8; 240],
+    /// the manifest's own bytes (240 or 288)
+    manifest: Vec<u8>,
     signed_hash: [u8; 64],
     /// SHA-512(manifest || image), as written
     outer: Sha512,
@@ -123,7 +142,8 @@ struct Session {
 pub struct Start {
     pub pid: u8,
     pub code_hash: [u8; 64],
-    pub manifest: [u8; 240],
+    /// the manifest's own bytes (240 or 288)
+    pub manifest: Vec<u8>,
     slot: usize,
 }
 
@@ -227,15 +247,16 @@ impl AppStore {
     fn entry(&self, i: usize) -> Option<Entry> {
         let runs = self.dir_runs(i)?;
         let h = self.page(runs[0].first);
-        if &h[0..4] != STORE_MAGIC || u32::from_le_bytes(h[4..8].try_into().unwrap()) != STORE_FORMAT {
+        if &h[0..4] != STORE_MAGIC {
             return None;
         }
         let word = |at: usize| u32::from_le_bytes(h[at..at + 4].try_into().unwrap()) as usize;
-        let (image, host, pad) = (word(8), word(12), word(320));
+        let (mbytes, pad) = header_parts(h)?;
+        let (image, host) = (word(8), word(12));
         if host > MAX_HOST_PART || pad >= PAGE || image < 12 || pages_for(pad, image, host) > total(&runs) {
             return None;
         }
-        let manifest = Manifest::parse(&h[80..320]).ok()?;
+        let manifest = Manifest::parse(mbytes).ok()?;
         Some(Entry { runs, image, host, pad, manifest })
     }
 
@@ -439,15 +460,18 @@ impl AppStore {
             store_op::COMMIT => self.commit(rram),
             store_op::REMOVE => self.remove(page, rram, owners),
             store_op::LIST => {
-                page[8..12].copy_from_slice(&(MAX_STORED_APPS as u32).to_le_bytes());
-                for i in 0..MAX_STORED_APPS {
-                    let e = 12 + i * STORE_LIST_ENTRY;
+                let first = (u32::from_le_bytes(page[8..12].try_into().unwrap()) as usize).min(MAX_STORED_APPS);
+                let n = (MAX_STORED_APPS - first).min(store_op::LIST_PER_PAGE);
+                page[8..12].copy_from_slice(&(n as u32).to_le_bytes());
+                for (k, i) in (first..first + n).enumerate() {
+                    let e = 12 + k * STORE_LIST_ENTRY;
                     page[e..e + STORE_LIST_ENTRY].fill(0);
                     if let Some(entry) = self.entry(i) {
                         page[e] = 1;
                         page[e + 4..e + 8].copy_from_slice(&(entry.image as u32).to_le_bytes());
                         page[e + 8..e + 12].copy_from_slice(&(entry.host as u32).to_le_bytes());
-                        page[e + 12..e + 252].copy_from_slice(&self.page(entry.runs[0].first)[80..320]);
+                        let bytes = entry.manifest.to_bytes();
+                        page[e + 12..e + 12 + bytes.len()].copy_from_slice(&bytes);
                     }
                 }
                 StoreResult::Ok
@@ -480,15 +504,15 @@ impl AppStore {
 
     fn begin(&mut self, page: &[u8], rram: &mut Reram, owners: &Owners) -> StoreResult {
         self.session = None;
-        let manifest: [u8; 240] = page[8..248].try_into().unwrap();
-        let image = u32::from_le_bytes(page[248..252].try_into().unwrap()) as usize;
-        let host = u32::from_le_bytes(page[252..256].try_into().unwrap()) as usize;
-        let signed_hash: [u8; 64] = page[256..320].try_into().unwrap();
-        let pad = u32::from_le_bytes(page[384..388].try_into().unwrap()) as usize;
-        if let Err(r) = self.check_owner(owners, OWNER_OP_PERSIST, &signed_hash, &page[320..384]) {
+        use store_op::{BEGIN_HASH, BEGIN_IMAGE, BEGIN_PAD, BEGIN_SIG};
+        let word = |at: usize| u32::from_le_bytes(page[at..at + 4].try_into().unwrap()) as usize;
+        let (image, host, pad) = (word(BEGIN_IMAGE), word(BEGIN_IMAGE + 4), word(BEGIN_PAD));
+        let signed_hash: [u8; 64] = page[BEGIN_HASH..BEGIN_SIG].try_into().unwrap();
+        if let Err(r) = self.check_owner(owners, OWNER_OP_PERSIST, &signed_hash, &page[BEGIN_SIG..BEGIN_PAD]) {
             log::warn!("app store: persist not signed by an owner ({:?})", r);
             return r;
         }
+        let Some(manifest) = manifest_in(&page[8..BEGIN_IMAGE]).map(|m| m.to_vec()) else { return StoreResult::BadInput };
         let Ok(m) = Manifest::parse(&manifest) else { return StoreResult::BadInput };
         if m.permissions & 0xFF00 != 0 {
             return StoreResult::Refused;
@@ -519,7 +543,7 @@ impl AppStore {
             return StoreResult::WriteError;
         }
         let mut outer = Sha512::new();
-        outer.update(manifest);
+        outer.update(&manifest);
         let mut code = Sha512::new();
         code.update(tiffin_manifest::CODE_DOMAIN);
         self.session = Some(Session {
@@ -589,8 +613,8 @@ impl AppStore {
         header[8..12].copy_from_slice(&(s.image as u32).to_le_bytes());
         header[12..16].copy_from_slice(&((s.len - s.image) as u32).to_le_bytes());
         header[16..80].copy_from_slice(&outer);
-        header[80..320].copy_from_slice(&s.manifest);
-        header[320..324].copy_from_slice(&(s.pad as u32).to_le_bytes());
+        header[80..80 + s.manifest.len()].copy_from_slice(&s.manifest);
+        header[80 + MAX_MANIFEST..84 + MAX_MANIFEST].copy_from_slice(&(s.pad as u32).to_le_bytes());
         let mut dir = [0u8; STORE_DIR_ENTRY];
         dir[0..4].copy_from_slice(STORE_ENTRY_MAGIC);
         for (k, r) in s.runs.iter().enumerate() {
@@ -654,8 +678,7 @@ impl AppStore {
         let mut h = Sha512::new();
         h.update(tiffin_manifest::CODE_DOMAIN);
         self.each_part(&e.runs, STORE_IMAGE_OFFSET + e.pad + 4, e.image - 4, |b| h.update(b));
-        let mut manifest = [0u8; 240];
-        manifest.copy_from_slice(&self.page(e.runs[0].first)[80..320]);
+        let manifest = e.manifest.to_bytes().to_vec();
         // a stale pin of this PID (an app that ended without being unregistered)
         self.unpin(pid);
         Ok(Start { pid, code_hash: h.finalize().into(), manifest, slot })

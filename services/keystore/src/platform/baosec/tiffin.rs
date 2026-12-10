@@ -9,6 +9,33 @@
 use tiffin_manifest::Manifest;
 use keystore_api::tiffin::{Identity, STATUS_BAD_MANIFEST, STATUS_NO_MANIFEST, STATUS_VERIFIED};
 
+const _: () = assert!(keystore_api::tiffin::MAX_MANIFEST == tiffin_manifest::MAX_LEN);
+const _: () = assert!(keystore_api::tiffin::WALLET_AREA == tiffin_manifest::wallet::AREA);
+
+/// The identity a verified manifest gives, with the wallet paths it names (format 2's wallet
+/// bits as paths too).
+pub(crate) fn verified_identity(m: &Manifest, code_hash: &[u8; 64]) -> Identity {
+    let mut id = Identity::new(
+        STATUS_VERIFIED,
+        m.app_version,
+        m.permissions,
+        m.identity::<sha2::Sha512>(),
+        *code_hash,
+        m.dev_pubkey,
+        m.app_id(),
+    );
+    // at most `SLOTS`: format 3 names up to that many, format 2's bits give fewer
+    for (i, w) in m.wallets().take(tiffin_manifest::wallet::SLOTS).enumerate() {
+        w.encode(&mut id.wallets[i * tiffin_manifest::wallet::SLOT_LEN..]);
+    }
+    id
+}
+
+/// The wallet paths an identity may use (`verified_identity`).
+fn wallets(id: &Identity) -> impl Iterator<Item = tiffin_manifest::WalletPath> + '_ {
+    id.wallets.chunks_exact(tiffin_manifest::wallet::SLOT_LEN).filter_map(|s| tiffin_manifest::WalletPath::decode(s).ok().flatten())
+}
+
 /// First page of the apps image after its signature block: the argument tags.
 const APPS_HEADER: usize = bao1x_api::offsets::dabao::APP_RRAM_START + bao1x_api::signatures::SIGBLOCK_LEN;
 const PAGE: usize = 4096;
@@ -67,15 +94,7 @@ pub fn load_identities() -> Vec<(u8, Identity)> {
             continue;
         }
         *id = match check(&m, &id.code_hash) {
-            Ok(()) => Identity::new(
-                STATUS_VERIFIED,
-                m.app_version,
-                m.permissions,
-                m.identity::<sha2::Sha512>(),
-                id.code_hash,
-                m.dev_pubkey,
-                m.app_id(),
-            ),
+            Ok(()) => verified_identity(&m, &id.code_hash),
             Err(why) => {
                 log::warn!("PID {}: manifest rejected ({}); no identity", pid, why);
                 Identity::new(STATUS_BAD_MANIFEST, 0, 0, [0; 32], id.code_hash, [0; 32], b"")
@@ -95,8 +114,7 @@ pub fn register(apps: &mut Vec<(u8, Identity)>, runtime: &mut Vec<u8>, page: &mu
     let Some((pid, hash, mbytes)) = RegisterOp::parse(page) else {
         return RegisterOp::answer(page, RegisterResult::BadInput, None);
     };
-    let mbytes: [u8; 240] = mbytes.try_into().unwrap();
-    match register_app(apps, runtime, pid, &hash, &mbytes) {
+    match register_app(apps, runtime, pid, &hash, mbytes) {
         Ok(id) => RegisterOp::answer(page, RegisterResult::Ok, Some(&id)),
         Err(r) => RegisterOp::answer(page, r, None),
     }
@@ -109,7 +127,7 @@ pub fn register_app(
     runtime: &mut Vec<u8>,
     pid: u8,
     hash: &[u8; 64],
-    mbytes: &[u8; 240],
+    mbytes: &[u8],
 ) -> Result<Identity, keystore_api::tiffin::RegisterResult> {
     use keystore_api::tiffin::RegisterResult;
     let boot = apps.iter().any(|(p, _)| *p == pid) && !runtime.contains(&pid);
@@ -117,7 +135,14 @@ pub fn register_app(
         log::warn!("register: PID {} is not a runtime process", pid);
         return Err(RegisterResult::Refused);
     }
-    let Ok(m) = Manifest::parse(mbytes) else { return Err(RegisterResult::BadManifest) };
+    // the manifest, then zeros (`RegisterOp`, a store header)
+    let Some(n) = tiffin_manifest::encoded_len(mbytes).filter(|&n| n <= mbytes.len()) else {
+        return Err(RegisterResult::BadManifest);
+    };
+    if mbytes[n..].iter().any(|&b| b != 0) {
+        return Err(RegisterResult::BadManifest);
+    }
+    let Ok(m) = Manifest::parse(&mbytes[..n]) else { return Err(RegisterResult::BadManifest) };
     if let Err(why) = check(&m, hash) {
         log::warn!("register: PID {} manifest rejected ({})", pid, why);
         return Err(RegisterResult::BadManifest);
@@ -126,7 +151,7 @@ pub fn register_app(
         log::warn!("register: {} asks for system permissions {:#x}; refused", core::str::from_utf8(m.app_id()).unwrap_or("?"), m.permissions);
         return Err(RegisterResult::Refused);
     }
-    let id = Identity::new(STATUS_VERIFIED, m.app_version, m.permissions, m.identity::<sha2::Sha512>(), *hash, m.dev_pubkey, m.app_id());
+    let id = verified_identity(&m, hash);
     if apps.iter().any(|(p, other)| *p != pid && other.verified() && other.identity == id.identity) {
         log::warn!("register: {} is already running", id.app_id());
         return Err(RegisterResult::Refused);
@@ -212,22 +237,22 @@ impl KeyService {
         KeyService { seed, master, dev_mode }
     }
 
-    /// Handles a `WalletOp` page for `caller`: the BIP32 node `m/44'/coin'` of the seed, for an
-    /// app whose verified manifest has that coin's wallet permission. The app derives its
-    /// accounts below it; no other branch of the seed ever leaves the key service.
+    /// Handles a `WalletOp` page for `caller`: the BIP32 node of the seed at the path asked for
+    /// (every step hardened), for an app whose verified manifest names that path or one above it
+    /// (`tiffin_manifest::WalletPath`; format 2's wallet bits are `m/44'/coin'`). The app
+    /// derives its accounts below it; no other branch of the seed ever leaves the key service.
     pub fn wallet_node(&self, caller: Option<&Identity>, page: &mut [u8]) {
         use keystore_api::tiffin::{KeyResult, WalletOp};
         let reply = |page: &mut [u8], r: KeyResult, out: &[u8; 64]| WalletOp::answer(page, r, out);
         let Some(id) = caller.filter(|id| id.verified()) else {
             return reply(page, KeyResult::NoIdentity, &[0; 64]);
         };
-        let coin = WalletOp::coin(page);
-        let allowed = tiffin_manifest::perm::WALLETS.iter().any(|&(p, c)| c == coin && id.permissions & p != 0);
-        if !allowed {
+        let Some((path, n)) = WalletOp::path(page) else { return reply(page, KeyResult::BadInput, &[0; 64]) };
+        if !wallets(id).any(|w| w.covers(&path[..n])) {
             return reply(page, KeyResult::NoPermission, &[0; 64]);
         }
         let Some(seed) = self.seed.as_ref() else { return reply(page, KeyResult::NotReady, &[0; 64]) };
-        match tiffin_wallet::hardened_node(seed, &[44, coin]) {
+        match tiffin_wallet::hardened_node(seed, &path[..n]) {
             Some(node) => reply(page, KeyResult::Ok, &node),
             None => reply(page, KeyResult::BadInput, &[0; 64]),
         }
