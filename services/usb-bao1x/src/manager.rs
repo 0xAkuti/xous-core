@@ -99,7 +99,7 @@ pub const OP_BOOT: u8 = 0x2c;
 /// [32]. Anyone may, as with unload: the app is installed and would start at the next boot anyway.
 pub const OP_START: u8 = 0x2d;
 /// Tiffin's firmware version (a date) and build, reported in the app list.
-pub const FIRMWARE_VERSION: &str = "2026.12.03.3";
+pub const FIRMWARE_VERSION: &str = "2026.12.10";
 #[cfg(feature = "ledger-compat")]
 pub const FIRMWARE_BUILD: &str = "ledger";
 #[cfg(not(feature = "ledger-compat"))]
