@@ -2,7 +2,7 @@
 name = "tiffin-wallet"
 version = "0.1.0"
 edition = "2021"
-description = "Tiffin: the BIP39 seed of the device's recovery phrase, and BIP32 hardened branches of it for wallet apps"
+description = "Tiffin: the BIP39 seed of the device's recovery phrase, and hardened branches of it for wallet apps (BIP32, SLIP-10)"
 
 [dependencies]
 hmac = "0.12.1"
