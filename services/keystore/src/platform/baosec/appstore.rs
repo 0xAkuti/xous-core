@@ -23,7 +23,7 @@ use bao1x_hal::rram::Reram;
 use keystore_api::tiffin::{
     MAX_HOST_PART, MAX_OWNERS, MAX_STORED_APPS, OWNER_NAME_LEN, OWNER_OP_PERSIST, OWNER_OP_REMOVE, OWNER_OP_RENAME,
     OWNER_OP_UNPAIR, STORE_CHUNK,
-    MAX_MANIFEST, STORE_DIR_ENTRY, STORE_DIR_MAGIC, STORE_ENTRY_MAGIC, STORE_FORMAT, STORE_FORMAT_2,
+    MAX_MANIFEST, STORE_DIR_ENTRY, STORE_DIR_MAGIC, STORE_ENTRY_MAGIC, STORE_FORMAT,
     STORE_HEADER_LEN, STORE_IMAGE_OFFSET, STORE_LIST_ENTRY, STORE_MAGIC, StoreResult, owner_message, store_answer, store_op,
 };
 use sha2::{Digest, Sha512};
@@ -63,9 +63,9 @@ fn name_ok(name: &[u8; OWNER_NAME_LEN]) -> bool {
 
 /// Most runs of pages an entry may take.
 const MAX_RUNS: usize = 7;
-/// Directory version: entries list runs of pages (2); apps with manifest format 2 (3: older
-/// entries are dropped, their manifests no longer parse).
-const DIR_VERSION: u32 = 3;
+/// Directory version: entries list runs of pages (2); apps with manifest format 2 (3); format 3,
+/// wallet paths on a curve (4: older entries are dropped, their manifests no longer parse).
+const DIR_VERSION: u32 = 4;
 
 /// A run of store pages, within one range.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -92,22 +92,10 @@ fn phys(runs: &[Extent], mut lp: usize) -> Option<usize> {
 
 fn total(runs: &[Extent]) -> usize { runs.iter().map(|r| r.pages).sum() }
 
-/// The manifest at the start of `area` (a page field of `MAX_MANIFEST` bytes): its bytes, if the
-/// rest of the field is zero.
-fn manifest_in(area: &[u8]) -> Option<&[u8]> {
-    let n = tiffin_manifest::encoded_len(area).filter(|&n| n <= area.len())?;
-    area[n..].iter().all(|&b| b == 0).then_some(&area[..n])
-}
-
-/// An entry header's manifest bytes and pad: format 5 (a `MAX_MANIFEST` field), or format 4
-/// (format 2 manifests only, 240 bytes, as stored before wallet paths).
+/// An entry header's manifest bytes and pad.
 fn header_parts(h: &[u8]) -> Option<(&[u8], usize)> {
     let word = |at: usize| u32::from_le_bytes(h[at..at + 4].try_into().unwrap()) as usize;
-    match word(4) as u32 {
-        STORE_FORMAT => Some((manifest_in(&h[80..80 + MAX_MANIFEST])?, word(80 + MAX_MANIFEST))),
-        STORE_FORMAT_2 => Some((&h[80..320], word(320))),
-        _ => None,
-    }
+    (word(4) as u32 == STORE_FORMAT).then(|| (&h[80..80 + MAX_MANIFEST], word(80 + MAX_MANIFEST)))
 }
 
 /// A valid entry.
@@ -128,7 +116,7 @@ struct Session {
     image: usize,
     len: usize,
     written: usize,
-    /// the manifest's own bytes (240 or 288)
+    /// the manifest's bytes
     manifest: Vec<u8>,
     signed_hash: [u8; 64],
     /// SHA-512(manifest || image), as written
@@ -142,7 +130,7 @@ struct Session {
 pub struct Start {
     pub pid: u8,
     pub code_hash: [u8; 64],
-    /// the manifest's own bytes (240 or 288)
+    /// the manifest's bytes
     pub manifest: Vec<u8>,
     slot: usize,
 }
@@ -512,7 +500,7 @@ impl AppStore {
             log::warn!("app store: persist not signed by an owner ({:?})", r);
             return r;
         }
-        let Some(manifest) = manifest_in(&page[8..BEGIN_IMAGE]).map(|m| m.to_vec()) else { return StoreResult::BadInput };
+        let manifest = page[8..BEGIN_IMAGE].to_vec();
         let Ok(m) = Manifest::parse(&manifest) else { return StoreResult::BadInput };
         if m.permissions & 0xFF00 != 0 {
             return StoreResult::Refused;
@@ -613,7 +601,7 @@ impl AppStore {
         header[8..12].copy_from_slice(&(s.image as u32).to_le_bytes());
         header[12..16].copy_from_slice(&((s.len - s.image) as u32).to_le_bytes());
         header[16..80].copy_from_slice(&outer);
-        header[80..80 + s.manifest.len()].copy_from_slice(&s.manifest);
+        header[80..80 + MAX_MANIFEST].copy_from_slice(&s.manifest);
         header[80 + MAX_MANIFEST..84 + MAX_MANIFEST].copy_from_slice(&(s.pad as u32).to_le_bytes());
         let mut dir = [0u8; STORE_DIR_ENTRY];
         dir[0..4].copy_from_slice(STORE_ENTRY_MAGIC);

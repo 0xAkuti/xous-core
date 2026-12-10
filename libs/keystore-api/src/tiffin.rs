@@ -13,10 +13,10 @@ pub const MAX_APP_ID: usize = 64;
 pub const IDENTITY_LEN: usize = 204;
 /// `TiffinWhoAmI` also answers how the device's master was made (`setup::origin`) at this offset.
 pub const WHOAMI_ORIGIN: usize = IDENTITY_LEN;
-/// Longest app manifest (`tiffin_manifest::MAX_LEN`: format 3, with wallet paths).
-pub const MAX_MANIFEST: usize = 288;
+/// Size of an app manifest (`tiffin_manifest::LEN`).
+pub const MAX_MANIFEST: usize = 464;
 /// Bytes of an app's wallet paths (`tiffin_manifest::wallet::AREA`).
-pub const WALLET_AREA: usize = 48;
+pub const WALLET_AREA: usize = 224;
 
 /// One process's app identity.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -30,9 +30,9 @@ pub struct Identity {
     pub dev_pubkey: [u8; 32],
     app_id_len: u8,
     app_id: [u8; MAX_APP_ID],
-    /// The wallet paths the app may use, as the key service read them from its manifest (format
-    /// 2's wallet bits included), in `tiffin_manifest::WalletPath` slots. Kept by the key service
-    /// only: not part of the `Identity` layout, so all zero in an identity read from a page.
+    /// The wallet paths the app may use, as the key service read them from its manifest, in
+    /// `tiffin_manifest::WalletPath` slots. Kept by the key service only: not part of the
+    /// `Identity` layout, so all zero in an identity read from a page.
     pub wallets: [u8; WALLET_AREA],
 }
 
@@ -236,50 +236,55 @@ impl RandomOp {
     }
 }
 
-/// `TiffinWalletNode` page: the BIP32 node `m/purpose'/coin'[/account']` of the device's seed,
-/// for an app whose manifest names that path or one above it (`tiffin_manifest::WalletPath`).
-/// Little-endian: result u32 at 0, coin type u32 at 4, the node (private key || chain code) at
-/// 8, purpose u32 at 72 (0: 44), depth u32 at 76 (0 or 2: `m/purpose'/coin'`, 3: with the
-/// account), account u32 at 80. Indexes without the hardened bit; every step is hardened. A
-/// request of SDK 0.1 (72 bytes in a zeroed page) is `m/44'/coin'`.
+/// `TiffinWalletNode` page: the node at a hardened path of the device's seed on a curve, for an
+/// app whose manifest names that path or one above it on that curve (`tiffin_manifest::WalletPath`).
+/// Little-endian: result u32 at 0, curve u8 at 4 (`tiffin_manifest::Curve`: 1 secp256k1 BIP32,
+/// 2 ed25519 SLIP-10, 3 NIST P-256 SLIP-10), depth u8 at 5, 2 zero bytes, the path's indexes
+/// u32 from 8 ([`WalletOp::MAX_DEPTH`] of them, with the hardened bit, zero past the depth), the
+/// node (private key || chain code) at [`WalletOp::NODE`].
 pub struct WalletOp;
 
 impl WalletOp {
-    pub const LEN: usize = 84;
+    /// Most steps of a path asked for.
+    pub const MAX_DEPTH: usize = 10;
+    pub const NODE: usize = 8 + 4 * Self::MAX_DEPTH;
+    pub const LEN: usize = Self::NODE + 64;
 
-    /// `path`: indexes without the hardened bit, 2 or 3 of them.
-    pub fn request(page: &mut [u8], path: &[u32]) {
+    /// `path`: indexes with the hardened bit, at most [`Self::MAX_DEPTH`] (more are cut off).
+    pub fn request(page: &mut [u8], curve: u8, path: &[u32]) {
         page[..Self::LEN].fill(0);
         page[0..4].copy_from_slice(&(KeyResult::NoAnswer as u32).to_le_bytes());
-        let at = |i: usize| path.get(i).copied().unwrap_or(0);
-        page[4..8].copy_from_slice(&at(1).to_le_bytes());
-        page[72..76].copy_from_slice(&at(0).to_le_bytes());
-        page[76..80].copy_from_slice(&(path.len() as u32).to_le_bytes());
-        page[80..84].copy_from_slice(&at(2).to_le_bytes());
+        page[4] = curve;
+        page[5] = path.len().min(Self::MAX_DEPTH) as u8;
+        for (i, ix) in path.iter().take(Self::MAX_DEPTH).enumerate() {
+            page[8 + 4 * i..12 + 4 * i].copy_from_slice(&ix.to_le_bytes());
+        }
     }
 
-    /// The path asked for, as indexes without the hardened bit, and how many; `None` for a
-    /// depth other than 2 or 3.
-    pub fn path(page: &[u8]) -> Option<([u32; 3], usize)> {
-        let w = |at: usize| u32::from_le_bytes(page[at..at + 4].try_into().unwrap());
-        let purpose = match w(72) {
-            0 => 44,
-            p => p,
-        };
-        match w(76) {
-            0 | 2 => Some(([purpose, w(4), 0], 2)),
-            3 => Some(([purpose, w(4), w(80)], 3)),
-            _ => None,
+    /// The curve and path asked for (indexes as sent) and its depth; `None` for a depth above
+    /// [`Self::MAX_DEPTH`] or nonzero reserved bytes.
+    pub fn path(page: &[u8]) -> Option<(u8, [u32; Self::MAX_DEPTH], usize)> {
+        let depth = page[5] as usize;
+        if depth > Self::MAX_DEPTH || page[6] != 0 || page[7] != 0 {
+            return None;
         }
+        let mut path = [0u32; Self::MAX_DEPTH];
+        for (i, ix) in path.iter_mut().enumerate().take(depth) {
+            *ix = u32::from_le_bytes(page[8 + 4 * i..12 + 4 * i].try_into().unwrap());
+        }
+        Some((page[4], path, depth))
     }
 
     pub fn answer(page: &mut [u8], result: KeyResult, node: &[u8; 64]) {
         page[0..4].copy_from_slice(&(result as u32).to_le_bytes());
-        page[8..72].copy_from_slice(node);
+        page[Self::NODE..Self::LEN].copy_from_slice(node);
     }
 
     pub fn result(page: &[u8]) -> (KeyResult, [u8; 64]) {
-        (KeyResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap())), page[8..72].try_into().unwrap())
+        (
+            KeyResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap())),
+            page[Self::NODE..Self::LEN].try_into().unwrap(),
+        )
     }
 }
 
@@ -450,7 +455,7 @@ impl RegisterResult {
 
 /// `TiffinRegisterApp` page (services only: the app manager, docs/hot-install.md). Little-endian:
 /// result u32 | pid u32 | code hash [64] (computed by the manager over what it mapped) |
-/// manifest [`MAX_MANIFEST`] (format 2's 240 bytes zero-padded) | out: `Identity` layout.
+/// manifest [`MAX_MANIFEST`] | out: `Identity` layout.
 pub struct RegisterOp;
 
 impl RegisterOp {
@@ -468,7 +473,7 @@ impl RegisterOp {
         page[Self::MANIFEST..Self::MANIFEST + n].copy_from_slice(&manifest[..n]);
     }
 
-    /// (pid, code hash, manifest bytes: the manifest, then zeros up to `MAX_MANIFEST`).
+    /// (pid, code hash, manifest bytes).
     pub fn parse(page: &[u8]) -> Option<(u8, [u8; 64], &[u8])> {
         if page.len() < Self::LEN {
             return None;
@@ -592,10 +597,9 @@ mod tests {
     #[test]
     fn register_op_page() {
         let mut page = [0u8; 4096];
-        RegisterOp::request(&mut page, 12, &[5; 64], &[6; 240]);
+        RegisterOp::request(&mut page, 12, &[5; 64], &[6; MAX_MANIFEST]);
         let (pid, h, m) = RegisterOp::parse(&page).unwrap();
-        assert_eq!((pid, h, &m[..240]), (12, [5; 64], &[6u8; 240][..]));
-        assert_eq!((m.len(), m[240..].iter().all(|&b| b == 0)), (MAX_MANIFEST, true));
+        assert_eq!((pid, h, m), (12, [5; 64], &[6u8; MAX_MANIFEST][..]));
         let id = Identity::new(STATUS_VERIFIED, 1, 3, [1; 32], [5; 64], [2; 32], b"io.github.0xakuti.tiffin.evil");
         RegisterOp::answer(&mut page, RegisterResult::Ok, Some(&id));
         assert_eq!(RegisterOp::result(&page), (RegisterResult::Ok, Some(id)));
@@ -605,19 +609,22 @@ mod tests {
 
     #[test]
     fn wallet_op_page() {
+        const H: u32 = 0x8000_0000;
         let mut page = [0u8; 4096];
-        WalletOp::request(&mut page, &[84, 0, 5]);
-        assert_eq!(WalletOp::path(&page), Some(([84, 0, 5], 3)));
-        WalletOp::request(&mut page, &[44, 60]);
-        assert_eq!(WalletOp::path(&page), Some(([44, 60, 0], 2)));
-        // SDK 0.1: the coin alone, in a zeroed page
-        let mut old = [0u8; 4096];
-        old[4..8].copy_from_slice(&1237u32.to_le_bytes());
-        assert_eq!(WalletOp::path(&old), Some(([44, 1237, 0], 2)));
-        page[76] = 4;
+        WalletOp::request(&mut page, 1, &[84 | H, H, 5 | H]);
+        assert_eq!(WalletOp::path(&page), Some((1, [84 | H, H, 5 | H, 0, 0, 0, 0, 0, 0, 0], 3)));
+        let deep = [H | 44, H | 501, H, H, H, H, H, H, H, H];
+        WalletOp::request(&mut page, 2, &deep);
+        assert_eq!(WalletOp::path(&page), Some((2, deep, 10)));
+        assert_eq!(&page[44..48], &H.to_le_bytes());
+        page[5] = 11;
+        assert_eq!(WalletOp::path(&page), None);
+        page[5] = 2;
+        page[6] = 1;
         assert_eq!(WalletOp::path(&page), None);
         WalletOp::answer(&mut page, KeyResult::Ok, &[9; 64]);
         assert_eq!(WalletOp::result(&page), (KeyResult::Ok, [9; 64]));
+        assert_eq!(&page[47..49], &[0x80, 9][..]);
     }
 
     #[test]
@@ -660,15 +667,12 @@ pub const STORE_DIR_ENTRY: usize = 32;
 /// Most apps the store keeps (the `LIST` page holds this many entries).
 pub const MAX_STORED_APPS: usize = 16;
 /// Entry header: "TFNS", format u32 (`STORE_FORMAT`), image length u32, host part length u32,
-/// SHA-512(manifest || image || host part), manifest [`MAX_MANIFEST`] (zero-padded), pad u32.
+/// SHA-512(manifest || image || host part), manifest [`MAX_MANIFEST`], pad u32.
 /// The image follows at `STORE_IMAGE_OFFSET + pad`, then the host part: the app's signed
-/// description for computers (Tiffin `docs/app-commands.md`), opaque here. Headers of format 4
-/// (`STORE_FORMAT_2`: manifest [240], then pad) are still read.
+/// description for computers (Tiffin `docs/app-commands.md`), opaque here.
 pub const STORE_MAGIC: &[u8; 4] = b"TFNS";
-/// 5: manifests in format 2 or 3 (wallet paths).
-pub const STORE_FORMAT: u32 = 5;
-/// 4: manifests in format 2 (RAM beyond the image).
-pub const STORE_FORMAT_2: u32 = 4;
+/// 6: manifests in format 3 (wallet paths on a curve, 464 bytes).
+pub const STORE_FORMAT: u32 = 6;
 pub const STORE_HEADER_LEN: usize = 4 + 4 + 4 + 4 + 64 + MAX_MANIFEST + 4;
 pub const STORE_IMAGE_OFFSET: usize = 4096;
 /// Largest host part.
@@ -715,7 +719,7 @@ pub mod store_op {
     /// the caller (the app manager) saw a touch in the pairing window. A key already paired is Ok
     /// (its name is left); a full list is `NoSlot`.
     pub const PAIR: u8 = 3;
-    /// in: manifest [`MAX_MANIFEST`] at 8 (zero-padded), image length u32 at `BEGIN_IMAGE`, host
+    /// in: manifest [`MAX_MANIFEST`] at 8, image length u32 at `BEGIN_IMAGE`, host
     /// part length u32 after it, SHA-512(manifest || image || host part) [64] at `BEGIN_HASH`,
     /// owner signature [64] at `BEGIN_SIG`, pad u32 at `BEGIN_PAD` (where the image starts in
     /// its page, below 4096).
@@ -731,7 +735,7 @@ pub mod store_op {
     pub const REMOVE: u8 = 7;
     /// in: first slot u32 at 8. out: count u32 at 8 (slots from the first, at most
     /// `LIST_PER_PAGE`), then per directory entry (`STORE_LIST_ENTRY` bytes from 12): valid u8,
-    /// 3 zero, image length u32, host part length u32, manifest [`MAX_MANIFEST`] (zero-padded)
+    /// 3 zero, image length u32, host part length u32, manifest [`MAX_MANIFEST`]
     pub const LIST: u8 = 8;
     pub const LIST_PER_PAGE: usize = (4096 - 12) / super::STORE_LIST_ENTRY;
     /// in: slot u8 at 8, offset u32 at 12 (into image || host part). out: length u32 at 16, data at 20

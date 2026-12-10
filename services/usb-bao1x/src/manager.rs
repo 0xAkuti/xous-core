@@ -107,10 +107,9 @@ pub const FIRMWARE_BUILD: &str = "default";
 /// `OP_PERSIST_STREAM`'s length with a manifest of `n` bytes.
 const fn stream_len(n: usize) -> usize { 1 + 64 + 64 + n + 8 }
 
-/// The manifest `p[at..]` starts with, if it is exactly `p[at..at + its length + rest]`.
+/// The manifest at `p[at..]`, if `rest` bytes follow it and nothing else.
 fn manifest_at(p: &[u8], at: usize, rest: usize) -> Option<&[u8]> {
-    let n = tiffin_manifest::encoded_len(p.get(at..)?)?;
-    (p.len() == at + n + rest).then(|| &p[at..at + n])
+    (p.len() == at + tiffin_manifest::LEN + rest).then(|| &p[at..at + tiffin_manifest::LEN])
 }
 /// Most bytes one `OP_STORE_READ` answers: with the status byte it must fit in a frame.
 pub const STORE_READ_MAX: usize = 1024;
@@ -951,8 +950,8 @@ impl Router {
             }
             for k in 0..n {
                 let e = &pg[12 + k * STORE_LIST_ENTRY..12 + (k + 1) * STORE_LIST_ENTRY];
-                if let (1, Some(n)) = (e[0], tiffin_manifest::encoded_len(&e[12..])) {
-                    out.push(((first + k) as u8, word(e, 4), word(e, 8), e[12..12 + n].to_vec()));
+                if e[0] == 1 {
+                    out.push(((first + k) as u8, word(e, 4), word(e, 8), e[12..12 + tiffin_manifest::LEN].to_vec()));
                 }
             }
             first += n;

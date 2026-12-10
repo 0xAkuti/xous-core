@@ -81,8 +81,9 @@ pub enum Opcode {
     /// The caller's records on the device (`tiffin_data`): read, write, delete, list, room.
     /// Lent-mutable page (`tiffin_data::data_op`); needs a verified identity with `storage`.
     TiffinData = 8205,
-    /// A BIP32 node of the device's seed, for an app whose manifest names that wallet path or
-    /// one above it (`tiffin_manifest::WalletPath`). Lent-mutable page, `tiffin::WalletOp`.
+    /// A node of the device's seed (BIP32 or SLIP-10), for an app whose manifest names that
+    /// wallet path or one above it (`tiffin_manifest::WalletPath`). Lent-mutable page,
+    /// `tiffin::WalletOp`.
     TiffinWalletNode = 8206,
 
     /// Used to map unknown opcodes
