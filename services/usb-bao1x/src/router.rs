@@ -63,6 +63,8 @@ pub struct Router {
     pub(crate) watch: crate::manager::AppWatch,
     /// Error replies for requests to an app that ended, for the host (`take_ended_replies`).
     ended_replies: Vec<Vec<u8>>,
+    /// The diagnostics log (diag.rs).
+    pub(crate) log: crate::diag::LogRing,
 }
 
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{:02x}", x)).collect() }
@@ -88,6 +90,7 @@ impl Router {
             touch_op: None,
             watch: Default::default(),
             ended_replies: Vec::new(),
+            log: Default::default(),
         }
     }
 

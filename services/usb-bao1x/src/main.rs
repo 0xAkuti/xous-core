@@ -19,6 +19,8 @@ mod presence;
 mod touch;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod manager;
+#[cfg(all(target_os = "xous", feature = "board-dabao"))]
+mod diag;
 
 #[derive(num_derive::FromPrimitive, num_derive::ToPrimitive, Debug)]
 #[cfg(target_os = "xous")]
@@ -312,6 +314,25 @@ pub(crate) fn main_hw() -> ! {
     let mut router = router::Router::new();
     #[cfg(feature = "board-dabao")]
     let mut frame_decoder = tiffin_frames::Decoder::new();
+    // the log server mirrors log lines here from now on (`Opcode::LogString`), for the
+    // diagnostics log; the bench console's hook later is the same hook
+    #[cfg(feature = "board-dabao")]
+    {
+        let log_conn = xous::connect(xous::SID::from_bytes(b"xous-log-server ").unwrap()).unwrap();
+        match xous::send_message(
+            log_conn,
+            xous::Message::new_blocking_scalar(
+                log_server::api::Opcode::TryHookUsbMirror.to_usize().unwrap(),
+                0,
+                0,
+                0,
+                0,
+            ),
+        ) {
+            Ok(xous::Result::Scalar1(1)) => {}
+            _ => log::warn!("diagnostics log: no mirror from the log server"),
+        }
+    }
     /// Queues one reply frame for the host. A host that isn't reading loses the frame once
     /// the queue is full (two frames). Frames are never logged.
     #[cfg(feature = "board-dabao")]
@@ -943,19 +964,22 @@ pub(crate) fn main_hw() -> ! {
                 }
             }),
             Opcode::SerialClearHooks => {
-                let log_conn = xous::connect(xous::SID::from_bytes(b"xous-log-server ").unwrap()).unwrap();
-                // it is never harmful to double-unhook this
-                xous::send_message(
-                    log_conn,
-                    xous::Message::new_blocking_scalar(
-                        log_server::api::Opcode::UnhookUsbMirror.to_usize().unwrap(),
-                        0,
-                        0,
-                        0,
-                        0,
-                    ),
-                )
-                .ok();
+                // it is never harmful to double-unhook this; the dabao keeps the mirror for its log
+                #[cfg(not(feature = "board-dabao"))]
+                {
+                    let log_conn = xous::connect(xous::SID::from_bytes(b"xous-log-server ").unwrap()).unwrap();
+                    xous::send_message(
+                        log_conn,
+                        xous::Message::new_blocking_scalar(
+                            log_server::api::Opcode::UnhookUsbMirror.to_usize().unwrap(),
+                            0,
+                            0,
+                            0,
+                            0,
+                        ),
+                    )
+                    .ok();
+                }
 
                 serial_listen_mode = SerialListenMode::NoListener;
                 serial_listener.take();
@@ -1069,6 +1093,10 @@ pub(crate) fn main_hw() -> ! {
                     let buffer = unsafe { Buffer::from_memory_message(mem_msg) };
                     match buffer.to_original::<api::UsbString, _>() {
                         Ok(usb_send) => {
+                            #[cfg(feature = "board-dabao")]
+                            router.log.push(usb_send.s.as_bytes());
+                            // release dabao builds have no serial port
+                            #[cfg(any(feature = "bench", not(feature = "board-dabao")))]
                             for chunk in
                                 usb_send.s.as_bytes().chunks(bao1x_hal::usb::driver::CRG_UDC_APP_BUFSIZE)
                             {

@@ -12,6 +12,7 @@
 //! | 0x13 unload | pid u8 | — |
 //! | 0x2d start | identity (32) of a kept app that isn't running | pid u8, identity (32) |
 //! | 0x2e touch check | a request | 0 none, 1 a touch, 2 a hold |
+//! | 0x2f log | from u32le, owner signature (64) | start u32le, end u32le, log bytes |
 //!
 //! Installing (into the store or RAM) and removing an app with wallet paths wait for a hold of
 //! PB1 unless the device already has the app with the same rights (`Router::touch_needed`).
@@ -110,10 +111,14 @@ pub const OP_START: u8 = 0x2d;
 /// upload, before the commit) or a removal, to say so; the device decides again when the
 /// request itself comes.
 pub const OP_TOUCH_CHECK: u8 = 0x2e;
+/// Reads the diagnostics log (`diag.rs`) from a position on (owner-signed, with the store
+/// challenge): from u32le, signature [64] -> start u32le (`from`, or the oldest byte kept), end
+/// u32le (all bytes logged so far), up to `LOG_READ_MAX` bytes.
+pub const OP_LOG: u8 = 0x2f;
 /// Tiffin's firmware version, reported in the app list: `YYYY.MM.DD.N`, the date and that day's
 /// build number from 1. Bump N for every build that behaves differently (host tools gate features
 /// on it), even on the same day.
-pub const FIRMWARE_VERSION: &str = "2026.12.12.2";
+pub const FIRMWARE_VERSION: &str = "2026.12.12.3";
 const _: () = assert!(version_ok(FIRMWARE_VERSION.as_bytes()), "FIRMWARE_VERSION must be YYYY.MM.DD.N");
 /// `YYYY.MM.DD.N`: digits in groups of 4, 2, 2 and at least 1, N not starting with 0.
 const fn version_ok(v: &[u8]) -> bool {
@@ -177,6 +182,9 @@ fn manifest_at(p: &[u8], at: usize, rest: usize) -> Option<&[u8]> {
 /// Most bytes one `OP_STORE_READ` answers: with the status byte it must fit in a frame.
 pub const STORE_READ_MAX: usize = 1024;
 const _: () = assert!(1 + STORE_READ_MAX <= tiffin_frames::MAX_PAYLOAD);
+/// Most log bytes one `OP_LOG` answers.
+pub const LOG_READ_MAX: usize = 2000;
+const _: () = assert!(9 + LOG_READ_MAX <= tiffin_frames::MAX_PAYLOAD);
 
 pub const ST_OK: u8 = 0;
 pub const ST_BAD_REQUEST: u8 = 1;
@@ -661,6 +669,13 @@ impl Router {
             ),
             Some(&OP_RENAME) if p.len() == 129 => self.store_simple(store_op::RENAME, &p[1..], 0, 0),
             Some(&OP_USAGE) if p.len() == 1 => self.usage(),
+            Some(&OP_LOG) if p.len() == 69 => match self.keystore_store(store_op::LOG, |pg| pg[8..76].copy_from_slice(&p[1..69])) {
+                Ok(_) => {
+                    let (start, end, bytes) = self.log.read(u32::from_le_bytes(p[1..5].try_into().unwrap()), LOG_READ_MAX);
+                    [&[ST_OK][..], &start.to_le_bytes(), &end.to_le_bytes(), &bytes].concat()
+                }
+                Err(r) => store_status(r),
+            },
             Some(&OP_BOOT) if p.len() == 1 => self.store_simple(store_op::BOOT, &[store_op::BOOT_CHECK], 8, 1),
             Some(&OP_UNPAIR) if p.len() == 97 => self.store_simple(store_op::UNPAIR, &p[1..], 0, 0),
             Some(&OP_STORE_READ) if p.len() == 6 => match self.keystore_store(store_op::READ, |pg| {
