@@ -376,13 +376,12 @@ impl Router {
     /// Bytes 0x10-0x2f first: the app manager, store, setup and backup (manager.rs).
     fn router_request(&mut self, req: &Request, now: u64) -> Option<Vec<u8>> {
         if matches!(req.payload.first(), Some(0x10..=0x2f)) {
-            if !crate::manager::needs_touch(&req.payload) {
+            let Some(hold) = self.touch_needed(&req.payload) else {
                 return Some(own_reply(req.seq, &self.manager_request(&req.payload)));
-            }
+            };
             if self.touch_op.is_some() {
                 return Some(ok_reply(req.seq, &[crate::manager::ST_TOUCH_BUSY]));
             }
-            let hold = crate::manager::needs_hold(&req.payload);
             log::info!(
                 "manager: {} waits for a {}",
                 crate::manager::touch_op_name(&req.payload),

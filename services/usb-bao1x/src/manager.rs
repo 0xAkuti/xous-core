@@ -11,6 +11,10 @@
 //! | 0x12 commit | the developer-signed manifest (240, or 288 with wallet paths) | pid u8, identity (32) |
 //! | 0x13 unload | pid u8 | — |
 //! | 0x2d start | identity (32) of a kept app that isn't running | pid u8, identity (32) |
+//! | 0x2e touch check | a request | 0 none, 1 a touch, 2 a hold |
+//!
+//! Installing (into the store or RAM) and removing an app with wallet paths wait for a hold of
+//! PB1 unless the device already has the app with the same rights (`Router::touch_needed`).
 //!
 //! The image is the loader's form of the app (`"TFNI"`, entry, sections, data; host:
 //! `tiffin-sign-app image`). On commit the manager hashes it exactly as the boot loader hashes an
@@ -20,7 +24,8 @@
 //! already running) does the manager send "go" and the app's own code start. So a reused PID
 //! never runs a single instruction with the previous app's identity.
 //!
-//! Who may load: anyone who can open the frames interface (the host tool asks the owner).
+//! Who may load: anyone who can open the frames interface, after a hold for a new app or new
+//! rights (the host tool asks the owner).
 //! Runtime apps can only get `keys`, `usb-frames`, `user-presence`, `fido`.
 
 use keystore_api::tiffin::{STORE_CHUNK, STORE_LIST_ENTRY, StoreResult, store_op};
@@ -100,10 +105,15 @@ pub const OP_BOOT: u8 = 0x2c;
 /// Starts a kept app that isn't running (stopped, or ended): identity [32] -> pid u8, identity
 /// [32]. Anyone may, as with unload: the app is installed and would start at the next boot anyway.
 pub const OP_START: u8 = 0x2d;
+/// What a request would wait for, without running it: the request -> 0 nothing, 1 a touch, 2 a
+/// hold (`Router::touch_needed`). Host tools ask before an install, a load into RAM (after the
+/// upload, before the commit) or a removal, to say so; the device decides again when the
+/// request itself comes.
+pub const OP_TOUCH_CHECK: u8 = 0x2e;
 /// Tiffin's firmware version, reported in the app list: `YYYY.MM.DD.N`, the date and that day's
 /// build number from 1. Bump N for every build that behaves differently (host tools gate features
 /// on it), even on the same day.
-pub const FIRMWARE_VERSION: &str = "2026.12.12.1";
+pub const FIRMWARE_VERSION: &str = "2026.12.12.2";
 const _: () = assert!(version_ok(FIRMWARE_VERSION.as_bytes()), "FIRMWARE_VERSION must be YYYY.MM.DD.N");
 /// `YYYY.MM.DD.N`: digits in groups of 4, 2, 2 and at least 1, N not starting with 0.
 const fn version_ok(v: &[u8]) -> bool {
@@ -183,9 +193,19 @@ pub const ST_NO_TOUCH: u8 = 8;
 pub const ST_TOUCH_BUSY: u8 = 9;
 /// Refused on the device (a touch of the refuse pad, PC1).
 pub const ST_TOUCH_REFUSED: u8 = 10;
+/// A wallet path of the app overlaps one of another app, running or installed: a branch of the
+/// seed belongs to one app (Tiffin docs: Wallets).
+pub const ST_WALLET_TAKEN: u8 = 11;
 
-/// Whether a manager request needs a touch before it runs (`Router::router_request`).
-pub fn needs_touch(p: &[u8]) -> bool {
+/// Whether `new` may do something `old` (the same app, installed) may not: a permission, or a
+/// wallet path that none of `old`'s covers. Its RAM is not a right.
+fn adds_rights(old: &tiffin_manifest::Manifest, new: &tiffin_manifest::Manifest) -> bool {
+    new.permissions & !old.permissions != 0 || new.wallets().any(|w| !old.wallets().any(|o| o.covers(w.curve, w.indexes())))
+}
+
+/// Whether a manager request needs a touch before it runs, whatever the device holds
+/// (`Router::touch_needed` adds installs and removals).
+fn needs_touch(p: &[u8]) -> bool {
     matches!(
         (p.first(), p.len()),
         (Some(&OP_SETUP), SETUP_LEN)
@@ -199,7 +219,7 @@ pub fn needs_touch(p: &[u8]) -> bool {
 
 /// Whether that touch must be a hold (`presence::HOLD_MS`): what gives a computer control,
 /// erases, or replaces data. A quick tap meant for something else can't approve these.
-pub fn needs_hold(p: &[u8]) -> bool {
+fn needs_hold(p: &[u8]) -> bool {
     matches!(p.first(), Some(&OP_PAIR) | Some(&OP_RESET) | Some(&OP_RESTORE_COMMIT) | Some(&OP_BOOT))
 }
 
@@ -210,6 +230,8 @@ pub fn touch_op_name(p: &[u8]) -> &'static str {
         Some(&OP_PAIR) => "pairing",
         Some(&OP_WIPE_DATA) => "deleting app data",
         Some(&OP_BOOT) => "changing how it starts",
+        Some(&OP_PERSIST_STREAM) | Some(&OP_COMMIT) => "installing an app",
+        Some(&OP_FORGET) => "removing an app",
         Some(&OP_SETUP) if p.get(1) == Some(&keystore_api::tiffin::setup::mode::VERIFY) => "checking the recovery phrase",
         _ => "setup",
     }
@@ -517,6 +539,50 @@ fn trampoline(entry: u32) -> [u32; 9] {
 fn status(s: u8) -> Vec<u8> { vec![s] }
 
 impl Router {
+    /// Whether a manager request waits for a touch before it runs: `None` if not, else whether
+    /// the touch must be a hold. Besides the fixed list (`needs_touch`): installing an app into
+    /// the store or RAM (`install_needs_hold`), and removing one that has wallet paths. The owner
+    /// signature a store install carries proves a paired computer asked; the hold, that a person
+    /// did (malware on that computer has its key too).
+    pub(crate) fn touch_needed(&mut self, p: &[u8]) -> Option<bool> {
+        if needs_touch(p) {
+            return Some(needs_hold(p));
+        }
+        let hold = match p.first() {
+            Some(&OP_PERSIST_STREAM) => manifest_at(p, 129, 8).is_some_and(|m| self.install_needs_hold(m, false)),
+            // a load into RAM; a commit after a store install runs what the hold approved
+            Some(&OP_COMMIT) if self.upload.is_some() => {
+                manifest_at(p, 1, 0).is_some_and(|m| self.install_needs_hold(m, true))
+            }
+            Some(&OP_FORGET) if p.len() == 97 => self.stored().iter().any(|(_, _, m)| {
+                tiffin_manifest::Manifest::parse(m)
+                    .is_ok_and(|m| m.identity::<sha2::Sha512>()[..] == p[1..33] && m.wallets().next().is_some())
+            }),
+            _ => false,
+        };
+        hold.then_some(true)
+    }
+
+    /// Whether installing `manifest` needs a hold: an app that isn't installed, an update that
+    /// adds a permission or wallet path (`adds_rights`), or (`ram`: loaded into RAM, which the
+    /// key service doesn't check for a rollback) an older version than the installed one. An
+    /// update with nothing new needs none. A manifest that doesn't parse needs one too (it is
+    /// refused after).
+    fn install_needs_hold(&mut self, manifest: &[u8], ram: bool) -> bool {
+        let Ok(new) = tiffin_manifest::Manifest::parse(manifest) else { return true };
+        let ident = new.identity::<sha2::Sha512>();
+        let old = self
+            .stored()
+            .into_iter()
+            .filter_map(|(_, _, m)| tiffin_manifest::Manifest::parse(&m).ok())
+            .filter(|m| m.identity::<sha2::Sha512>() == ident)
+            .max_by_key(|m| m.app_version);
+        match old {
+            None => true,
+            Some(old) => adds_rights(&old, &new) || (ram && new.app_version < old.app_version),
+        }
+    }
+
     /// A manager request (router target `-`, first byte 0x10..=0x13).
     pub fn manager_request(&mut self, p: &[u8]) -> Vec<u8> {
         match p.first() {
@@ -577,6 +643,9 @@ impl Router {
                 Ok((pid, identity)) => [&[ST_OK, pid][..], &identity].concat(),
                 Err(s) => status(s),
             },
+            Some(&OP_TOUCH_CHECK) if p.len() > 1 && p[1] != OP_TOUCH_CHECK => {
+                vec![ST_OK, self.touch_needed(&p[1..]).map_or(0, |hold| 1 + hold as u8)]
+            }
             Some(&OP_LOCK) if p.len() == 1 => {
                 let n = self.fido.lock();
                 log::info!("manager: lock closed {} touch windows", n);
@@ -660,6 +729,8 @@ impl Router {
             OP_RESTORE_COMMIT => self.store_simple(store_op::RESTORE_COMMIT, &p[1..65], 0, 0),
             OP_PAIR => self.store_simple(store_op::PAIR, &p[1..], 0, 0),
             OP_WIPE_DATA => self.store_simple(store_op::WIPE_DATA, &p[1..97], 0, 0),
+            // installs and removals (`touch_needed`) run as without a touch
+            OP_PERSIST_STREAM | OP_COMMIT | OP_FORGET => self.manager_request(p),
             OP_BOOT => {
                 // restarting into boot1 (signed as that): it must wait there
                 let mode = p[1];
@@ -721,7 +792,10 @@ impl Router {
             Err(why) => {
                 log::warn!("manager: key service refused PID {}: {:?}", pid, why);
                 kill(pid);
-                return Err(ST_REFUSED);
+                return Err(match why {
+                    keystore_api::tiffin::RegisterResult::WalletTaken => ST_WALLET_TAKEN,
+                    _ => ST_REFUSED,
+                });
             }
         };
         Ok(self.go(pid, cid, identity, &layout))
@@ -755,10 +829,10 @@ impl Router {
         let identity = match started.as_ref().map(|pg| keystore_api::tiffin::Identity::read(&pg[16..])) {
             Ok(Some(id)) if id.verified() => id.identity,
             other => {
-                log::warn!("manager: key service didn't start stored app {} as PID {}: {:?}", slot, pid, other.err());
+                log::warn!("manager: key service didn't start stored app {} as PID {}: {:?}", slot, pid, other.as_ref().err());
                 kill(pid);
                 self.keystore_unregister(pid);
-                return Err(ST_REFUSED);
+                return Err(if matches!(other, Err(StoreResult::WalletTaken)) { ST_WALLET_TAKEN } else { ST_REFUSED });
             }
         };
         log::info!("manager: stored app {} runs its first {} k from the store", slot, layout.mapped() / 1024);
