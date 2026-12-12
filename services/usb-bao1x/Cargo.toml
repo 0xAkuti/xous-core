@@ -66,6 +66,12 @@ bao1x = []
 # descriptor (usage page 0xFFA0), carrying Ledger's APDU framing too (src/demux.rs), for the
 # Tiffin `eth` app (Tiffin docs/eth.md).
 ledger-compat = ["board-dabao"]
+# dabao: a development (bench) build, for a board on a test bridge (Tiffin docs: Build the
+# firmware, "Release and bench builds"): the USB serial console port, and the console's simulated touches
+# (`PresenceSimulate`), with which whoever reaches the port approves anything. Never in a
+# release: `tools/firmware-release` refuses it. xtask turns it on for a dabao build that
+# includes dabao-console.
+bench = ["board-dabao"]
 board-baosec = [
     "utralib/bao1x",
     "utralib/std",

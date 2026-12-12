@@ -454,8 +454,11 @@ impl Router {
             )
             .ok();
         }
-        // the firmware: "- firmware version build", and whether boot1 waits: "- bootwait 0|1"
-        writeln!(text, "- firmware {} {}", crate::manager::FIRMWARE_VERSION, crate::manager::FIRMWARE_BUILD).ok();
+        // the firmware: "- firmware version build", with " bench" for a bench build
+        // (`manager::FIRMWARE_PROFILE`), and whether boot1 waits: "- bootwait 0|1"
+        let id = crate::manager::firmware_id();
+        let id = id.strip_prefix("tiffin-firmware ").unwrap_or(id);
+        writeln!(text, "- firmware {}", id.strip_suffix(" release").unwrap_or(id)).ok();
         if let Ok(pg) = self.keystore_store(keystore_api::tiffin::store_op::BOOT, |pg| {
             pg[8] = keystore_api::tiffin::store_op::BOOT_CHECK
         }) {

@@ -1043,6 +1043,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let (name, region) = crate::builder::region_from_name(&app, LoaderRegion::Flash);
                 builder.add_app(name, region);
             }
+            // Tiffin: the console comes only with a bench build (its serial port and simulated
+            // touches, usb-bao1x feature `bench`); a build without it is a release
+            if get_cratespecs().iter().any(|a| a == "dabao-console") {
+                builder.add_feature("usb-bao1x/bench");
+            }
         }
 
         // ------ ARM hardware image configs ------

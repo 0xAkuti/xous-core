@@ -103,7 +103,7 @@ pub const OP_START: u8 = 0x2d;
 /// Tiffin's firmware version, reported in the app list: `YYYY.MM.DD.N`, the date and that day's
 /// build number from 1. Bump N for every build that behaves differently (host tools gate features
 /// on it), even on the same day.
-pub const FIRMWARE_VERSION: &str = "2026.12.10.1";
+pub const FIRMWARE_VERSION: &str = "2026.12.12.1";
 const _: () = assert!(version_ok(FIRMWARE_VERSION.as_bytes()), "FIRMWARE_VERSION must be YYYY.MM.DD.N");
 /// `YYYY.MM.DD.N`: digits in groups of 4, 2, 2 and at least 1, N not starting with 0.
 const fn version_ok(v: &[u8]) -> bool {
@@ -123,6 +123,40 @@ const fn version_ok(v: &[u8]) -> bool {
 pub const FIRMWARE_BUILD: &str = "ledger";
 #[cfg(not(feature = "ledger-compat"))]
 pub const FIRMWARE_BUILD: &str = "default";
+/// `bench`: a development build with the serial console and its simulated touches (feature
+/// `bench`); `release` otherwise. The app list names only `bench`.
+#[cfg(feature = "bench")]
+pub const FIRMWARE_PROFILE: &str = "bench";
+#[cfg(not(feature = "bench"))]
+pub const FIRMWARE_PROFILE: &str = "release";
+
+/// Version, build and profile as one string in the firmware image, where `tools/firmware-release`
+/// finds them: `tiffin-firmware VERSION BUILD PROFILE` and a zero byte. Kept by `firmware_id`.
+static FIRMWARE_ID: [u8; FIRMWARE_ID_LEN] = firmware_id_bytes();
+const FIRMWARE_ID_LEN: usize = 16 + FIRMWARE_VERSION.len() + 1 + FIRMWARE_BUILD.len() + 1 + FIRMWARE_PROFILE.len() + 1;
+const fn firmware_id_bytes() -> [u8; FIRMWARE_ID_LEN] {
+    let mut out = [0u8; FIRMWARE_ID_LEN];
+    let parts: [&[u8]; 6] =
+        [b"tiffin-firmware ", FIRMWARE_VERSION.as_bytes(), b" ", FIRMWARE_BUILD.as_bytes(), b" ", FIRMWARE_PROFILE.as_bytes()];
+    let mut at = 0;
+    let mut p = 0;
+    while p < parts.len() {
+        let mut i = 0;
+        while i < parts[p].len() {
+            out[at] = parts[p][i];
+            at += 1;
+            i += 1;
+        }
+        p += 1;
+    }
+    out
+}
+/// The image's version string (`FIRMWARE_ID`, without its zero byte). Reading it here keeps the
+/// static in the image.
+pub fn firmware_id() -> &'static str {
+    let b: &'static [u8] = core::hint::black_box(&FIRMWARE_ID[..]);
+    core::str::from_utf8(&b[..b.len() - 1]).unwrap_or("")
+}
 /// `OP_PERSIST_STREAM`'s length with a manifest of `n` bytes.
 const fn stream_len(n: usize) -> usize { 1 + 64 + 64 + n + 8 }
 

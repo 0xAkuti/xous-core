@@ -86,7 +86,7 @@ impl<'a> Bao1xUsb<'a> {
     ) -> Self {
         // dabao: the Tiffin frames interface takes the keyboard's endpoints. Allocated first, it is
         // interface 0 (as bridge/99-dabao.rules expects); FIDO is 1, the console serial port 2
-        // (docs/usb-router.md)
+        // (docs/usb-router.md), in bench builds only
         #[cfg(all(feature = "board-dabao", not(feature = "ledger-compat")))]
         let tiffin_hid = crate::tiffin_hid::RawTiffin::new(usb_alloc);
         // ledger-compat: the same interface, with a Ledger's report descriptor (usage page
@@ -487,12 +487,18 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
 
                 let device = usb.device.borrow_mut();
                 let class = usb.class.borrow_mut();
+                #[cfg(any(feature = "bench", not(feature = "board-dabao")))]
                 let serial = usb.serial_port.borrow_mut();
-                #[cfg(feature = "board-dabao")]
+                // a dabao release has no serial port: its class is never polled, so the host
+                // never sees the interface (bench builds keep it for the console)
+                #[cfg(feature = "bench")]
                 let polled = device.poll(&mut [class, serial as &mut dyn UsbClass<_>, &mut usb.tiffin_hid]);
+                #[cfg(all(feature = "board-dabao", not(feature = "bench")))]
+                let polled = device.poll(&mut [class, &mut usb.tiffin_hid]);
                 #[cfg(not(feature = "board-dabao"))]
                 let polled = device.poll(&mut [class, serial as &mut dyn UsbClass<_>]);
                 if polled {
+                    #[cfg(any(feature = "bench", not(feature = "board-dabao")))]
                     if let Ok(count) = serial.read(&mut usb.serial_rx) {
                         xous::try_send_message(
                             usb.conn,

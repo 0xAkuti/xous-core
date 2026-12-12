@@ -672,7 +672,8 @@ pub(crate) fn main_hw() -> ! {
                 router.presence_wait(&mut msg_opt, pid, tt.elapsed_ms());
                 set_ticking(router.ticking());
             }
-            #[cfg(feature = "board-dabao")]
+            // bench builds only: whoever reaches the serial console approves anything
+            #[cfg(feature = "bench")]
             Opcode::PresenceSimulate => {
                 use crate::presence::Simulated;
                 let what = match msg.body.scalar_message().map_or(0, |m| m.arg1) {
