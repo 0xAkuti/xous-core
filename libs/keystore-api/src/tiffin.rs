@@ -438,6 +438,8 @@ pub enum RegisterResult {
     /// Not allowed: a boot PID, system permissions, or the identity is already running.
     Refused = 2,
     BadInput = 3,
+    /// A wallet path of the manifest overlaps one of another app, running or installed.
+    WalletTaken = 4,
     NoAnswer = 0xffff_ffff,
 }
 
@@ -448,6 +450,7 @@ impl RegisterResult {
             1 => Self::BadManifest,
             2 => Self::Refused,
             3 => Self::BadInput,
+            4 => Self::WalletTaken,
             _ => Self::NoAnswer,
         }
     }
@@ -955,6 +958,8 @@ pub enum StoreResult {
     WrongDevice = 15,
     /// Verify: the phrase is not the device's.
     WrongPhrase = 16,
+    /// A wallet path of the manifest overlaps one of another app, running or installed.
+    WalletTaken = 17,
     NoAnswer = 0xffff_ffff,
 }
 
@@ -979,6 +984,7 @@ impl StoreResult {
             NoMaster,
             WrongDevice,
             WrongPhrase,
+            WalletTaken,
         ]
             .into_iter()
             .find(|r| *r as u32 == v)

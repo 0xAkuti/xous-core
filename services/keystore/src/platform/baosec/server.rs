@@ -313,7 +313,8 @@ pub fn keystore(sid: SID) -> ! {
                 if let Some(mem) = msg.body.memory_message_mut() {
                     let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
                     if page.len() >= keystore_api::tiffin::RegisterOp::LEN {
-                        super::tiffin::register(&mut tiffin_apps, &mut tiffin_runtime, page);
+                        let stored = app_store.as_ref().map(|s| s.manifests()).unwrap_or_default();
+                        super::tiffin::register(&mut tiffin_apps, &mut tiffin_runtime, &stored, page);
                     }
                 }
             }
@@ -365,15 +366,18 @@ pub fn keystore(sid: SID) -> ! {
                     } else if page.len() >= 4096 && page[4] == store_op::START {
                         // a stored app the manager started: check it, register it, map its code
                         use keystore_api::tiffin::{StoreResult, store_answer};
+                        let stored = app_store.manifests();
                         let r = match app_store.start_check(page) {
                             Err(r) => r,
                             Ok(start) => match super::tiffin::register_app(
                                 &mut tiffin_apps,
                                 &mut tiffin_runtime,
+                                &stored,
                                 start.pid,
                                 &start.code_hash,
                                 &start.manifest,
                             ) {
+                                Err(keystore_api::tiffin::RegisterResult::WalletTaken) => StoreResult::WalletTaken,
                                 Err(_) => StoreResult::Refused,
                                 Ok(id) => match app_store.start_map(&start) {
                                     Ok(_) => {
@@ -479,7 +483,7 @@ pub fn keystore(sid: SID) -> ! {
                     } else if page.len() >= 4096 {
                         let owners = store.tiffin_owners();
                         let names = store.tiffin_owner_names();
-                        app_store.handle(page, &mut rram, &owners, &names, |rram, i, k, name| {
+                        app_store.handle(page, &mut rram, &owners, &tiffin_apps, &names, |rram, i, k, name| {
                             // the key last when pairing (an unnamed key is still paired), first when unpairing
                             match k {
                                 Some(k) => store.set_tiffin_owner_name(rram, i, name) && store.set_tiffin_owner(rram, i, Some(k)),

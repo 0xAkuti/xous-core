@@ -364,11 +364,16 @@ impl AppStore {
     /// Forgets the app that ran as `pid`: its entry's pages may be written again.
     pub fn unpin(&mut self, pid: u8) { self.pinned.retain(|(p, _)| *p != pid); }
 
+    /// The installed apps' manifests (for `tiffin::wallet_taken`).
+    pub fn manifests(&self) -> Vec<Manifest> { self.entries().map(|(_, e)| e.manifest).collect() }
+
+    /// `running`: the apps that run now, whose wallet paths an app to install may not overlap.
     pub fn handle(
         &mut self,
         page: &mut [u8],
         rram: &mut Reram,
         owners: &Owners,
+        running: &[(u8, keystore_api::tiffin::Identity)],
         names: &[[u8; OWNER_NAME_LEN]; MAX_OWNERS],
         mut set_owner: impl FnMut(&mut Reram, usize, Option<&[u8; 32]>, &[u8; OWNER_NAME_LEN]) -> bool,
     ) {
@@ -443,7 +448,7 @@ impl AppStore {
                     }
                 }
             }
-            store_op::BEGIN => self.begin(page, rram, owners),
+            store_op::BEGIN => self.begin(page, rram, owners, running),
             store_op::WRITE => self.write(page, rram),
             store_op::COMMIT => self.commit(rram),
             store_op::REMOVE => self.remove(page, rram, owners),
@@ -490,7 +495,13 @@ impl AppStore {
         verify_owner(owners, op, &challenge, hash, sig)
     }
 
-    fn begin(&mut self, page: &[u8], rram: &mut Reram, owners: &Owners) -> StoreResult {
+    fn begin(
+        &mut self,
+        page: &[u8],
+        rram: &mut Reram,
+        owners: &Owners,
+        running: &[(u8, keystore_api::tiffin::Identity)],
+    ) -> StoreResult {
         self.session = None;
         use store_op::{BEGIN_HASH, BEGIN_IMAGE, BEGIN_PAD, BEGIN_SIG};
         let word = |at: usize| u32::from_le_bytes(page[at..at + 4].try_into().unwrap()) as usize;
@@ -513,6 +524,10 @@ impl AppStore {
         let same: Vec<(usize, Entry)> = self.entries().filter(|(_, e)| e.manifest.identity::<Sha512>() == ident).collect();
         if same.iter().any(|(_, e)| e.manifest.app_version > m.app_version) {
             return StoreResult::Rollback;
+        }
+        if let Some(other) = super::tiffin::wallet_taken(&m, running, &self.manifests()) {
+            log::warn!("app store: {} names a wallet path of {}; refused", String::from_utf8_lossy(m.app_id()), other);
+            return StoreResult::WalletTaken;
         }
         // a free directory entry and free pages; the old version is removed at commit, or now
         // if there is no room beside it (its pages stay unused while it runs)

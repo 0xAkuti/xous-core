@@ -34,6 +34,36 @@ fn wallets(id: &Identity) -> impl Iterator<Item = tiffin_manifest::WalletPath> +
     id.wallets.chunks_exact(tiffin_manifest::wallet::SLOT_LEN).filter_map(|s| tiffin_manifest::WalletPath::decode(s).ok().flatten())
 }
 
+/// Whether two wallet paths share a branch of the seed: the same curve, and one is the other or
+/// above it.
+fn paths_overlap(a: &tiffin_manifest::WalletPath, b: &tiffin_manifest::WalletPath) -> bool {
+    a.covers(b.curve, b.indexes()) || b.covers(a.curve, a.indexes())
+}
+
+/// The app id of another app whose wallet paths overlap those of `m`: one running (`apps`) or
+/// installed (`stored`). A branch of the seed belongs to one app at a time (Tiffin docs: Wallets),
+/// so a second app can't name it, whoever signed it and whatever the owner approved. The same
+/// identity (an update) is not another app.
+pub(crate) fn wallet_taken(m: &Manifest, apps: &[(u8, Identity)], stored: &[Manifest]) -> Option<String> {
+    let mine: Vec<tiffin_manifest::WalletPath> = m.wallets().collect();
+    if mine.is_empty() {
+        return None;
+    }
+    let ident = m.identity::<sha2::Sha512>();
+    let clash = |w: tiffin_manifest::WalletPath| mine.iter().any(|p| paths_overlap(p, &w));
+    for (_, id) in apps {
+        if id.verified() && id.identity != ident && wallets(id).any(clash) {
+            return Some(id.app_id().into());
+        }
+    }
+    for s in stored {
+        if s.identity::<sha2::Sha512>() != ident && s.wallets().any(clash) {
+            return Some(String::from_utf8_lossy(s.app_id()).into());
+        }
+    }
+    None
+}
+
 /// First page of the apps image after its signature block: the argument tags.
 const APPS_HEADER: usize = bao1x_api::offsets::dabao::APP_RRAM_START + bao1x_api::signatures::SIGBLOCK_LEN;
 const PAGE: usize = 4096;
@@ -107,22 +137,24 @@ pub fn load_identities() -> Vec<(u8, Identity)> {
 /// hash it computed; give it the identity in the developer-signed manifest. Refuses boot PIDs,
 /// system permissions (only the signed bundle may grant those) and an identity that is already
 /// running. A runtime entry for the same PID (a reused slot) is replaced.
-pub fn register(apps: &mut Vec<(u8, Identity)>, runtime: &mut Vec<u8>, page: &mut [u8]) {
+pub fn register(apps: &mut Vec<(u8, Identity)>, runtime: &mut Vec<u8>, stored: &[Manifest], page: &mut [u8]) {
     use keystore_api::tiffin::{RegisterOp, RegisterResult};
     let Some((pid, hash, mbytes)) = RegisterOp::parse(page) else {
         return RegisterOp::answer(page, RegisterResult::BadInput, None);
     };
-    match register_app(apps, runtime, pid, &hash, mbytes) {
+    match register_app(apps, runtime, stored, pid, &hash, mbytes) {
         Ok(id) => RegisterOp::answer(page, RegisterResult::Ok, Some(&id)),
         Err(r) => RegisterOp::answer(page, r, None),
     }
 }
 
 /// The checks and record of `TiffinRegisterApp`, also used for apps started from the store
-/// (`appstore.rs` `START`, with the hash computed here over the stored image).
+/// (`appstore.rs` `START`, with the hash computed here over the stored image). `stored`: the
+/// installed apps' manifests, whose wallet paths a new app may not overlap (`wallet_taken`).
 pub fn register_app(
     apps: &mut Vec<(u8, Identity)>,
     runtime: &mut Vec<u8>,
+    stored: &[Manifest],
     pid: u8,
     hash: &[u8; 64],
     mbytes: &[u8],
@@ -146,6 +178,11 @@ pub fn register_app(
     if apps.iter().any(|(p, other)| *p != pid && other.verified() && other.identity == id.identity) {
         log::warn!("register: {} is already running", id.app_id());
         return Err(RegisterResult::Refused);
+    }
+    let others: Vec<(u8, Identity)> = apps.iter().filter(|(p, _)| *p != pid).cloned().collect();
+    if let Some(other) = wallet_taken(&m, &others, stored) {
+        log::warn!("register: {} names a wallet path of {}; refused", id.app_id(), other);
+        return Err(RegisterResult::WalletTaken);
     }
     apps.retain(|(p, _)| *p != pid);
     apps.push((pid, id.clone()));
