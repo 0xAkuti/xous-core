@@ -697,6 +697,8 @@ pub const OWNER_OP_WIPE_DATA: u8 = 9; // hash = SHA-512(identity)
 pub const OWNER_OP_BOOT: u8 = 10; // hash = SHA-512(BOOT_DOMAIN || mode)
 pub const BOOT_DOMAIN: &[u8] = b"tiffin.boot.v1";
 pub const OWNER_OP_VERIFY_PHRASE: u8 = 11; // hash = SHA-512 of setup::signed_parts
+pub const OWNER_OP_LOG: u8 = 12; // hash = SHA-512(LOG_DOMAIN || from u32le)
+pub const LOG_DOMAIN: &[u8] = b"tiffin.log.v1";
 
 pub fn owner_message(op: u8, challenge: &[u8; 32], hash: &[u8; 64]) -> [u8; OWNER_MESSAGE_LEN] {
     const D: usize = OWNER_DOMAIN.len();
@@ -807,6 +809,9 @@ pub mod store_op {
     /// boot1 waits, for a restart into it that the app manager makes next (signed as itself)
     pub const BOOT_RESTART: u8 = 2;
     pub const BOOT_CHECK: u8 = 3;
+    /// Checks a paired computer's request to read the diagnostics log from a point on. in: from
+    /// u32 at 8, owner signature [64] at 12 over `OWNER_OP_LOG`. The app manager keeps the log.
+    pub const LOG: u8 = 26;
 }
 
 /// App data backup: the whole app data region, sealed in chunks under a key only a device with

@@ -456,6 +456,14 @@ pub fn keystore(sid: SID) -> ! {
                             (Err(e), _) => store_answer(page, e),
                             (Ok(()), Err(_)) => store_answer(page, StoreResult::WriteError),
                         }
+                    } else if page.len() >= 4096 && page[4] == store_op::LOG {
+                        // reading the diagnostics log: owner-signed; the app manager holds the log
+                        use keystore_api::tiffin::{LOG_DOMAIN, OWNER_OP_LOG, store_answer};
+                        use sha2::Digest;
+                        let owners = store.tiffin_owners();
+                        let hash: [u8; 64] = sha2::Sha512::digest([LOG_DOMAIN, &page[8..12]].concat()).into();
+                        let r = app_store.check_owner(&owners, OWNER_OP_LOG, &hash, &page[12..76]);
+                        store_answer(page, r.err().unwrap_or(keystore_api::tiffin::StoreResult::Ok));
                     } else if page.len() >= 4096 && page[4] == store_op::USAGE {
                         use keystore_api::tiffin::{StoreResult, store_answer};
                         let (have, used, apps) = app_store.usage();
