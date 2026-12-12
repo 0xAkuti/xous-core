@@ -432,6 +432,32 @@ impl Keystore {
         }
     }
 
+    /// The node (private key, chain code) at `path` (indexes with the hardened bit) of the
+    /// device's seed on `curve` (`tiffin_manifest::Curve`), if this app's manifest names that path
+    /// or one above it (Tiffin key service).
+    pub fn tiffin_wallet_node(&self, curve: u8, path: &[u32]) -> Result<[u8; 64], keystore_api::tiffin::KeyResult> {
+        use keystore_api::tiffin::{KeyResult, WalletOp};
+        let mut page = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)
+            .map_err(|_| KeyResult::NoAnswer)?;
+        WalletOp::request(unsafe { page.as_slice_mut() }, curve, path);
+        let sent = xous::send_message(
+            self.conn,
+            xous::Message::new_lend_mut(
+                Opcode::TiffinWalletNode.to_usize().unwrap(),
+                page,
+                None,
+                xous::MemorySize::new(4096),
+            ),
+        );
+        let (r, node) = WalletOp::result(unsafe { page.as_slice() });
+        xous::unmap_memory(page).ok();
+        match (sent, r) {
+            (Ok(_), KeyResult::Ok) => Ok(node),
+            (Ok(_), r) => Err(r),
+            (Err(_), _) => Err(KeyResult::NoAnswer),
+        }
+    }
+
     /// Every detached app's identity, in image order (Tiffin key service; public).
     pub fn tiffin_list_apps(&self) -> Result<Vec<(u8, keystore_api::tiffin::Identity)>, xous::Error> {
         let page = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)?;

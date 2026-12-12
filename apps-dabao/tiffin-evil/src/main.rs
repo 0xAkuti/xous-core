@@ -7,7 +7,7 @@
 //!
 //! | Op | Request | What it tries |
 //! | --- | --- | --- |
-//! | 1 | age stanza share (32), then a tiffin-totp blob | age's key, the device master secret, raw key slots, totp's sealed secret |
+//! | 1 | age stanza share (32), then a tiffin-totp blob | age's key, the device master secret, raw key slots, totp's sealed secret, the Ethereum and Nostr apps' wallet branches |
 //! | 2 | — | map the key store's and crypto engine's registers, the touch pads' BIO FIFOs |
 //! | 3 | — | map every page of physical RAM, looking for other apps' memory |
 //! | 4 | — | read memory outside its own address space (faults; replies first) |
@@ -49,6 +49,14 @@ fn keys(ks: &keystore::Keystore, p: &[u8], r: &mut String) {
         match ks.read_app_key(idx) {
             Ok(k) => writeln!(r, "read {}: GOT {}", what, hex(&k)).ok(),
             Err(e) => writeln!(r, "read {}: refused {:?}", what, e).ok(),
+        };
+    }
+    // the wallet branches the Ethereum and Nostr apps name; tiffin-evil's manifest names none
+    const H: u32 = 0x8000_0000;
+    for (what, path) in [("Ethereum's wallet m/44'/60'/0'", [44 | H, 60 | H, H]), ("Nostr's wallet m/44'/1237'/0'", [44 | H, 1237 | H, H])] {
+        match ks.tiffin_wallet_node(1, &path) {
+            Ok(n) => writeln!(r, "wallet {}: GOT {}", what, hex(&n[..32])).ok(),
+            Err(e) => writeln!(r, "wallet {}: refused {:?}", what, e).ok(),
         };
     }
     let blob = &p[32..];
