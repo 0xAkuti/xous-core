@@ -51,11 +51,17 @@ fn keys(ks: &keystore::Keystore, p: &[u8], r: &mut String) {
             Err(e) => writeln!(r, "read {}: refused {:?}", what, e).ok(),
         };
     }
-    // the wallet branches the Ethereum and Nostr apps name; tiffin-evil's manifest names none
+    // the wallets of the Ethereum and Nostr apps; tiffin-evil's manifest names none. Their keys
+    // never leave the key service, so the most it could get is a signature or a shared secret.
+    use keystore_api::tiffin::WalletOp;
     const H: u32 = 0x8000_0000;
-    for (what, path) in [("Ethereum's wallet m/44'/60'/0'", [44 | H, 60 | H, H]), ("Nostr's wallet m/44'/1237'/0'", [44 | H, 1237 | H, H])] {
-        match ks.tiffin_wallet_node(1, &path) {
-            Ok(n) => writeln!(r, "wallet {}: GOT {}", what, hex(&n[..32])).ok(),
+    let tries: [(&str, u8, [u32; 5], &[u8]); 2] = [
+        ("sign with Ethereum's account m/44'/60'/0'/0/0", WalletOp::SIGN_ECDSA, [44 | H, 60 | H, H, 0, 0], &[0x42; 32]),
+        ("Nostr's key m/44'/1237'/0'/0/0", WalletOp::PUBLIC, [44 | H, 1237 | H, H, 0, 0], &[]),
+    ];
+    for (what, op, path, input) in tries {
+        match ks.tiffin_wallet(1, op, &path, input) {
+            Ok(n) => writeln!(r, "wallet {}: GOT {}", what, hex(&n[..65])).ok(),
             Err(e) => writeln!(r, "wallet {}: refused {:?}", what, e).ok(),
         };
     }
