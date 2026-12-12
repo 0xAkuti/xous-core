@@ -4,7 +4,8 @@
 //! other wallets make from the same words.
 //!
 //! The key service runs this once per start (the seed is stored; the words never are) and for
-//! each `TiffinWalletNode` request. No passphrase ("25th word"). `no_std`, no allocation.
+//! each `TiffinWallet` request: on secp256k1 ([`k1`]) it hands out public keys, signatures and
+//! shared secrets, never a private key. No passphrase ("25th word"). `no_std`, no allocation.
 
 #![no_std]
 
@@ -221,6 +222,91 @@ fn p256_child(chain: &[u8], key: &[u8; 32], i: &[u8; 4], mut out: Zeroizing<[u8;
     }
 }
 
+/// secp256k1 keys at any path (BIP32: hardened and normal steps) and what the key service does
+/// with them for a wallet app: public keys, ECDSA and BIP340 signatures, ECDH. The private key
+/// stays here.
+pub mod k1 {
+    use k256::elliptic_curve::sec1::ToEncodedPoint;
+    use k256::elliptic_curve::PrimeField;
+    use k256::{FieldBytes, NonZeroScalar, ProjectivePoint, PublicKey, Scalar, SecretKey};
+    use zeroize::Zeroizing;
+
+    use super::{hmac512, HARDENED};
+
+    /// A key and its chain code.
+    pub struct Key {
+        secret: SecretKey,
+        chain: Zeroizing<[u8; 32]>,
+    }
+
+    /// The key at `path` (indexes with the hardened bit for hardened steps) below the master key
+    /// of `seed`, or None in the (2^-127) case of an invalid step.
+    pub fn key(seed: &[u8], path: &[u32]) -> Option<Key> {
+        let i = hmac512(b"Bitcoin seed", &[seed]);
+        let mut k: NonZeroScalar = Option::from(NonZeroScalar::from_repr(FieldBytes::clone_from_slice(&i[..32])))?;
+        let mut chain = Zeroizing::new([0u8; 32]);
+        chain.copy_from_slice(&i[32..]);
+        for &step in path {
+            let i = if step & HARDENED != 0 {
+                let kb = Zeroizing::new(k.to_bytes());
+                hmac512(&chain[..], &[&[0u8], &kb[..], &step.to_be_bytes()])
+            } else {
+                let public = SecretKey::from(k).public_key().to_encoded_point(true);
+                hmac512(&chain[..], &[public.as_bytes(), &step.to_be_bytes()])
+            };
+            let il: Scalar = Option::from(Scalar::from_repr(FieldBytes::clone_from_slice(&i[..32])))?;
+            k = Option::from(NonZeroScalar::new(il + *k))?;
+            chain.copy_from_slice(&i[32..]);
+        }
+        Some(Key { secret: SecretKey::from(k), chain })
+    }
+
+    impl Key {
+        /// The public key, uncompressed (SEC1, 65 bytes).
+        pub fn public(&self) -> [u8; 65] {
+            self.secret.public_key().to_encoded_point(false).as_bytes().try_into().expect("65 bytes")
+        }
+
+        /// The chain code: with the public key, what wallets call the extended public key.
+        pub fn chain_code(&self) -> [u8; 32] { *self.chain }
+
+        #[cfg(test)]
+        pub(crate) fn secret_for_tests(&self) -> [u8; 32] { self.secret.to_bytes().into() }
+
+        /// ECDSA of a 32-byte hash (RFC 6979 nonce, low s): r || s, and the recovery id.
+        pub fn sign_ecdsa(&self, hash: &[u8; 32]) -> Option<([u8; 64], u8)> {
+            let key = k256::ecdsa::SigningKey::from(&self.secret);
+            let (sig, rec) = key.sign_prehash_recoverable(hash).ok()?;
+            Some((sig.to_bytes().into(), rec.to_byte()))
+        }
+
+        /// BIP340 Schnorr signature of a 32-byte message with the x-only key (`aux`: fresh random
+        /// bytes, as BIP340 recommends).
+        pub fn sign_schnorr(&self, msg: &[u8; 32], aux: &[u8; 32]) -> Option<[u8; 64]> {
+            let bytes = Zeroizing::new(self.secret.to_bytes());
+            let key = k256::schnorr::SigningKey::from_bytes(&bytes[..]).ok()?;
+            key.sign_raw(msg, aux).ok().map(|s| s.to_bytes())
+        }
+
+        /// The x coordinate of the point shared with `peer`: SEC1 (33 or 65 bytes) or x-only (32
+        /// bytes, the even point, as BIP340 and Nostr write keys).
+        pub fn ecdh(&self, peer: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+            let mut sec1 = [2u8; 33];
+            let peer = if peer.len() == 32 {
+                sec1[1..].copy_from_slice(peer);
+                PublicKey::from_sec1_bytes(&sec1).ok()?
+            } else {
+                PublicKey::from_sec1_bytes(peer).ok()?
+            };
+            let shared = (ProjectivePoint::from(*peer.as_affine()) * *self.secret.to_nonzero_scalar()).to_affine();
+            let point = shared.to_encoded_point(false);
+            let mut x = Zeroizing::new([0u8; 32]);
+            x.copy_from_slice(point.x()?);
+            Some(x)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -265,6 +351,78 @@ mod tests {
             "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4"
         );
         assert!(seed(&[0u8; 15]).is_none() && seed(&[0u8; 36]).is_none() && seed(&[0u8; 18]).is_none());
+    }
+
+    #[test]
+    fn k1_paths_with_normal_steps() {
+        // BIP32 test vector 1: seed 000102...0f, chain m/0H/1/2H/2/1000000000
+        let seed = unhex("000102030405060708090a0b0c0d0e0f");
+        let h = HARDENED;
+        let cases: &[(&[u32], &str, &str)] = &[
+            (&[], "e8f32e723decf4051aefac8e2c93c9c5b214313817cdb01a1494b917c8436b35", "873dff81c02f525623fd1fe5167eac3a55a049de3d314bb42ee227ffed37d508"),
+            (&[h, 1], "3c6cb8d0f6a264c91ea8b5030fadaa8e538b020f0a387421a12de9319dc93368", "2a7857631386ba23dacac34180dd1983734e444fdbf774041578e9b6adb37c19"),
+            (&[h, 1, h | 2, 2, 1_000_000_000], "471b76e389e528d6de6d816857e012c5455051cad6660850e58372a6c3e6e7c8", "c783e67b921d2beb8f6b389cc646d7263b4145701dadd2161548a8b078e65e9e"),
+        ];
+        for (path, key, chain) in cases {
+            let k = k1::key(&seed, path).unwrap();
+            assert_eq!(hex(&k.secret_for_tests()), *key, "{:?}", path);
+            assert_eq!(hex(&k.chain_code()), *chain);
+        }
+        // the master's public key, compressed: 0339a36013...
+        let p = k1::key(&seed, &[]).unwrap().public();
+        assert_eq!(hex(&p[1..33]), "39a36013301597daef41fbe593a02cc513d0b55527ec2df1050e2e8ff49c85c2");
+        assert_eq!(p[64] & 1, 1);
+    }
+
+    /// The entropy of a 12-word phrase.
+    fn entropy_of(phrase: &str) -> Vec<u8> {
+        let bits: String = phrase
+            .split(' ')
+            .map(|w| std::format!("{:011b}", WORDS.lines().position(|x| x == w).unwrap()))
+            .collect();
+        (0..16).map(|i| u8::from_str_radix(&bits[8 * i..8 * i + 8], 2).unwrap()).collect()
+    }
+
+    #[test]
+    fn k1_nip06() {
+        // NIP-06's first test vector: m/44'/1237'/0'/0/0
+        let e = entropy_of("leader monkey parrot ring guide accident before fence cannon height naive bean");
+        let s = seed(&e).unwrap();
+        let h = HARDENED;
+        let k = k1::key(&s[..], &[44 | h, 1237 | h, h, 0, 0]).unwrap();
+        assert_eq!(hex(&k.secret_for_tests()), "7f7ff03d123792d6ac594bfa67bf6d0c0ab55b6b1fdb6249303fe861f1ccba9a");
+        assert_eq!(hex(&k.public()[1..33]), "17162c921dc4d2518f9a101db33695df1afb56ab82f5ff3e5da6eec3ca5cd917");
+    }
+
+    #[test]
+    fn k1_signatures_and_ecdh() {
+        use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+        let s = seed(&[0u8; 16]).unwrap();
+        let h = HARDENED;
+        let k = k1::key(&s[..], &[44 | h, 60 | h, h, 0, 0]).unwrap();
+        let public = k.public();
+        let hash = [7u8; 32];
+        let (sig, rec) = k.sign_ecdsa(&hash).unwrap();
+        let sig = Signature::from_slice(&sig).unwrap();
+        assert!(sig.normalize_s().is_none(), "low s");
+        let back = VerifyingKey::recover_from_prehash(&hash, &sig, RecoveryId::from_byte(rec).unwrap()).unwrap();
+        assert_eq!(back.to_encoded_point(false).as_bytes(), &public[..]);
+        // the same key as the app derived before: "abandon ... about" m/44'/60'/0'/0/0 is
+        // 0x9858EfFD232B4033E47d90003D41EC34EcaEda94
+        use sha3::Digest as _;
+        let addr = &sha3::Keccak256::digest(&public[1..])[12..];
+        assert_eq!(hex(addr), "9858effd232b4033e47d90003d41ec34ecaeda94");
+        // BIP340
+        let sig = k.sign_schnorr(&hash, &[1u8; 32]).unwrap();
+        let vk = k256::schnorr::VerifyingKey::from_bytes(&public[1..33]).unwrap();
+        vk.verify_raw(&hash, &k256::schnorr::Signature::try_from(&sig[..]).unwrap()).unwrap();
+        // ECDH is the same both ways, and x-only peers are the even point
+        let other = k1::key(&s[..], &[44 | h, 1237 | h, h, 0, 0]).unwrap();
+        let (a, b) = (k.ecdh(&other.public()).unwrap(), other.ecdh(&public).unwrap());
+        assert_eq!(*a, *b);
+        let even = if other.public()[64] & 1 == 0 { k.ecdh(&other.public()[1..33]).unwrap() } else { a.clone() };
+        assert_eq!(*even, *a);
+        assert!(k.ecdh(&[5u8; 33]).is_none());
     }
 
     #[test]

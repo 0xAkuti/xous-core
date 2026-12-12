@@ -606,13 +606,13 @@ pub fn keystore(sid: SID) -> ! {
                 }
             }
             #[cfg(feature = "board-dabao")]
-            Opcode::TiffinWalletNode => {
+            Opcode::TiffinWallet => {
                 let sender = msg.sender.pid().map(|p| p.get());
                 let caller = tiffin_apps.iter().find(|(pid, _)| Some(*pid) == sender).map(|(_, id)| id);
                 if let Some(mem) = msg.body.memory_message_mut() {
                     let page: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
                     if page.len() >= keystore_api::tiffin::WalletOp::LEN {
-                        tiffin_keys.wallet_node(caller, page);
+                        tiffin_keys.wallet(caller, page);
                     }
                 }
             }
@@ -628,7 +628,7 @@ pub fn keystore(sid: SID) -> ! {
             | Opcode::TiffinP256Sign
             | Opcode::TiffinRandom
             | Opcode::TiffinData
-            | Opcode::TiffinWalletNode
+            | Opcode::TiffinWallet
             | Opcode::TiffinRegisterApp
             | Opcode::TiffinUnregisterApp
             | Opcode::TiffinStore => {}
@@ -670,7 +670,7 @@ fn caller_allowed(
             | Opcode::TiffinP256Sign
             | Opcode::TiffinRandom
             | Opcode::TiffinData
-            | Opcode::TiffinWalletNode
+            | Opcode::TiffinWallet
     ) {
         return true;
     }

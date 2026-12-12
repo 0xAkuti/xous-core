@@ -432,18 +432,25 @@ impl Keystore {
         }
     }
 
-    /// The node (private key, chain code) at `path` (indexes with the hardened bit) of the
-    /// device's seed on `curve` (`tiffin_manifest::Curve`), if this app's manifest names that path
-    /// or one above it (Tiffin key service).
-    pub fn tiffin_wallet_node(&self, curve: u8, path: &[u32]) -> Result<[u8; 64], keystore_api::tiffin::KeyResult> {
+    /// Uses the key at `path` (indexes with the hardened bit where hardened) of the device's seed
+    /// on `curve` (`tiffin_manifest::Curve`) for `op` (`WalletOp`: public key, signature, ECDH),
+    /// if this app's manifest names that path or one above it (Tiffin key service). The output,
+    /// as `WalletOp` lays it out.
+    pub fn tiffin_wallet(
+        &self,
+        curve: u8,
+        op: u8,
+        path: &[u32],
+        input: &[u8],
+    ) -> Result<[u8; keystore_api::tiffin::WalletOp::MAX_OUTPUT], keystore_api::tiffin::KeyResult> {
         use keystore_api::tiffin::{KeyResult, WalletOp};
         let mut page = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)
             .map_err(|_| KeyResult::NoAnswer)?;
-        WalletOp::request(unsafe { page.as_slice_mut() }, curve, path);
+        WalletOp::request(unsafe { page.as_slice_mut() }, curve, op, path, input);
         let sent = xous::send_message(
             self.conn,
             xous::Message::new_lend_mut(
-                Opcode::TiffinWalletNode.to_usize().unwrap(),
+                Opcode::TiffinWallet.to_usize().unwrap(),
                 page,
                 None,
                 xous::MemorySize::new(4096),

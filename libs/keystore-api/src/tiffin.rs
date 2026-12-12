@@ -236,54 +236,76 @@ impl RandomOp {
     }
 }
 
-/// `TiffinWalletNode` page: the node at a hardened path of the device's seed on a curve, for an
-/// app whose manifest names that path or one above it on that curve (`tiffin_manifest::WalletPath`).
-/// Little-endian: result u32 at 0, curve u8 at 4 (`tiffin_manifest::Curve`: 1 secp256k1 BIP32,
-/// 2 ed25519 SLIP-10, 3 NIST P-256 SLIP-10), depth u8 at 5, 2 zero bytes, the path's indexes
-/// u32 from 8 ([`WalletOp::MAX_DEPTH`] of them, with the hardened bit, zero past the depth), the
-/// node (private key || chain code) at [`WalletOp::NODE`].
+/// `TiffinWallet` page: a key of the device's seed at a path on a curve, used inside the key
+/// service for an app whose manifest names that path or one above it (`tiffin_manifest::WalletPath`).
+/// Steps below the named path may be hardened or not. Little-endian: result u32 at 0, curve u8 at 4
+/// (`tiffin_manifest::Curve`; only 1, secp256k1 BIP32, so far), depth u8 at 5, op u8 at 6, input
+/// length u8 at 7, the path's indexes u32 from 8 ([`WalletOp::MAX_DEPTH`] of them, with the hardened
+/// bit for hardened steps, zero past the depth), the input at [`WalletOp::INPUT`], the output at
+/// [`WalletOp::OUTPUT`].
+///
+/// | Op | Input | Output |
+/// | --- | --- | --- |
+/// | 1 public | - | public key (65, SEC1 uncompressed), chain code (32) |
+/// | 2 ECDSA | hash (32) | r, s (64, low s, RFC 6979 nonce), recovery id u8 |
+/// | 3 BIP340 | message (32), aux random (32) | signature (64) |
+/// | 4 ECDH | peer public key (32 x-only, 33 or 65 SEC1) | x of the shared point (32) |
 pub struct WalletOp;
 
 impl WalletOp {
     /// Most steps of a path asked for.
     pub const MAX_DEPTH: usize = 10;
-    pub const NODE: usize = 8 + 4 * Self::MAX_DEPTH;
-    pub const LEN: usize = Self::NODE + 64;
+    pub const PUBLIC: u8 = 1;
+    pub const SIGN_ECDSA: u8 = 2;
+    pub const SIGN_SCHNORR: u8 = 3;
+    pub const ECDH: u8 = 4;
+    pub const INPUT: usize = 8 + 4 * Self::MAX_DEPTH;
+    pub const MAX_INPUT: usize = 65;
+    pub const OUTPUT: usize = Self::INPUT + Self::MAX_INPUT;
+    pub const MAX_OUTPUT: usize = 97;
+    pub const LEN: usize = Self::OUTPUT + Self::MAX_OUTPUT;
 
-    /// `path`: indexes with the hardened bit, at most [`Self::MAX_DEPTH`] (more are cut off).
-    pub fn request(page: &mut [u8], curve: u8, path: &[u32]) {
+    /// `path`: indexes with the hardened bit where hardened, at most [`Self::MAX_DEPTH`] (more
+    /// are cut off); `input` at most [`Self::MAX_INPUT`] bytes (more are cut off).
+    pub fn request(page: &mut [u8], curve: u8, op: u8, path: &[u32], input: &[u8]) {
         page[..Self::LEN].fill(0);
         page[0..4].copy_from_slice(&(KeyResult::NoAnswer as u32).to_le_bytes());
         page[4] = curve;
         page[5] = path.len().min(Self::MAX_DEPTH) as u8;
+        page[6] = op;
+        let n = input.len().min(Self::MAX_INPUT);
+        page[7] = n as u8;
         for (i, ix) in path.iter().take(Self::MAX_DEPTH).enumerate() {
             page[8 + 4 * i..12 + 4 * i].copy_from_slice(&ix.to_le_bytes());
         }
+        page[Self::INPUT..Self::INPUT + n].copy_from_slice(&input[..n]);
     }
 
-    /// The curve and path asked for (indexes as sent) and its depth; `None` for a depth above
-    /// [`Self::MAX_DEPTH`] or nonzero reserved bytes.
-    pub fn path(page: &[u8]) -> Option<(u8, [u32; Self::MAX_DEPTH], usize)> {
-        let depth = page[5] as usize;
-        if depth > Self::MAX_DEPTH || page[6] != 0 || page[7] != 0 {
+    /// (curve, op, path as sent, depth, input); `None` for a depth or input length too large.
+    pub fn parse(page: &[u8]) -> Option<(u8, u8, [u32; Self::MAX_DEPTH], usize, &[u8])> {
+        let (depth, n) = (page[5] as usize, page[7] as usize);
+        if depth > Self::MAX_DEPTH || n > Self::MAX_INPUT {
             return None;
         }
         let mut path = [0u32; Self::MAX_DEPTH];
         for (i, ix) in path.iter_mut().enumerate().take(depth) {
             *ix = u32::from_le_bytes(page[8 + 4 * i..12 + 4 * i].try_into().unwrap());
         }
-        Some((page[4], path, depth))
+        Some((page[4], page[6], path, depth, &page[Self::INPUT..Self::INPUT + n]))
     }
 
-    pub fn answer(page: &mut [u8], result: KeyResult, node: &[u8; 64]) {
+    /// Writes the result and `out` (at most [`Self::MAX_OUTPUT`] bytes); clears the input.
+    pub fn answer(page: &mut [u8], result: KeyResult, out: &[u8]) {
         page[0..4].copy_from_slice(&(result as u32).to_le_bytes());
-        page[Self::NODE..Self::LEN].copy_from_slice(node);
+        page[Self::INPUT..Self::LEN].fill(0);
+        let n = out.len().min(Self::MAX_OUTPUT);
+        page[Self::OUTPUT..Self::OUTPUT + n].copy_from_slice(&out[..n]);
     }
 
-    pub fn result(page: &[u8]) -> (KeyResult, [u8; 64]) {
+    pub fn result(page: &[u8]) -> (KeyResult, [u8; Self::MAX_OUTPUT]) {
         (
             KeyResult::from_u32(u32::from_le_bytes(page[0..4].try_into().unwrap())),
-            page[Self::NODE..Self::LEN].try_into().unwrap(),
+            page[Self::OUTPUT..Self::LEN].try_into().unwrap(),
         )
     }
 }

@@ -240,8 +240,8 @@ fn parse_tags(page: &[u8]) -> Vec<([u8; 4], &[u8])> {
 }
 
 /// Per-app keys (Tiffin docs/app-identity.md, "Key derivation"). Keys are derived on demand from
-/// the device's seed and the caller's identity; they are never stored or returned, except a
-/// wallet branch to an app whose manifest names it (`wallet_node`).
+/// the device's seed and the caller's identity; they are never stored or returned. Wallet keys
+/// (`wallet`) are used here too.
 pub struct KeyService {
     /// The BIP39 seed of the device's recovery phrase.
     seed: Option<zeroize::Zeroizing<[u8; 64]>>,
@@ -265,38 +265,53 @@ impl KeyService {
         KeyService { seed, master, dev_mode }
     }
 
-    /// Handles a `WalletOp` page for `caller`: the node of the seed at the path asked for on its
-    /// curve (every step hardened), for an app whose verified manifest names that path or one
-    /// above it on that curve (`tiffin_manifest::WalletPath`). The app derives its accounts
-    /// below it; no other branch of the seed ever leaves the key service.
-    pub fn wallet_node(&self, caller: Option<&Identity>, page: &mut [u8]) {
+    /// Handles a `WalletOp` page for `caller`: the key of the seed at the path asked for, for an
+    /// app whose verified manifest names that path or one above it on that curve
+    /// (`tiffin_manifest::WalletPath`; the named steps hardened, any below). The key is used here
+    /// (its public key, an ECDSA or BIP340 signature, ECDH) and never leaves the key service. The
+    /// app asks for the owner's touch before it signs.
+    pub fn wallet(&self, caller: Option<&Identity>, page: &mut [u8]) {
         use keystore_api::tiffin::{KeyResult, WalletOp};
-        let reply = |page: &mut [u8], r: KeyResult, out: &[u8; 64]| WalletOp::answer(page, r, out);
-        let Some(id) = caller.filter(|id| id.verified()) else {
-            return reply(page, KeyResult::NoIdentity, &[0; 64]);
-        };
         use tiffin_manifest::{wallet::HARDENED, Curve};
-        let Some((curve, mut path, n)) = WalletOp::path(page) else {
-            return reply(page, KeyResult::BadInput, &[0; 64]);
+        let Some(id) = caller.filter(|id| id.verified()) else {
+            return WalletOp::answer(page, KeyResult::NoIdentity, &[]);
         };
-        let Some(curve) = Curve::from_u8(curve) else { return reply(page, KeyResult::BadInput, &[0; 64]) };
-        // every step hardened; the key service derives no other
-        if path[..n].iter().any(|&i| i & HARDENED == 0) {
-            return reply(page, KeyResult::BadInput, &[0; 64]);
-        }
-        path[..n].iter_mut().for_each(|i| *i &= !HARDENED);
-        if !wallets(id).any(|w| w.covers(curve, &path[..n])) {
-            return reply(page, KeyResult::NoPermission, &[0; 64]);
-        }
-        let Some(seed) = self.seed.as_ref() else { return reply(page, KeyResult::NotReady, &[0; 64]) };
-        let curve = match curve {
-            Curve::Secp256k1 => tiffin_wallet::Curve::Secp256k1,
-            Curve::Ed25519 => tiffin_wallet::Curve::Ed25519,
-            Curve::Nist256p1 => tiffin_wallet::Curve::Nist256p1,
+        let Some((curve, op, path, n, input)) = WalletOp::parse(page) else {
+            return WalletOp::answer(page, KeyResult::BadInput, &[]);
         };
-        match tiffin_wallet::hardened_node(curve, seed, &path[..n]) {
-            Some(node) => reply(page, KeyResult::Ok, &node),
-            None => reply(page, KeyResult::BadInput, &[0; 64]),
+        let input = zeroize::Zeroizing::new(input.to_vec());
+        let path = &path[..n];
+        // secp256k1 only for now; ed25519 and P-256 when an app needs them
+        if Curve::from_u8(curve) != Some(Curve::Secp256k1) {
+            return WalletOp::answer(page, KeyResult::BadInput, &[]);
+        }
+        let granted = wallets(id).any(|w| {
+            let d = w.indexes().len();
+            path.len() >= d
+                && path[..d].iter().all(|&i| i & HARDENED != 0)
+                && w.covers(Curve::Secp256k1, &path[..d].iter().map(|&i| i & !HARDENED).collect::<Vec<_>>())
+        });
+        if !granted {
+            return WalletOp::answer(page, KeyResult::NoPermission, &[]);
+        }
+        let Some(seed) = self.seed.as_ref() else { return WalletOp::answer(page, KeyResult::NotReady, &[]) };
+        let Some(key) = tiffin_wallet::k1::key(&seed[..], path) else {
+            return WalletOp::answer(page, KeyResult::BadInput, &[]);
+        };
+        let out: Option<zeroize::Zeroizing<Vec<u8>>> = match (op, input.len()) {
+            (WalletOp::PUBLIC, 0) => Some([&key.public()[..], &key.chain_code()].concat().into()),
+            (WalletOp::SIGN_ECDSA, 32) => {
+                key.sign_ecdsa(input[..].try_into().unwrap()).map(|(rs, v)| [&rs[..], &[v]].concat().into())
+            }
+            (WalletOp::SIGN_SCHNORR, 64) => key
+                .sign_schnorr(input[..32].try_into().unwrap(), input[32..].try_into().unwrap())
+                .map(|s| s.to_vec().into()),
+            (WalletOp::ECDH, 32 | 33 | 65) => key.ecdh(&input).map(|x| x.to_vec().into()),
+            _ => None,
+        };
+        match out {
+            Some(out) => WalletOp::answer(page, KeyResult::Ok, &out),
+            None => WalletOp::answer(page, KeyResult::BadInput, &[]),
         }
     }
 

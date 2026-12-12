@@ -2,9 +2,14 @@
 name = "tiffin-wallet"
 version = "0.1.0"
 edition = "2021"
-description = "Tiffin: the BIP39 seed of the device's recovery phrase, and hardened branches of it for wallet apps (BIP32, SLIP-10)"
+description = "Tiffin: the BIP39 seed of the device's recovery phrase, and wallet keys below it (BIP32, SLIP-10) that sign inside the key service"
 
 [dependencies]
 hmac = "0.12.1"
 sha2 = { version = "0.10.8", default-features = false }
 zeroize = { version = "1.7.0", default-features = false }
+# secp256k1 keys below a wallet path, which never leave the key service (`k1`)
+k256 = { version = "0.13.4", default-features = false, features = ["arithmetic", "ecdsa", "schnorr"] }
+
+[dev-dependencies]
+sha3 = "0.10.8"
