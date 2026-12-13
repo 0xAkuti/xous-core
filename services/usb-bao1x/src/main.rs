@@ -21,6 +21,8 @@ mod touch;
 mod manager;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod diag;
+#[cfg(all(target_os = "xous", feature = "board-dabao"))]
+mod sha512;
 
 #[derive(num_derive::FromPrimitive, num_derive::ToPrimitive, Debug)]
 #[cfg(target_os = "xous")]

@@ -561,7 +561,7 @@ impl Router {
             }
             Some(&OP_FORGET) if p.len() == 97 => self.stored().iter().any(|(_, _, m)| {
                 tiffin_manifest::Manifest::parse(m)
-                    .is_ok_and(|m| m.identity::<sha2::Sha512>()[..] == p[1..33] && m.wallets().next().is_some())
+                    .is_ok_and(|m| m.identity::<crate::sha512::Sha512>()[..] == p[1..33] && m.wallets().next().is_some())
             }),
             _ => false,
         };
@@ -575,12 +575,12 @@ impl Router {
     /// refused after).
     fn install_needs_hold(&mut self, manifest: &[u8], ram: bool) -> bool {
         let Ok(new) = tiffin_manifest::Manifest::parse(manifest) else { return true };
-        let ident = new.identity::<sha2::Sha512>();
+        let ident = new.identity::<crate::sha512::Sha512>();
         let old = self
             .stored()
             .into_iter()
             .filter_map(|(_, _, m)| tiffin_manifest::Manifest::parse(&m).ok())
-            .filter(|m| m.identity::<sha2::Sha512>() == ident)
+            .filter(|m| m.identity::<crate::sha512::Sha512>() == ident)
             .max_by_key(|m| m.app_version);
         match old {
             None => true,
@@ -789,7 +789,7 @@ impl Router {
         // apps that ended are cleaned up first: their PIDs may be handed out again here
         self.reap();
         let Some((entry, sections, data)) = parse_image(image.image()) else { return Err(ST_BAD_IMAGE) };
-        let hash = tiffin_manifest::code_hash::<sha2::Sha512>(entry, sections.iter().copied(), data);
+        let hash = tiffin_manifest::code_hash::<crate::sha512::Sha512>(entry, sections.iter().copied(), data);
         // cheap checks first; the key service checks again, with the signature
         let m = check_manifest(manifest)?;
         if m.code_hash != hash {
@@ -1158,7 +1158,7 @@ impl Router {
                     slot,
                     core::str::from_utf8(m.app_id()).unwrap_or("?"),
                     m.app_version,
-                    hex(&m.identity::<sha2::Sha512>()),
+                    hex(&m.identity::<crate::sha512::Sha512>()),
                     hex(&m.dev_pubkey),
                     len,
                     host
@@ -1181,7 +1181,7 @@ impl Router {
         let (slot, len, manifest) = self
             .stored()
             .into_iter()
-            .find(|(_, _, m)| tiffin_manifest::Manifest::parse(m).map_or(false, |m| m.identity::<sha2::Sha512>() == identity))
+            .find(|(_, _, m)| tiffin_manifest::Manifest::parse(m).map_or(false, |m| m.identity::<crate::sha512::Sha512>() == identity))
             .ok_or(ST_BAD_REQUEST)?;
         self.start_stored(slot, len, &manifest)
     }
@@ -1198,7 +1198,7 @@ impl Router {
                         self.watch.stopped.push(Stopped {
                             app_id: String::from_utf8_lossy(m.app_id()).into_owned(),
                             version: m.app_version,
-                            identity: m.identity::<sha2::Sha512>(),
+                            identity: m.identity::<crate::sha512::Sha512>(),
                             why: WHY_NOT_STARTED,
                             bytes: 0,
                             code: e as u32,
@@ -1282,7 +1282,7 @@ impl Router {
                 0
             };
             let kept = self.stored().iter().any(|(_, _, m)| {
-                tiffin_manifest::Manifest::parse(m).map_or(false, |m| m.identity::<sha2::Sha512>() == id.identity)
+                tiffin_manifest::Manifest::parse(m).map_or(false, |m| m.identity::<crate::sha512::Sha512>() == id.identity)
             });
             let restart_at = (failed && kept && failures <= RESTART_DELAYS_MS.len())
                 .then(|| now + RESTART_DELAYS_MS[failures - 1]);
