@@ -28,10 +28,11 @@ impl<'a> ShellCmdApi<'a> for Press {
                 usb.simulate_refuse()?;
                 "PC1 refuse simulated"
             }
-            _ => {
+            "" => {
                 usb.simulate_press(false)?;
                 "PROG press simulated"
             }
+            _ => "usage: press [hold|no]",
         })))
     }
 }
