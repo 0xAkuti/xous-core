@@ -160,9 +160,15 @@ impl<'a> Bao1xUsb<'a> {
         let pid = 0x6198;
         #[cfg(feature = "board-baosec")]
         let (vid, manufacturer) = (0x1d50, "Baochip");
+        // With the Ledger channel: Ledger's ids, so wallets find it. With a smart card reader
+        // (and no Ledger channel): ids the CCID driver of pcsc-lite already lists (pid.codes
+        // 1209:2702, the USB armory Mk II's open source token, which it drives without quirks),
+        // as it only drives readers it lists. Hosts tell it from that device by the product name.
         #[cfg(feature = "board-dabao")]
         let (vid, pid, manufacturer, product) = if sel.ledger.is_some() {
             (0x2c97, 0x5011, "Ledger", "Tiffin Dabao")
+        } else if !sel.applets.is_empty() {
+            (0x1209, 0x2702, "Baochip", "Dabao")
         } else {
             (0x1d50, 0x6197, "Baochip", "Dabao")
         };
