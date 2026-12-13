@@ -27,7 +27,8 @@
 //!
 //! Who may load: anyone who can open the frames interface, after a hold for a new app or new
 //! rights (the host tool asks the owner).
-//! Runtime apps can only get `keys`, `usb-frames`, `user-presence`, `fido`.
+//! Runtime apps can only get app permissions (`keys`, `usb-frames`, `user-presence`, `usb`, …);
+//! the USB interfaces an app declares only exist for stored apps, from the next boot.
 
 use keystore_api::tiffin::{STORE_CHUNK, STORE_LIST_ENTRY, StoreResult, store_op};
 
@@ -201,11 +202,17 @@ pub const ST_TOUCH_REFUSED: u8 = 10;
 /// A wallet path of the app overlaps one of another app, running or installed: a branch of the
 /// seed belongs to one app (Tiffin docs: Wallets).
 pub const ST_WALLET_TAKEN: u8 = 11;
+/// The USB interfaces the app declares don't fit next to the other stored apps' (the device
+/// has `usbif::FREE` endpoints for apps).
+pub const ST_USB_NO_ROOM: u8 = 12;
 
-/// Whether `new` may do something `old` (the same app, installed) may not: a permission, or a
-/// wallet path that none of `old`'s covers. Its RAM is not a right.
+/// Whether `new` may do something `old` (the same app, installed) may not: a permission, a
+/// wallet path that none of `old`'s covers, or a USB interface `old` doesn't declare. Its RAM
+/// is not a right.
 fn adds_rights(old: &tiffin_manifest::Manifest, new: &tiffin_manifest::Manifest) -> bool {
-    new.permissions & !old.permissions != 0 || new.wallets().any(|w| !old.wallets().any(|o| o.covers(w.curve, w.indexes())))
+    new.permissions & !old.permissions != 0
+        || new.wallets().any(|w| !old.wallets().any(|o| o.covers(w.curve, w.indexes())))
+        || new.usb().entries().any(|e| !old.usb().entries().any(|o| o == e))
 }
 
 /// Whether a manager request needs a touch before it runs, whatever the device holds
@@ -566,6 +573,30 @@ impl Router {
             _ => false,
         };
         hold.then_some(true)
+    }
+
+    /// A store install refused before any hold: its USB interfaces conflict with another
+    /// stored app's (the key service checks this again), or don't fit next to them.
+    pub(crate) fn install_refusal(&mut self, p: &[u8]) -> Option<Vec<u8>> {
+        use keystore_api::tiffin::usb::{Declared, conflicts, fits};
+        if p.first() != Some(&OP_PERSIST_STREAM) {
+            return None;
+        }
+        let m = tiffin_manifest::Manifest::parse(manifest_at(p, 129, 8)?).ok()?;
+        if m.usb().is_empty() {
+            return None;
+        }
+        let new = Declared { owner: m.identity::<crate::sha512::Sha512>(), usb: m.usb().clone() };
+        let stored = self.declared()?;
+        if conflicts(&new, &stored) {
+            log::warn!("manager: another stored app declares the same USB interface");
+            return Some(store_status(StoreResult::UsbTaken));
+        }
+        if !fits(&new, &stored, crate::usbif::FREE) {
+            log::warn!("manager: no room for the app's USB interfaces");
+            return Some(status(ST_USB_NO_ROOM));
+        }
+        None
     }
 
     /// Whether installing `manifest` needs a hold: an app that isn't installed, an update that

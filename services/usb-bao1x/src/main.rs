@@ -22,6 +22,14 @@ mod manager;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod diag;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
+mod ccid;
+#[cfg(all(target_os = "xous", feature = "board-dabao"))]
+mod ccid_class;
+#[cfg(all(target_os = "xous", feature = "board-dabao"))]
+mod functions;
+#[cfg(all(target_os = "xous", feature = "board-dabao"))]
+mod usbif;
+#[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod sha512;
 
 #[derive(num_derive::FromPrimitive, num_derive::ToPrimitive, Debug)]
@@ -177,7 +185,7 @@ pub(crate) fn main_hw() -> ! {
     let mut cu = Box::new(Bao1xUsb::new(
         usb.clone(), irq_csr.clone(), cid, cw, &usb_alloc, &serial_number,
         #[cfg(feature = "board-dabao")]
-        router.usb,
+        &router.usb.sel,
     ));
     cu.init();
 
@@ -351,6 +359,15 @@ pub(crate) fn main_hw() -> ! {
             log::warn!("router: host not reading, a {}-byte frame dropped", frame.len());
         }
     }
+    /// Sends what the smart card reader has for the computer.
+    #[cfg(feature = "board-dabao")]
+    fn ccid_flush(cu: &mut hw::Bao1xUsb, router: &mut router::Router) {
+        for m in router.usb.take_out() {
+            if cu.device.state() == usb_device::device::UsbDeviceState::Configured && !cu.ccid_send(&m) {
+                log::warn!("reader: host not reading, a message dropped");
+            }
+        }
+    }
     // start the stored apps once the key service and the boot apps are up
     #[cfg(feature = "board-dabao")]
     std::thread::spawn(move || {
@@ -393,7 +410,7 @@ pub(crate) fn main_hw() -> ! {
         });
         tick_cid
     };
-    /// Starts or stops the ticker to match what the FIDO port needs.
+    // starts or stops the ticker to match what presence and the apps' interfaces need
     #[cfg(feature = "board-dabao")]
     let set_ticking = |active: bool| {
         if active && !ticking.swap(true, Ordering::SeqCst) {
@@ -415,8 +432,7 @@ pub(crate) fn main_hw() -> ! {
         #[cfg(feature = "board-dabao")]
         let needed = match opcode {
             Opcode::FrameListen | Opcode::FrameReply => tiffin_manifest::perm::USB_FRAMES,
-            Opcode::FidoRecv | Opcode::FidoSend => tiffin_manifest::perm::FIDO,
-            Opcode::LedgerRecv | Opcode::LedgerSend => tiffin_manifest::perm::LEDGER_HID,
+            Opcode::UsbRecv | Opcode::UsbSend | Opcode::ApduRecv | Opcode::ApduReply => tiffin_manifest::perm::USB,
             Opcode::PresenceWait => tiffin_manifest::perm::USER_PRESENCE,
             _ => tiffin_manifest::perm::HOST_CONSOLE,
         };
@@ -566,11 +582,6 @@ pub(crate) fn main_hw() -> ! {
                         deferred_buf.code = U2fCode::RxAck;
                         response.replace(deferred_buf).unwrap();
                     } else {
-                        #[cfg(feature = "board-dabao")]
-                        if fido_listener_pid.is_none() {
-                            router.fido.incoming(u2f_report.0);
-                            continue;
-                        }
                         crate::println!("Got U2F packet, but no server to respond...queuing.");
                         fido_rx_queue.push_back(u2f_report.0);
                     }
@@ -617,81 +628,96 @@ pub(crate) fn main_hw() -> ! {
                 }
                 buffer.replace(u2f_ipc).unwrap();
             }
-            // Tiffin FIDO port (fido.rs). The gate above checked `fido` / `user-presence`.
+            // Apps' own USB interfaces (usbif.rs). The gate above checked `usb`; the router checks
+            // the caller is the stored app the interface was given to.
             #[cfg(feature = "board-dabao")]
-            Opcode::FidoRecv => {
+            Opcode::UsbRecv => {
                 let pid = msg.sender.pid().map_or(0, |p| p.get());
-                if fido_listener_pid.is_some() || !router.fido_claim(pid) {
-                    if let Some(p) = fido::msg_page(msg) {
-                        fido::page::write(p, fido::page::DENIED, None);
-                    }
+                let Some(p) = fido::port_page(msg) else { continue };
+                let index = fido::port::index(p);
+                let Some(t) = router.usb_claim(pid, index) else {
+                    fido::port::code(p, fido::port::DENIED);
                     continue;
-                }
-                router.fido.recv(&mut msg_opt, tt.elapsed_ms());
+                };
+                router.usb.recv(t, &mut msg_opt, tt.elapsed_ms());
                 set_ticking(router.ticking());
             }
             #[cfg(feature = "board-dabao")]
-            Opcode::FidoSend => {
+            Opcode::UsbSend => {
                 let pid = msg.sender.pid().map_or(0, |p| p.get());
-                let claimed = fido_listener_pid.is_none() && router.fido_claim(pid);
-                let Some(p) = fido::msg_page(msg) else { continue };
-                if !claimed {
-                    fido::page::write(p, fido::page::DENIED, None);
+                let Some(p) = fido::port_page(msg) else { continue };
+                let index = fido::port::index(p);
+                let Some(t) = router.usb_claim(pid, index) else {
+                    fido::port::code(p, fido::port::DENIED);
                     continue;
-                }
-                if cu.device.state() != usb_device::device::UsbDeviceState::Configured {
-                    fido::page::write(p, fido::page::HANGUP, None);
-                    continue;
-                }
-                let mut report = RawFidoReport::default();
-                report.packet.copy_from_slice(&fido::page::data(p));
-                {
-                    // scope the borrow so it is released before the IRQ is tripped
-                    cu.fido_tx_queue.borrow_mut().push_back(report);
-                }
-                cu.sw_irq(UsbIrqReq::FidoTx);
-                while !cu.irq_serviced.load(Ordering::SeqCst) {
-                    xous::yield_slice();
-                }
-                cu.irq_serviced.store(false, Ordering::SeqCst);
-                fido::page::write(p, fido::page::OK, None);
-            }
-            // Ledger-compatible interface (when selected at boot). The gate above checked `ledger-hid`.
-            #[cfg(feature = "board-dabao")]
-            Opcode::LedgerRecv => {
-                let pid = msg.sender.pid().map_or(0, |p| p.get());
-                if !router.ledger_claim(pid) {
-                    if let Some(p) = fido::msg_page(msg) {
-                        fido::page::write(p, fido::page::DENIED, None);
+                };
+                let code = match fido::port::data(p) {
+                    Some(d) if d.len() <= router.usb.max_report(t) => {
+                        if cu.device.state() != usb_device::device::UsbDeviceState::Configured {
+                            fido::port::HANGUP
+                        } else {
+                            let sent = match t {
+                                usbif::Target::Ledger => {
+                                    let mut r = [0u8; tiffin_hid::REPORT_LEN];
+                                    r[..d.len()].copy_from_slice(d);
+                                    cu.ledger_send(&[r])
+                                }
+                                usbif::Target::Hid(i) => cu.hid_send(i, d),
+                            };
+                            if sent { fido::port::OK } else { fido::port::BUSY }
+                        }
                     }
-                    continue;
-                }
-                router.ledger.recv(&mut msg_opt, tt.elapsed_ms());
-                set_ticking(router.ticking());
+                    _ => fido::port::TOO_LONG,
+                };
+                fido::port::code(p, code);
             }
             #[cfg(feature = "board-dabao")]
-            Opcode::LedgerSend => {
-                let pid = msg.sender.pid().map_or(0, |p| p.get());
-                let claimed = router.ledger_claim(pid);
-                let Some(p) = fido::msg_page(msg) else { continue };
-                if !claimed {
-                    fido::page::write(p, fido::page::DENIED, None);
-                    continue;
-                }
-                if cu.device.state() != usb_device::device::UsbDeviceState::Configured {
-                    fido::page::write(p, fido::page::HANGUP, None);
-                    continue;
-                }
-                {
-                    let sent = cu.ledger_send(&[fido::page::data(p)]);
-                    fido::page::write(p, if sent { fido::page::OK } else { fido::page::BUSY }, None);
+            Opcode::IrqHidRx => {
+                while let Some((i, n, r)) = cu.hid_take() {
+                    router.usb.hid_incoming(i as usize, &r[..n as usize]);
                 }
             }
             #[cfg(feature = "board-dabao")]
             Opcode::IrqLedgerRx => {
                 while let Some(r) = cu.ledger_take() {
-                    router.ledger.incoming(r);
+                    router.usb.ledger_incoming(&r);
                 }
+            }
+            // The smart card reader (ccid.rs): APDUs for the applets apps declare.
+            #[cfg(feature = "board-dabao")]
+            Opcode::ApduRecv => {
+                let pid = msg.sender.pid().map_or(0, |p| p.get());
+                let Some(p) = fido::port_page(msg) else { continue };
+                match router.usb_owner(pid).filter(|o| router.usb.has_applet(o)) {
+                    Some(owner) => router.usb.apdu_recv(pid, owner, &mut msg_opt, tt.elapsed_ms()),
+                    None => fido::port::code(p, fido::port::DENIED),
+                }
+                set_ticking(router.ticking());
+            }
+            #[cfg(feature = "board-dabao")]
+            Opcode::ApduReply => {
+                let pid = msg.sender.pid().map_or(0, |p| p.get());
+                let Some(p) = fido::port_page(msg) else { continue };
+                let code = match fido::port::data(p) {
+                    Some(d) => {
+                        let d = d.to_vec();
+                        router.usb.apdu_reply(pid, &d)
+                    }
+                    None => fido::port::TOO_LONG,
+                };
+                if let Some(p) = fido::port_page(msg) {
+                    fido::port::code(p, code);
+                }
+                ccid_flush(&mut cu, &mut router);
+                set_ticking(router.ticking());
+            }
+            #[cfg(feature = "board-dabao")]
+            Opcode::IrqCcidRx => {
+                while let Some(packet) = cu.ccid_take() {
+                    router.ccid_packet(&packet, tt.elapsed_ms());
+                }
+                ccid_flush(&mut cu, &mut router);
+                set_ticking(router.ticking());
             }
             #[cfg(feature = "board-dabao")]
             Opcode::PresenceWait => {
@@ -726,7 +752,8 @@ pub(crate) fn main_hw() -> ! {
                     || refuse_pad.sample(now),
                     resets,
                 );
-                router.ledger.expire(now);
+                router.usb.tick(now);
+                ccid_flush(&mut cu, &mut router);
                 if let Some(reply) = router.touch_answered() {
                     send_frame(&mut cu, &reply);
                 }
@@ -1127,6 +1154,7 @@ pub(crate) fn main_hw() -> ! {
                 for reply in router.take_ended_replies() {
                     send_frame(&mut cu, &reply);
                 }
+                ccid_flush(&mut cu, &mut router);
                 set_ticking(router.ticking());
             }
             #[cfg(feature = "board-dabao")]
@@ -1143,6 +1171,7 @@ pub(crate) fn main_hw() -> ! {
                     for reply in router.take_ended_replies() {
                         send_frame(&mut cu, &reply);
                     }
+                    ccid_flush(&mut cu, &mut router);
                 }
             }
             #[cfg(feature = "board-dabao")]

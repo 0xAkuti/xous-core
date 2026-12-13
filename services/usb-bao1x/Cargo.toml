@@ -7,7 +7,7 @@ edition = "2021"
 unused_dependencies = "allow"
 
 [dependencies]
-tiffin-manifest = { version = "=0.1.1" }
+tiffin-manifest = { version = "=0.3.0" }
 tiffin-frames = { path = "../../libs/tiffin-frames" }
 # SHA-512 is src/sha512.rs: sha2 unrolls it into 48 KiB
 digest = { version = "0.10.7", default-features = false }

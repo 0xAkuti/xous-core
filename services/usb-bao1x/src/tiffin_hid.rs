@@ -1,6 +1,6 @@
 //! Tiffin USB router transport (Tiffin `docs/usb-router.md`): a vendor-defined raw HID interface,
-//! 64-byte reports both ways, in place of the boot keyboard on dabao (the controller has
-//! endpoint slots for only four interfaces' worth of endpoints).
+//! 64-byte reports both ways, always interface 0 on dabao. The same class serves the HID
+//! interfaces apps declare (`tiffin_manifest::usb`), with their own report descriptors.
 //!
 //! Each report carries up to 63 bytes of the frame byte stream: byte 0 is the number of
 //! valid bytes (1-63), the rest is data, zero padded. Frames (`tiffin_frames`) are
@@ -63,14 +63,17 @@ pub const LEDGER_REPORT_DESCRIPTOR: &[u8] = &[
 /// eight unsent reports would overwrite each other; four leaves room for a missed completion.
 const MAX_IN_FLIGHT: usize = 4;
 
-/// A raw vendor HID interface (the Tiffin frames interface):
-/// written directly on `usb-device`, so it sees its IN completions (`endpoint_in_complete`) and
-/// paces reports by them. The xous-usb-hid classes don't expose completions.
+/// A raw HID interface (the Tiffin frames interface, or one an app declares): written directly
+/// on `usb-device`, so it sees its IN completions (`endpoint_in_complete`) and paces reports by
+/// them. The xous-usb-hid classes don't expose completions. Reports are at most 64 bytes, one
+/// packet; the report descriptor says how long each is.
 pub struct RawTiffin<'a, B: UsbBus> {
     iface: InterfaceNumber,
     name: StringIndex,
     label: &'static str,
     descriptor: &'static [u8],
+    /// Bytes of the longest input report (`GET_REPORT` answers this many zeros).
+    input: usize,
     ep_in: EndpointIn<'a, B>,
     ep_out: EndpointOut<'a, B>,
     in_flight: usize,
@@ -93,26 +96,38 @@ impl<'a, B: UsbBus> RawTiffin<'a, B> {
 
     /// Another raw HID interface with 64-byte reports.
     pub fn with(alloc: &'a UsbBusAllocator<B>, descriptor: &'static [u8], label: &'static str) -> Self {
+        Self::app(alloc, descriptor, REPORT_LEN, label)
+    }
+
+    /// A HID interface with `descriptor`, whose longest input report is `input` bytes (at most
+    /// 64). It always has an interrupt OUT endpoint: it shares the IN's endpoint number, and
+    /// hosts only use it for output reports.
+    pub fn app(alloc: &'a UsbBusAllocator<B>, descriptor: &'static [u8], input: usize, label: &'static str) -> Self {
         RawTiffin {
             iface: alloc.interface(),
             name: alloc.string(),
             label,
             descriptor,
+            input: input.min(REPORT_LEN),
             ep_in: alloc.interrupt(REPORT_LEN as u16, 1),
             ep_out: alloc.interrupt(REPORT_LEN as u16, 1),
             in_flight: 0,
         }
     }
 
-    /// Hands one report to the controller; `WouldBlock` while `MAX_IN_FLIGHT` are unsent.
-    pub fn write_report(&mut self, report: &[u8; REPORT_LEN]) -> usb_device::Result<()> {
+    /// Hands one report (at most 64 bytes) to the controller; `WouldBlock` while
+    /// `MAX_IN_FLIGHT` are unsent.
+    pub fn write_report(&mut self, report: &[u8]) -> usb_device::Result<()> {
         if self.in_flight >= MAX_IN_FLIGHT {
             return Err(UsbError::WouldBlock);
         }
-        self.ep_in.write(report)?;
+        self.ep_in.write(&report[..report.len().min(REPORT_LEN)])?;
         self.in_flight += 1;
         Ok(())
     }
+
+    /// Its interface number.
+    pub fn interface(&self) -> u8 { self.iface.into() }
 
     pub fn read_report(&mut self, report: &mut [u8; REPORT_LEN]) -> usb_device::Result<usize> {
         self.ep_out.read(report)
@@ -158,7 +173,7 @@ impl<B: UsbBus> UsbClass<B> for RawTiffin<'_, B> {
             }
             control::RequestType::Class => {
                 match req.request {
-                    GET_REPORT => xfer.accept_with(&[0u8; REPORT_LEN]).ok(),
+                    GET_REPORT => xfer.accept_with(&[0u8; REPORT_LEN][..self.input]).ok(),
                     GET_IDLE => xfer.accept_with(&[0]).ok(),
                     GET_PROTOCOL => xfer.accept_with(&[1]).ok(),
                     _ => xfer.reject().ok(),

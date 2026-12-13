@@ -75,11 +75,7 @@ pub enum Opcode {
     FrameReply = 1281,
     /// Tiffin app manager: start the apps in the app store (sent to itself once after boot).
     StoreBoot = 1282,
-    /// FIDO HID interface for the Tiffin app holding it (`fido.rs`): wait for the next 64-byte
-    /// report. Lend-mutable page, `fido::page`; needs `fido` in the app's verified manifest.
-    FidoRecv = 1283,
-    /// FIDO HID interface: send one 64-byte report. Lend-mutable page, `fido::page`; needs `fido`.
-    FidoSend = 1284,
+    // 1283 and 1284 were the FIDO interface's receive and send (firmware before 2026.12.13.3).
     /// Wait for a PROG press (`presence.rs`). Lend-mutable page, `fido::page`; needs
     /// `user-presence`.
     PresenceWait = 1285,
@@ -90,12 +86,18 @@ pub enum Opcode {
     FidoTick = 1287,
     /// Internal: the app manager looks for apps that ended (every second, `manager.rs`).
     AppWatch = 1288,
-    /// Ledger-compatible HID interface (when selected at boot) for the app holding it: wait for
-    /// the next 64-byte report. Lend-mutable page, `fido::page`; needs `ledger-hid`. Without the
-    /// interface: `DENIED`.
-    LedgerRecv = 1289,
-    /// Ledger-compatible HID interface: send one 64-byte report. Lend-mutable page, `fido::page`.
-    LedgerSend = 1290,
+    // 1289 and 1290 were the Ledger interface's (firmware before 2026.12.13.3).
+    /// A USB interface the app declares (`tiffin_manifest::usb`, a HID interface or the Ledger
+    /// channel) and the device gave it at boot: wait for the next report. Lend-mutable page,
+    /// `fido::port`; needs `usb`.
+    UsbRecv = 1291,
+    /// A USB interface the app declares: send one report. Lend-mutable page, `fido::port`.
+    UsbSend = 1292,
+    /// The app's smart card applets: wait for the next command APDU. Lend-mutable page,
+    /// `fido::port`; needs `usb`.
+    ApduRecv = 1293,
+    /// The app's smart card applets: the response to the APDU it has. Lend-mutable page.
+    ApduReply = 1294,
 
     /// Interrupt-context USB stack messages
     IrqFidoRx = 768,
@@ -104,6 +106,10 @@ pub enum Opcode {
     IrqFramesRx = 770,
     /// Ledger-compatible interface: reports arrived (when selected at boot)
     IrqLedgerRx = 771,
+    /// Apps' HID interfaces: reports arrived
+    IrqHidRx = 772,
+    /// The smart card reader: a packet arrived
+    IrqCcidRx = 773,
 
     #[cfg(feature = "mass-storage")]
     SetBlockDevice = 1024,

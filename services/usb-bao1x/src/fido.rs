@@ -1,10 +1,9 @@
-//! FIDO HID interface and user presence for Tiffin apps (Tiffin `docs/fido.md`).
-//! Security-critical.
+//! Apps' USB interfaces and user presence (Tiffin `docs/fido.md`). Security-critical.
 //!
-//! The FIDO HID interface carries browsers' WebAuthn traffic. One app whose verified manifest
-//! grants `fido` holds it: the first that uses it, until it is unloaded or loses its place in
-//! the key service's app table (then the next `fido` app may take it). Reports are 64 bytes
-//! both ways; CTAPHID framing is the app's business. Report contents are never logged.
+//! A `HidPort` is one interface an app declared and the device gave it at boot (a HID
+//! interface, or the Ledger channel): the router checks the caller is the stored app that owns
+//! it, and the port keeps that app's reports and its waiting receive. Report contents are
+//! never logged; framing (CTAPHID, Ledger's) is the app's business.
 //!
 //! Apps with `user-presence` wait for a touch of the PB1 pad or a PROG press (`presence.rs`).
 
@@ -12,9 +11,8 @@ use std::collections::VecDeque;
 
 use crate::presence::{Answer, Presence, Simulated};
 
-/// Page of `FidoRecv`, `FidoSend` and `PresenceWait` (lend-mutable), little-endian:
-/// code u32 | arg u32 | data[64]. `arg` is the timeout in ms (`FidoRecv`: 0 returns at once,
-/// `u32::MAX` waits for ever; `PresenceWait`: at most 30 s).
+/// Page of `PresenceWait` (lend-mutable), little-endian: code u32 | arg u32 | data[64]. `arg` is
+/// the timeout in ms (at most 30 s). The codes are the port page's too.
 ///
 /// `PresenceWait` request: data[0] bit 0 (`WAIT_WINDOW`): a window may cover this wait
 /// (`presence.rs`). Answer `OK`: data[0] how (`HOW_*`), data[4..8] ms left in the app's window.
@@ -49,8 +47,55 @@ pub mod page {
             p[DATA..LEN].copy_from_slice(d);
         }
     }
+}
 
-    pub fn data(p: &[u8]) -> [u8; 64] { p[DATA..LEN].try_into().unwrap() }
+/// Page of `UsbRecv`, `UsbSend`, `ApduRecv` and `ApduReply` (lend-mutable, tiffin-app
+/// `wire::port`): code u32 | arg u32 | index u16 | len u16 | data. `arg` is a receive's timeout
+/// in ms (0 answers at once, `u32::MAX` waits for ever); `index` the app's declaration.
+pub mod port {
+    pub use super::page::{DENIED, HANGUP, OK, TIMEOUT};
+    pub const BUSY: u32 = super::page::BUSY;
+    /// A report longer than the interface's, or an APDU that doesn't fit.
+    pub const TOO_LONG: u32 = 7;
+    pub const DATA: usize = 12;
+    pub const MAX_DATA: usize = 512;
+    pub const LEN: usize = DATA + MAX_DATA;
+
+    pub fn arg(p: &[u8]) -> u32 { u32::from_le_bytes(p[4..8].try_into().unwrap()) }
+
+    pub fn index(p: &[u8]) -> u16 { u16::from_le_bytes([p[8], p[9]]) }
+
+    /// The data the app sent, `None` if its length is past the page.
+    pub fn data(p: &[u8]) -> Option<&[u8]> {
+        let n = u16::from_le_bytes([p[10], p[11]]) as usize;
+        p.get(DATA..DATA + n).filter(|_| n <= MAX_DATA)
+    }
+
+    pub fn write(p: &mut [u8], code: u32, index: u16, data: &[u8]) {
+        let n = data.len().min(MAX_DATA);
+        p[0..4].copy_from_slice(&code.to_le_bytes());
+        p[8..10].copy_from_slice(&index.to_le_bytes());
+        p[10..12].copy_from_slice(&(n as u16).to_le_bytes());
+        p[DATA..DATA + n].copy_from_slice(&data[..n]);
+    }
+
+    /// Only the code (the rest is the app's request).
+    pub fn code(p: &mut [u8], code: u32) { p[0..4].copy_from_slice(&code.to_le_bytes()); }
+}
+
+/// The page of a message, if it is a lent page big enough for `port`.
+pub fn port_page(env: &mut xous::MessageEnvelope) -> Option<&mut [u8]> {
+    let mem = env.body.memory_message_mut()?;
+    let p: &mut [u8] = unsafe { mem.buf.as_slice_mut() };
+    if p.len() >= port::LEN { Some(p) } else { None }
+}
+
+/// Answers a kept port request.
+pub fn answer_port(mut env: xous::MessageEnvelope, code: u32, index: u16, data: &[u8]) {
+    if let Some(p) = port_page(&mut env) {
+        port::write(p, code, index, data);
+    }
+    // dropping the envelope returns the page
 }
 
 /// Reports kept while the app is busy; the host retransmits after a timeout.
@@ -73,17 +118,19 @@ pub fn msg_page(env: &mut xous::MessageEnvelope) -> Option<&mut [u8]> {
     if p.len() >= page::LEN { Some(p) } else { None }
 }
 
-/// A HID interface one app holds (the FIDO interface; when selected at boot also Ledger's reports on the frames
-/// interface): 64-byte reports queued for it and its waiting receive.
+/// An interface one running app holds (a HID interface it declared, or the Ledger channel on
+/// the router's interface): reports from the host queued for it and its waiting receive.
 pub struct HidPort {
     holder: Option<u8>,
+    /// The owner's declaration it is, answered with each report.
+    pub index: u16,
     /// The holder's receive, with its deadline in ms (`u64::MAX`: none).
     rx_wait: Option<(xous::MessageEnvelope, u64)>,
-    rx_queue: VecDeque<[u8; 64]>,
+    rx_queue: VecDeque<(usize, [u8; 64])>,
 }
 
 impl HidPort {
-    pub fn new() -> Self { HidPort { holder: None, rx_wait: None, rx_queue: VecDeque::new() } }
+    pub fn new(index: u16) -> Self { HidPort { holder: None, index, rx_wait: None, rx_queue: VecDeque::new() } }
 
     /// Whether `pid` holds the interface, taking it if it is free. `may_hold(p)`: `p` is still a
     /// verified app with the interface's permission.
@@ -106,40 +153,43 @@ impl HidPort {
     /// A receive from the holder: answered now from the queue (or as a timeout), else kept.
     pub fn recv(&mut self, msg_opt: &mut Option<xous::MessageEnvelope>, now: u64) {
         let Some(env) = msg_opt.as_mut() else { return };
-        let Some(p) = msg_page(env) else { return };
-        if let Some(r) = self.rx_queue.pop_front() {
-            return page::write(p, page::OK, Some(&r));
+        let Some(p) = port_page(env) else { return };
+        if let Some((n, r)) = self.rx_queue.pop_front() {
+            return port::write(p, port::OK, self.index, &r[..n]);
         }
-        let timeout = page::arg(p);
+        let timeout = port::arg(p);
         if timeout == 0 {
-            return page::write(p, page::TIMEOUT, None);
+            return port::write(p, port::TIMEOUT, self.index, &[]);
         }
         if let Some((old, _)) = self.rx_wait.take() {
-            answer(old, page::TIMEOUT, None);
+            answer_port(old, port::TIMEOUT, self.index, &[]);
         }
         let deadline = if timeout == u32::MAX { u64::MAX } else { now + timeout as u64 };
         self.rx_wait = Some((msg_opt.take().unwrap(), deadline));
     }
 
-    /// A report from the host.
-    pub fn incoming(&mut self, report: [u8; 64]) {
+    /// A report from the host (at most 64 bytes).
+    pub fn incoming(&mut self, report: &[u8]) {
         if self.holder.is_none() {
             return;
         }
         if let Some((env, _)) = self.rx_wait.take() {
-            return answer(env, page::OK, Some(&report));
+            return answer_port(env, port::OK, self.index, report);
         }
         if self.rx_queue.len() == MAX_QUEUE {
             self.rx_queue.pop_front();
         }
-        self.rx_queue.push_back(report);
+        let mut r = [0u8; 64];
+        let n = report.len().min(64);
+        r[..n].copy_from_slice(&report[..n]);
+        self.rx_queue.push_back((n, r));
     }
 
     /// Answers a receive whose time is up.
     pub fn expire(&mut self, now: u64) {
         if self.rx_wait.as_ref().map_or(false, |(_, d)| now >= *d) {
             let (env, _) = self.rx_wait.take().unwrap();
-            answer(env, page::TIMEOUT, None);
+            answer_port(env, port::TIMEOUT, self.index, &[]);
         }
     }
 
@@ -151,15 +201,15 @@ impl HidPort {
         if self.holder == Some(pid) {
             self.holder = None;
             if let Some((env, _)) = self.rx_wait.take() {
-                answer(env, page::DENIED, None);
+                answer_port(env, port::DENIED, self.index, &[]);
             }
             self.rx_queue.clear();
         }
     }
 }
 
+/// User presence for apps and for usb-bao1x itself.
 pub struct FidoPort {
-    port: HidPort,
     presence: Presence,
     /// The app waiting for a touch, and its PID and identity.
     presence_wait: Option<(xous::MessageEnvelope, crate::presence::Owner)>,
@@ -174,23 +224,12 @@ const SELF_PID: u8 = 0;
 impl FidoPort {
     pub fn new() -> Self {
         FidoPort {
-            port: HidPort::new(),
             presence: Presence::new(),
             presence_wait: None,
             self_wait: false,
             self_answer: None,
         }
     }
-
-    /// Whether `pid` holds the FIDO interface, taking it if it is free. `has_fido(p)`: `p` is
-    /// still a verified app with `fido`.
-    pub fn claim(&mut self, pid: u8, has_fido: impl Fn(u8) -> bool) -> bool { self.port.claim(pid, has_fido) }
-
-    /// `FidoRecv` from the holder: answered now from the queue (or as a timeout), else kept.
-    pub fn recv(&mut self, msg_opt: &mut Option<xous::MessageEnvelope>, now: u64) { self.port.recv(msg_opt, now) }
-
-    /// A report from the host.
-    pub fn incoming(&mut self, report: [u8; 64]) { self.port.incoming(report) }
 
     /// `PresenceWait` from `pid`, whose identity is `identity` (None: not a verified app; no
     /// window covers its waits).
@@ -277,7 +316,6 @@ impl FidoPort {
         refuse: impl FnOnce() -> crate::touch::Sample,
         resets: u32,
     ) {
-        self.port.expire(now);
         if self.presence.active() {
             // the refuse pad first: a refusal wins over an approval in the same tick
             let r = refuse();
@@ -298,13 +336,10 @@ impl FidoPort {
     }
 
     /// Whether ticks are needed.
-    pub fn active(&self) -> bool {
-        self.port.active() || self.presence.active()
-    }
+    pub fn active(&self) -> bool { self.presence.active() }
 
-    /// `pid` is being unloaded: hand back what it waits in and free the interface.
+    /// `pid` is being unloaded: hand back what it waits in.
     pub fn forget(&mut self, pid: u8) {
-        self.port.forget(pid);
         if self.presence.forget(pid) {
             if let Some((env, _)) = self.presence_wait.take() {
                 answer(env, page::DENIED, None);
