@@ -638,20 +638,25 @@ mod tests {
     fn wallet_op_page() {
         const H: u32 = 0x8000_0000;
         let mut page = [0u8; 4096];
-        WalletOp::request(&mut page, 1, &[84 | H, H, 5 | H]);
-        assert_eq!(WalletOp::path(&page), Some((1, [84 | H, H, 5 | H, 0, 0, 0, 0, 0, 0, 0], 3)));
+        WalletOp::request(&mut page, 1, WalletOp::PUBLIC, &[84 | H, H, 5 | H], &[]);
+        let (curve, op, path, depth, input) = WalletOp::parse(&page).unwrap();
+        assert_eq!((curve, op, depth, input), (1, WalletOp::PUBLIC, 3, &[][..]));
+        assert_eq!(path, [84 | H, H, 5 | H, 0, 0, 0, 0, 0, 0, 0]);
         let deep = [H | 44, H | 501, H, H, H, H, H, H, H, H];
-        WalletOp::request(&mut page, 2, &deep);
-        assert_eq!(WalletOp::path(&page), Some((2, deep, 10)));
+        WalletOp::request(&mut page, 2, WalletOp::SIGN_ECDSA, &deep, &[7; 32]);
+        let (_, op, path, depth, input) = WalletOp::parse(&page).unwrap();
+        assert_eq!((op, path, depth, input), (WalletOp::SIGN_ECDSA, deep, 10, &[7u8; 32][..]));
         assert_eq!(&page[44..48], &H.to_le_bytes());
         page[5] = 11;
-        assert_eq!(WalletOp::path(&page), None);
+        assert_eq!(WalletOp::parse(&page), None);
         page[5] = 2;
-        page[6] = 1;
-        assert_eq!(WalletOp::path(&page), None);
+        page[7] = WalletOp::MAX_INPUT as u8 + 1;
+        assert_eq!(WalletOp::parse(&page), None);
         WalletOp::answer(&mut page, KeyResult::Ok, &[9; 64]);
-        assert_eq!(WalletOp::result(&page), (KeyResult::Ok, [9; 64]));
-        assert_eq!(&page[47..49], &[0x80, 9][..]);
+        let (r, out) = WalletOp::result(&page);
+        assert_eq!((r, &out[..64], &out[64..]), (KeyResult::Ok, &[9u8; 64][..], &[0u8; 33][..]));
+        // the input is gone with the answer
+        assert!(page[WalletOp::INPUT..WalletOp::OUTPUT].iter().all(|&b| b == 0));
     }
 
     #[test]
