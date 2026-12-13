@@ -359,12 +359,7 @@ impl<'a> Bao1xUsb<'a> {
             true
         });
         if queued {
-            self.sw_irq(UsbIrqReq::FramesTx);
-            // as for FidoTx: wait until the handler has taken the request
-            while !self.irq_serviced.load(Ordering::SeqCst) {
-                xous::yield_slice();
-            }
-            self.irq_serviced.store(false, Ordering::SeqCst);
+            self.kick(UsbIrqReq::FramesTx);
         }
         queued
     }
@@ -382,11 +377,7 @@ impl<'a> Bao1xUsb<'a> {
             true
         });
         if queued {
-            self.sw_irq(UsbIrqReq::FramesTx);
-            while !self.irq_serviced.load(Ordering::SeqCst) {
-                xous::yield_slice();
-            }
-            self.irq_serviced.store(false, Ordering::SeqCst);
+            self.kick(UsbIrqReq::FramesTx);
         }
         queued
     }
@@ -448,12 +439,21 @@ impl<'a> Bao1xUsb<'a> {
     }
 
     /// Asks the interrupt handler to send what is queued, and waits until it has taken the
-    /// request (as for FidoTx).
+    /// request (as for FidoTx). A request still untaken after a while is triggered again: a
+    /// software interrupt that arrives together with a USB one must never leave this loop
+    /// waiting for good.
     #[cfg(feature = "board-dabao")]
     fn kick(&mut self, req: UsbIrqReq) {
         self.sw_irq(req);
+        let mut spins = 0u32;
         while !self.irq_serviced.load(Ordering::SeqCst) {
             xous::yield_slice();
+            spins += 1;
+            // the handler takes `irq_req` before it sets `irq_serviced`
+            if spins % 64 == 0 && unsafe { core::ptr::read_volatile(&self.irq_req) }.is_some() {
+                log::warn!("USB: send request not taken, triggering again");
+                self.irq_csr.wfo(utra::irqarray1::EV_SOFT_TRIGGER, SW_IRQ_MASK);
+            }
         }
         self.irq_serviced.store(false, Ordering::SeqCst);
     }
@@ -812,7 +812,10 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
         if usb.csr.rf(IMAN_IE) != 0 {
             usb.csr.wo(IMAN, usb.csr.ms(IMAN_IE, 1) | usb.csr.ms(IMAN_IP, 1));
         }
-    } else if (pending & SW_IRQ_MASK) != 0 {
+    }
+    // not `else`: a send request that arrives with a USB event is handled in the same call, as
+    // its pending bit was just cleared with the other
+    if (pending & SW_IRQ_MASK) != 0 {
         let composite = usb.class.as_mut();
         match usb.irq_req.take() {
             Some(UsbIrqReq::FidoTx) => {
