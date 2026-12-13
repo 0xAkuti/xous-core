@@ -118,7 +118,7 @@ pub const OP_LOG: u8 = 0x2f;
 /// Tiffin's firmware version, reported in the app list: `YYYY.MM.DD.N`, the date and that day's
 /// build number from 1. Bump N for every build that behaves differently (host tools gate features
 /// on it), even on the same day.
-pub const FIRMWARE_VERSION: &str = "2026.12.13.1";
+pub const FIRMWARE_VERSION: &str = "2026.12.13.2";
 const _: () = assert!(version_ok(FIRMWARE_VERSION.as_bytes()), "FIRMWARE_VERSION must be YYYY.MM.DD.N");
 /// `YYYY.MM.DD.N`: digits in groups of 4, 2, 2 and at least 1, N not starting with 0.
 const fn version_ok(v: &[u8]) -> bool {
@@ -134,9 +134,6 @@ const fn version_ok(v: &[u8]) -> bool {
     }
     true
 }
-#[cfg(feature = "ledger-compat")]
-pub const FIRMWARE_BUILD: &str = "ledger";
-#[cfg(not(feature = "ledger-compat"))]
 pub const FIRMWARE_BUILD: &str = "default";
 /// `bench`: a development build with the serial console and its simulated touches (feature
 /// `bench`); `release` otherwise. The app list names only `bench`.
@@ -851,6 +848,7 @@ impl Router {
             }
         };
         log::info!("manager: stored app {} runs its first {} k from the store", slot, layout.mapped() / 1024);
+        self.stored_pids.push(pid);
         Ok(self.go(pid, cid, identity, &layout))
     }
 

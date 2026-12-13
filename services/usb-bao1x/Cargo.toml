@@ -62,10 +62,6 @@ usbd-serial = { git = "https://github.com/betrusted-io/usbd-serial.git", branch 
 
 [features]
 bao1x = []
-# dabao: Ledger's USB ids, and the frames interface (interface 0) with a Ledger's report
-# descriptor (usage page 0xFFA0), carrying Ledger's APDU framing too (src/demux.rs), for the
-# Tiffin `eth` app (Tiffin docs/eth.md).
-ledger-compat = ["board-dabao"]
 # dabao: a development (bench) build, for a board on a test bridge (Tiffin docs: Build the
 # firmware, "Release and bench builds"): the USB serial console port, and the console's simulated touches
 # (`PresenceSimulate`), with which whoever reaches the port approves anything. Never in a

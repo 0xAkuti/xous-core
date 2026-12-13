@@ -27,7 +27,16 @@ use keystore_api::tiffin::{
     STORE_HEADER_LEN, STORE_IMAGE_OFFSET, STORE_LIST_ENTRY, STORE_MAGIC, StoreResult, owner_message, store_answer, store_op,
 };
 use sha2::{Digest, Sha512};
-use tiffin_manifest::{Manifest, PageSource};
+use tiffin_manifest::{Manifest, PageSource, perm};
+use keystore_api::tiffin::usb::Providers;
+
+fn usb_roles(m: &Manifest) -> Providers {
+    let identity = m.identity::<Sha512>();
+    Providers {
+        fido: (m.permissions & perm::FIDO != 0).then_some(identity),
+        ledger: (m.permissions & perm::LEDGER_HID != 0).then_some(identity),
+    }
+}
 
 const PAGE: usize = 4096;
 /// Most sections in a runtime image (as the app manager).
@@ -452,6 +461,18 @@ impl AppStore {
             store_op::WRITE => self.write(page, rram),
             store_op::COMMIT => self.commit(rram),
             store_op::REMOVE => self.remove(page, rram, owners),
+            store_op::USB => {
+                let roles = self.entries().filter_map(|(_, e)| {
+                    let m = &e.manifest;
+                    if m.permissions & (perm::FIDO | perm::LEDGER_HID) == 0 {
+                        return None;
+                    }
+                    super::tiffin::check(m, &self.code_hash(&e)).ok()?;
+                    Some(usb_roles(m))
+                });
+                Providers::select(roles).write(page);
+                StoreResult::Ok
+            }
             store_op::LIST => {
                 let first = (u32::from_le_bytes(page[8..12].try_into().unwrap()) as usize).min(MAX_STORED_APPS);
                 let n = (MAX_STORED_APPS - first).min(store_op::LIST_PER_PAGE);
@@ -528,6 +549,11 @@ impl AppStore {
         if let Some(other) = super::tiffin::wallet_taken(&m, running, &self.manifests()) {
             log::warn!("app store: {} names a wallet path of {}; refused", String::from_utf8_lossy(m.app_id()), other);
             return StoreResult::WalletTaken;
+        }
+        // Check before reclaiming an older version's pages.
+        let requested = usb_roles(&m);
+        if requested.mask() != 0 && self.entries().any(|(_, e)| requested.conflicts(usb_roles(&e.manifest))) {
+            return StoreResult::UsbTaken;
         }
         // a free directory entry and free pages; the old version is removed at commit, or now
         // if there is no room beside it (its pages stay unused while it runs)
@@ -678,13 +704,18 @@ impl AppStore {
             log::warn!("app store: the app manager maps up to {:08x}, the store {:08x}", ram_from, end);
             return Err(StoreResult::BadInput);
         }
-        let mut h = Sha512::new();
-        h.update(tiffin_manifest::CODE_DOMAIN);
-        self.each_part(&e.runs, STORE_IMAGE_OFFSET + e.pad + 4, e.image - 4, |b| h.update(b));
+        let code_hash = self.code_hash(&e);
         let manifest = e.manifest.to_bytes().to_vec();
         // a stale pin of this PID (an app that ended without being unregistered)
         self.unpin(pid);
-        Ok(Start { pid, code_hash: h.finalize().into(), manifest, slot })
+        Ok(Start { pid, code_hash, manifest, slot })
+    }
+
+    fn code_hash(&self, e: &Entry) -> [u8; 64] {
+        let mut h = Sha512::new();
+        h.update(tiffin_manifest::CODE_DOMAIN);
+        self.each_part(&e.runs, STORE_IMAGE_OFFSET + e.pad + 4, e.image - 4, |b| h.update(b));
+        h.finalize().into()
     }
 
     /// `START`, second half, after the identity is registered: maps the app's read-only pages,

@@ -35,8 +35,8 @@ pub const TIFFIN_REPORT_DESCRIPTOR: &[u8] = &[
     0xC0,             // End Collection
 ];
 
-/// Vendor usage page 0xFFA0, usage 1, as a Ledger's: the frames interface in `ledger-compat`
-/// builds, where it carries Ledger's APDU framing too (`demux`). The same 64-byte reports; the
+/// Vendor usage page 0xFFA0, usage 1, as a Ledger's: the frames interface in wallet mode
+/// where it carries Ledger's APDU framing too (`demux`). The same 64-byte reports; the
 /// app does Ledger's HID framing (channel, tag 0x05, sequence) itself.
 #[rustfmt::skip]
 pub const LEDGER_REPORT_DESCRIPTOR: &[u8] = &[

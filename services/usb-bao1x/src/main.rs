@@ -7,7 +7,7 @@ mod main_hosted;
 mod mappings;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod tiffin_hid;
-#[cfg(all(target_os = "xous", feature = "ledger-compat"))]
+#[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod demux;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod router;
@@ -168,7 +168,15 @@ pub(crate) fn main_hw() -> ! {
     //    another crate that implements the USB stack which can't handle Box'd structures.
     //  - It is safe to call `.init()` repeatedly because within `init()` we have an atomic bool that tracks
     //    if the interrupt handler has been hooked, and ignores further requests to hook it.
-    let mut cu = Box::new(Bao1xUsb::new(usb.clone(), irq_csr.clone(), cid, cw, &usb_alloc, &serial_number));
+    #[cfg(feature = "board-dabao")]
+    let mut router = router::Router::new();
+    #[cfg(feature = "board-dabao")]
+    router.boot_usb();
+    let mut cu = Box::new(Bao1xUsb::new(
+        usb.clone(), irq_csr.clone(), cid, cw, &usb_alloc, &serial_number,
+        #[cfg(feature = "board-dabao")]
+        router.usb,
+    ));
     cu.init();
 
     // Serial driver variables
@@ -309,9 +317,6 @@ pub(crate) fn main_hw() -> ! {
 
     #[cfg(feature = "board-dabao")]
     let mut app_perms = bao1x_hal::board::AppPermissions::new();
-    // Tiffin USB router, on the vendor HID interface (docs/usb-router.md)
-    #[cfg(feature = "board-dabao")]
-    let mut router = router::Router::new();
     #[cfg(feature = "board-dabao")]
     let mut frame_decoder = tiffin_frames::Decoder::new();
     // the log server mirrors log lines here from now on (`Opcode::LogString`), for the
@@ -649,11 +654,11 @@ pub(crate) fn main_hw() -> ! {
                 cu.irq_serviced.store(false, Ordering::SeqCst);
                 fido::page::write(p, fido::page::OK, None);
             }
-            // Ledger-compatible interface (`ledger-compat`). The gate above checked `ledger-hid`.
+            // Ledger-compatible interface (when selected at boot). The gate above checked `ledger-hid`.
             #[cfg(feature = "board-dabao")]
             Opcode::LedgerRecv => {
                 let pid = msg.sender.pid().map_or(0, |p| p.get());
-                if !cfg!(feature = "ledger-compat") || !router.ledger_claim(pid) {
+                if !router.ledger_claim(pid) {
                     if let Some(p) = fido::msg_page(msg) {
                         fido::page::write(p, fido::page::DENIED, None);
                     }
@@ -665,7 +670,7 @@ pub(crate) fn main_hw() -> ! {
             #[cfg(feature = "board-dabao")]
             Opcode::LedgerSend => {
                 let pid = msg.sender.pid().map_or(0, |p| p.get());
-                let claimed = cfg!(feature = "ledger-compat") && router.ledger_claim(pid);
+                let claimed = router.ledger_claim(pid);
                 let Some(p) = fido::msg_page(msg) else { continue };
                 if !claimed {
                     fido::page::write(p, fido::page::DENIED, None);
@@ -675,13 +680,12 @@ pub(crate) fn main_hw() -> ! {
                     fido::page::write(p, fido::page::HANGUP, None);
                     continue;
                 }
-                #[cfg(feature = "ledger-compat")]
                 {
                     let sent = cu.ledger_send(&[fido::page::data(p)]);
                     fido::page::write(p, if sent { fido::page::OK } else { fido::page::BUSY }, None);
                 }
             }
-            #[cfg(feature = "ledger-compat")]
+            #[cfg(feature = "board-dabao")]
             Opcode::IrqLedgerRx => {
                 while let Some(r) = cu.ledger_take() {
                     router.ledger.incoming(r);

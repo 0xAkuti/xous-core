@@ -1,6 +1,6 @@
-//! `ledger-compat`: the Tiffin frames interface also carries Ledger's APDU framing (Tiffin
+//! Wallet mode: the Tiffin frames interface also carries Ledger's APDU framing (Tiffin
 //! `docs/eth.md`). The controller has four IN and four OUT endpoints (`DEVCAP` reads 4/4), all
-//! taken by frames, FIDO and the console, so wallets and Tiffin share one vendor HID interface,
+//! taken on bench with FIDO and the console, so wallets and Tiffin share one vendor HID interface,
 //! and each report from the host goes to one of them:
 //!
 //! - Ledger: channel (2 bytes), tag 0x05, sequence (2 bytes, big endian); the first report

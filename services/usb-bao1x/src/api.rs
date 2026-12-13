@@ -90,7 +90,7 @@ pub enum Opcode {
     FidoTick = 1287,
     /// Internal: the app manager looks for apps that ended (every second, `manager.rs`).
     AppWatch = 1288,
-    /// Ledger-compatible HID interface (`ledger-compat` builds) for the app holding it: wait for
+    /// Ledger-compatible HID interface (when selected at boot) for the app holding it: wait for
     /// the next 64-byte report. Lend-mutable page, `fido::page`; needs `ledger-hid`. Without the
     /// interface: `DENIED`.
     LedgerRecv = 1289,
@@ -102,7 +102,7 @@ pub enum Opcode {
     IrqSerialRx = 769,
     /// Tiffin USB router: bytes arrived on the frames port
     IrqFramesRx = 770,
-    /// Ledger-compatible interface: reports arrived (`ledger-compat`)
+    /// Ledger-compatible interface: reports arrived (when selected at boot)
     IrqLedgerRx = 771,
 
     #[cfg(feature = "mass-storage")]

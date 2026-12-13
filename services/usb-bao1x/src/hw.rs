@@ -41,7 +41,7 @@ pub struct Bao1xUsb<'a> {
     pub irq_req: Option<UsbIrqReq>,
     pub wrapper: CorigineWrapper,
     pub device: UsbDevice<'a, CorigineWrapper>,
-    pub class: UsbHidClass<'a, CorigineWrapper, HidDevices<'a>>,
+    pub class: Option<UsbHidClass<'a, CorigineWrapper, HidDevices<'a>>>,
     // storage for hid_packets to expatriate from the interrupt handler
     pub hid_packet: VecDeque<[u8; 64]>,
     #[cfg(any(feature = "bench", not(feature = "board-dabao")))]
@@ -57,13 +57,13 @@ pub struct Bao1xUsb<'a> {
     pub frames_tx: VecDeque<[u8; crate::tiffin_hid::REPORT_LEN]>,
     #[cfg(feature = "board-dabao")]
     pub tiffin_hid: crate::tiffin_hid::RawTiffin<'a, CorigineWrapper>,
-    /// `ledger-compat`: the frames interface also carries Ledger's framing (`demux`). Ledger
+    /// Wallet mode: the frames interface also carries Ledger's framing (`demux`). Ledger
     /// reports from the host, preallocated (`LEDGER_RX_CAP`), drained by the main loop on
     /// `IrqLedgerRx`; replies go out through `frames_tx`.
-    #[cfg(feature = "ledger-compat")]
+    #[cfg(feature = "board-dabao")]
     pub ledger_rx: VecDeque<[u8; crate::tiffin_hid::REPORT_LEN]>,
-    #[cfg(feature = "ledger-compat")]
-    pub demux: crate::demux::Demux,
+    #[cfg(feature = "board-dabao")]
+    pub demux: Option<crate::demux::Demux>,
     // holds one HS packet - must be statically allocated in IRQ handler. Valid length is
     // passed as part of the interrupt recovery message.
     pub serial_rx: [u8; SERIAL_MAX_PACKET_SIZE],
@@ -85,28 +85,29 @@ impl<'a> Bao1xUsb<'a> {
         cw: CorigineWrapper,
         usb_alloc: &'a UsbBusAllocator<CorigineWrapper>,
         serial_number: &'a String,
+        #[cfg(feature = "board-dabao")] roles: keystore_api::tiffin::usb::Providers,
     ) -> Self {
-        // dabao: the Tiffin frames interface takes the keyboard's endpoints. Allocated first, it is
-        // interface 0 (as bridge/99-dabao.rules expects); FIDO is 1, the console serial port 2
-        // (docs/usb-router.md), in bench builds only
-        #[cfg(all(feature = "board-dabao", not(feature = "ledger-compat")))]
-        let tiffin_hid = crate::tiffin_hid::RawTiffin::new(usb_alloc);
-        // ledger-compat: the same interface, with a Ledger's report descriptor (usage page
-        // 0xFFA0), carries both framings (`demux`): all four IN endpoints are taken, so there is
-        // no room for an interface of its own. Interface 0, as on a Ledger.
-        #[cfg(feature = "ledger-compat")]
-        let tiffin_hid = crate::tiffin_hid::RawTiffin::with(
-            usb_alloc,
-            crate::tiffin_hid::LEDGER_REPORT_DESCRIPTOR,
-            "Tiffin frames and Ethereum",
-        );
+        // Interface 0 always carries the router. A kept wallet selects the shared descriptor
+        // and USB identity. FIDO, when present, is interface 1. Bench CDC follows both.
         #[cfg(feature = "board-dabao")]
-        let class = UsbHidClassBuilder::new().add_device(RawFidoConfig::default()).build(usb_alloc);
+        let tiffin_hid = if roles.ledger.is_some() {
+            crate::tiffin_hid::RawTiffin::with(
+                usb_alloc,
+                crate::tiffin_hid::LEDGER_REPORT_DESCRIPTOR,
+                "Tiffin frames and wallet",
+            )
+        } else {
+            crate::tiffin_hid::RawTiffin::new(usb_alloc)
+        };
+        #[cfg(feature = "board-dabao")]
+        let class = roles.fido.map(|_| {
+            UsbHidClassBuilder::new().add_device(RawFidoConfig::default()).build(usb_alloc)
+        });
         #[cfg(not(feature = "board-dabao"))]
-        let class = UsbHidClassBuilder::new()
+        let class = Some(UsbHidClassBuilder::new()
             .add_device(NKROBootKeyboardConfig::default())
             .add_device(RawFidoConfig::default())
-            .build(usb_alloc);
+            .build(usb_alloc));
 
         // Allocating a class consumes endpoints even if it is never polled.
         #[cfg(any(feature = "bench", not(feature = "board-dabao")))]
@@ -132,16 +133,14 @@ impl<'a> Bao1xUsb<'a> {
         let product = "Baosec";
         #[cfg(feature = "board-baosec")]
         let pid = 0x6198;
-        #[cfg(all(feature = "board-dabao", not(feature = "ledger-compat")))]
-        let product = "Dabao";
-        #[cfg(feature = "board-dabao")]
-        let pid = 0x6197;
-        #[cfg(not(feature = "ledger-compat"))]
+        #[cfg(feature = "board-baosec")]
         let (vid, manufacturer) = (0x1d50, "Baochip");
-        // Ledger's vendor id and a Nano S Plus product id (model 0x50 in the high byte, which
-        // hosts read): wallets find Ledgers by these
-        #[cfg(feature = "ledger-compat")]
-        let (vid, pid, manufacturer, product) = (0x2c97, 0x5011, "Ledger", "Tiffin Dabao");
+        #[cfg(feature = "board-dabao")]
+        let (vid, pid, manufacturer, product) = if roles.ledger.is_some() {
+            (0x2c97, 0x5011, "Ledger", "Tiffin Dabao")
+        } else {
+            (0x1d50, 0x6197, "Baochip", "Dabao")
+        };
         let device = UsbDeviceBuilder::new(&usb_alloc, UsbVidPid(vid, pid))
             .manufacturer(manufacturer)
             .product(product)
@@ -171,10 +170,10 @@ impl<'a> Bao1xUsb<'a> {
             frames_tx: VecDeque::with_capacity(FRAMES_TX_CAP),
             #[cfg(feature = "board-dabao")]
             tiffin_hid,
-            #[cfg(feature = "ledger-compat")]
-            ledger_rx: VecDeque::with_capacity(LEDGER_RX_CAP),
-            #[cfg(feature = "ledger-compat")]
-            demux: crate::demux::Demux::new(),
+            #[cfg(feature = "board-dabao")]
+            ledger_rx: VecDeque::with_capacity(if roles.ledger.is_some() { LEDGER_RX_CAP } else { 0 }),
+            #[cfg(feature = "board-dabao")]
+            demux: roles.ledger.map(|_| crate::demux::Demux::new()),
             serial_rx: [0u8; SERIAL_MAX_PACKET_SIZE],
             double_lock: AtomicBool::new(false),
             led_state: KeyboardLedsReport::default(),
@@ -340,7 +339,7 @@ impl<'a> Bao1xUsb<'a> {
     /// Queues Ledger reports for the host, all together so they never interleave with a
     /// frame's, and starts sending (as `frames_send`). False (nothing queued) if there is no
     /// room for all of them.
-    #[cfg(feature = "ledger-compat")]
+    #[cfg(feature = "board-dabao")]
     pub fn ledger_send(&mut self, reports: &[[u8; crate::tiffin_hid::REPORT_LEN]]) -> bool {
         let queued = self.irq_masked(|u| {
             if u.frames_tx.len() + reports.len() > FRAMES_TX_CAP {
@@ -360,7 +359,7 @@ impl<'a> Bao1xUsb<'a> {
     }
 
     /// The next report the host sent on the Ledger interface.
-    #[cfg(feature = "ledger-compat")]
+    #[cfg(feature = "board-dabao")]
     pub fn ledger_take(&mut self) -> Option<[u8; crate::tiffin_hid::REPORT_LEN]> {
         self.irq_masked(|u| u.ledger_rx.pop_front())
     }
@@ -395,7 +394,7 @@ pub enum UsbIrqReq {
 }
 
 /// Ledger reports from the host buffered (an APDU of 255 bytes is 5 reports).
-#[cfg(feature = "ledger-compat")]
+#[cfg(feature = "board-dabao")]
 pub const LEDGER_RX_CAP: usize = 16;
 
 pub const CORIGINE_IRQ_MASK: u32 = 0x1;
@@ -503,17 +502,21 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                 }
 
                 let device = usb.device.borrow_mut();
-                let class = usb.class.borrow_mut();
+                let class = &mut usb.class;
                 #[cfg(any(feature = "bench", not(feature = "board-dabao")))]
                 let serial = usb.serial_port.borrow_mut();
-                // a dabao release has no serial port: its class is never polled, so the host
-                // never sees the interface (bench builds keep it for the console)
                 #[cfg(feature = "bench")]
-                let polled = device.poll(&mut [class, serial as &mut dyn UsbClass<_>, &mut usb.tiffin_hid]);
+                let polled = match class {
+                    Some(hid) => device.poll(&mut [hid, serial, &mut usb.tiffin_hid]),
+                    None => device.poll(&mut [serial, &mut usb.tiffin_hid]),
+                };
                 #[cfg(all(feature = "board-dabao", not(feature = "bench")))]
-                let polled = device.poll(&mut [class, &mut usb.tiffin_hid]);
+                let polled = match class {
+                    Some(hid) => device.poll(&mut [hid, &mut usb.tiffin_hid]),
+                    None => device.poll(&mut [&mut usb.tiffin_hid]),
+                };
                 #[cfg(not(feature = "board-dabao"))]
-                let polled = device.poll(&mut [class, serial as &mut dyn UsbClass<_>]);
+                let polled = device.poll(&mut [class.as_mut().unwrap(), serial as &mut dyn UsbClass<_>]);
                 if polled {
                     #[cfg(any(feature = "bench", not(feature = "board-dabao")))]
                     if let Ok(count) = serial.read(&mut usb.serial_rx) {
@@ -527,8 +530,7 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                     {
                         let mut r = [0u8; crate::tiffin_hid::REPORT_LEN];
                         let mut got = usb.tiffin_hid.read_report(&mut r).is_ok();
-                        #[cfg(feature = "ledger-compat")]
-                        if got && usb.demux.route(&r) == crate::demux::Route::Ledger {
+                        if got && usb.demux.as_mut().is_some_and(|d| d.route(&r) == crate::demux::Route::Ledger) {
                             got = false;
                             // never grow: a host that floods the interface loses reports
                             if usb.ledger_rx.len() < LEDGER_RX_CAP {
@@ -554,7 +556,7 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                         }
                     }
                     #[cfg(not(feature = "board-dabao"))]
-                    match class.device::<NKROBootKeyboard<_>, _>().read_report() {
+                    match class.as_mut().unwrap().device::<NKROBootKeyboard<_>, _>().read_report() {
                         Ok(l) => {
                             usb.led_state = l;
                         }
@@ -567,20 +569,22 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
                     // fallible), so we use a pre-allocated storage (usb.hid_packet) to
                     // pass the data to userspace, which is then notified with `IrqFidoRx`
                     // to read the stashed data
-                    match class.device::<RawFido<'_, _>, _>().read_report() {
-                        Ok(u2f_report) => {
-                            // crate::println!("got report {:x?}", u2f_report);
-                            usb.hid_packet.push_back(u2f_report.packet);
-                            xous::try_send_message(
-                                usb.conn,
-                                Message::new_scalar(Opcode::IrqFidoRx.to_usize().unwrap(), 0, 0, 0, 0),
-                            )
-                            .ok();
+                    if let Some(class) = class {
+                        match class.device::<RawFido<'_, _>, _>().read_report() {
+                            Ok(u2f_report) => {
+                                // crate::println!("got report {:x?}", u2f_report);
+                                usb.hid_packet.push_back(u2f_report.packet);
+                                xous::try_send_message(
+                                    usb.conn,
+                                    Message::new_scalar(Opcode::IrqFidoRx.to_usize().unwrap(), 0, 0, 0, 0),
+                                )
+                                .ok();
+                            }
+                            Err(e) => match e {
+                                UsbError::WouldBlock => {}
+                                _ => crate::println!("U2F ERR: {:?}", e),
+                            },
                         }
-                        Err(e) => match e {
-                            UsbError::WouldBlock => {}
-                            _ => crate::println!("U2F ERR: {:?}", e),
-                        },
                     }
                 }
                 // a finished IN transfer frees a buffer for the next frame report
@@ -617,9 +621,14 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
             usb.csr.wo(IMAN, usb.csr.ms(IMAN_IE, 1) | usb.csr.ms(IMAN_IP, 1));
         }
     } else if (pending & SW_IRQ_MASK) != 0 {
-        let composite = usb.class.borrow_mut();
+        let composite = usb.class.as_mut();
         match usb.irq_req.take() {
             Some(UsbIrqReq::FidoTx) => {
+                let Some(composite) = composite else {
+                    usb.fido_tx_queue.borrow_mut().clear();
+                    usb.irq_serviced.store(true, Ordering::SeqCst);
+                    return;
+                };
                 let u2f = composite.device::<RawFido<'_, _>, _>();
                 // you know, I'm not 100% sure we *can* write multiple reports without taking
                 // another interrupt. But, in practice, we /should/ only ever get one event
@@ -643,7 +652,7 @@ pub(crate) fn composite_handler(_irq_no: usize, arg: *mut usize) {
             }
             #[cfg(not(feature = "board-dabao"))]
             Some(UsbIrqReq::KbdTx) => {
-                let keyboard = composite.device::<NKROBootKeyboard<'_, _>, _>();
+                let keyboard = composite.unwrap().device::<NKROBootKeyboard<'_, _>, _>();
                 usb.kbd_tx_queue.borrow_mut().make_contiguous();
                 let kbd_events = usb.kbd_tx_queue.borrow().as_slices().0.to_vec();
                 keyboard.write_report(kbd_events).ok();

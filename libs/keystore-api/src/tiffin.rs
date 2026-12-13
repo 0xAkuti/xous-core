@@ -1,6 +1,8 @@
 //! Tiffin key service wire formats (Tiffin `docs/app-identity.md`). Fixed byte layouts in a lent
 //! page, so neither side needs a serializer.
 
+pub mod usb;
+
 /// Identity status, as set by the loader.
 pub const STATUS_UNKNOWN: u8 = 0; // the caller is not a detached app
 pub const STATUS_VERIFIED: u8 = 1;
@@ -834,6 +836,8 @@ pub mod store_op {
     /// Checks a paired computer's request to read the diagnostics log from a point on. in: from
     /// u32 at 8, owner signature [64] at 12 over `OWNER_OP_LOG`. The app manager keeps the log.
     pub const LOG: u8 = 26;
+    /// Verified USB providers for the next enumeration. See `usb::Providers`.
+    pub const USB: u8 = 27;
 }
 
 /// App data backup: the whole app data region, sealed in chunks under a key only a device with
@@ -987,6 +991,7 @@ pub enum StoreResult {
     WrongPhrase = 16,
     /// A wallet path of the manifest overlaps one of another app, running or installed.
     WalletTaken = 17,
+    UsbTaken = 18,
     NoAnswer = 0xffff_ffff,
 }
 
@@ -1012,6 +1017,7 @@ impl StoreResult {
             WrongDevice,
             WrongPhrase,
             WalletTaken,
+            UsbTaken,
         ]
             .into_iter()
             .find(|r| *r as u32 == v)

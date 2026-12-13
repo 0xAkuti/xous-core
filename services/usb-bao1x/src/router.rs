@@ -1,7 +1,7 @@
 //! Tiffin USB router (Tiffin `docs/usb-router.md`). Security-critical.
 //!
-//! Carries frames between the host and detached apps over the second CDC serial port (the
-//! first is the console). The host addresses an app by its verified app id (optionally pinned to an
+//! Carries frames between the host and detached apps over HID interface 0. The
+//! host addresses an app by its verified app id (optionally pinned to an
 //! identity prefix); the router looks the target up in the key service's app table, so only
 //! apps with a verified manifest granting `usb-frames` can receive frames, and a frame never
 //! goes to a different app than the one named. An app id that two verified apps share (same
@@ -41,7 +41,14 @@ struct Listener {
     queue: VecDeque<Pending>,
 }
 
+use keystore_api::tiffin::usb::Providers;
+
 pub struct Router {
+    /// Fixed until the next boot. Never change descriptors in a host session.
+    pub(crate) usb: Providers,
+    next_usb: Option<Providers>,
+    /// RAM loads, even of the same identity, cannot claim an installed app's interface.
+    pub(crate) stored_pids: Vec<u8>,
     keystore: Option<xous::CID>,
     /// The key service's app table with runtime flags. Boot entries never change (boot PIDs are
     /// never reassigned); the app manager reloads it after loading or unloading an app.
@@ -55,7 +62,7 @@ pub struct Router {
     pub(crate) stream: Option<crate::manager::Stream>,
     /// FIDO HID interface and user presence for apps (fido.rs).
     pub(crate) fido: crate::fido::FidoPort,
-    /// The Ledger-compatible HID interface (`ledger-compat` builds) for the app holding it.
+    /// The Ledger-compatible HID interface (when selected at boot) for the app holding it.
     pub(crate) ledger: crate::fido::HidPort,
     /// A manager request waiting for a touch (device setup or reset): (seq, payload).
     touch_op: Option<(u32, Vec<u8>)>,
@@ -79,6 +86,9 @@ fn listener_index(listeners: &mut Vec<Listener>, pid: u8) -> usize {
 impl Router {
     pub fn new() -> Self {
         Router {
+            usb: Providers::default(),
+            next_usb: None,
+            stored_pids: Vec::new(),
             keystore: None,
             apps: None,
             listeners: Vec::new(),
@@ -94,28 +104,41 @@ impl Router {
         }
     }
 
-    /// Whether `pid` holds the FIDO interface (taking it if free, or if its holder is no longer
-    /// a verified app with `fido`).
+    pub(crate) fn boot_usb(&mut self) {
+        if let Some(roles) = self.next_usb() {
+            self.usb = roles;
+        } else {
+            log::warn!("USB: no verified app store, keeping the router only");
+        }
+    }
+
+    /// Verify images once per store change, never for every status refresh.
+    fn next_usb(&mut self) -> Option<Providers> {
+        if self.next_usb.is_none() {
+            let page = self.keystore_store(keystore_api::tiffin::store_op::USB, |_| {}).ok()?;
+            self.next_usb = Some(Providers::read(&page));
+        }
+        self.next_usb
+    }
+
+    fn provider(&mut self, pid: u8, owner: Option<[u8; 32]>, permission: u32) -> bool {
+        self.stored_pids.contains(&pid) && self.load_apps().is_some_and(|apps| {
+            apps.iter().any(|(p, id, _)| {
+                *p == pid && id.verified() && Some(id.identity) == owner && id.permissions & permission != 0
+            })
+        })
+    }
+
     pub(crate) fn fido_claim(&mut self, pid: u8) -> bool {
-        let apps = self.load_apps().map(|a| a.to_vec()).unwrap_or_default();
-        let has_fido = |p: u8| {
-            apps.iter().any(|(q, id, _)| *q == p && id.verified() && id.permissions & tiffin_manifest::perm::FIDO != 0)
-        };
-        self.fido.claim(pid, has_fido)
+        self.provider(pid, self.usb.fido, tiffin_manifest::perm::FIDO)
+            && self.fido.claim(pid, |p| self.stored_pids.contains(&p))
     }
 
-    /// Whether `pid` holds the Ledger-compatible interface (`ledger-compat`), as `fido_claim`.
     pub(crate) fn ledger_claim(&mut self, pid: u8) -> bool {
-        let apps = self.load_apps().map(|a| a.to_vec()).unwrap_or_default();
-        let may = |p: u8| {
-            apps.iter()
-                .any(|(q, id, _)| *q == p && id.verified() && id.permissions & tiffin_manifest::perm::LEDGER_HID != 0)
-        };
-        // only a verified app with the permission takes it (the gate checked the sender's)
-        may(pid) && self.ledger.claim(pid, may)
+        self.provider(pid, self.usb.ledger, tiffin_manifest::perm::LEDGER_HID)
+            && self.ledger.claim(pid, |p| self.stored_pids.contains(&p))
     }
 
-    /// Whether the presence/receive ticker must run.
     pub(crate) fn ticking(&self) -> bool { self.fido.active() || self.ledger.active() }
 
     /// `PresenceWait` from `pid`: a window is keyed by its PID and verified identity.
@@ -186,6 +209,7 @@ impl Router {
         let ended = self.outstanding.iter().filter(|(_, p)| *p == pid).map(|(s, _)| err_reply(*s, reason::APP));
         self.ended_replies.extend(ended);
         self.outstanding.retain(|(_, p)| *p != pid);
+        self.stored_pids.retain(|p| *p != pid);
         self.fido.forget(pid);
         self.ledger.forget(pid);
     }
@@ -228,7 +252,11 @@ impl Router {
         op: u8,
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<Vec<u8>, keystore_api::tiffin::StoreResult> {
-        use keystore_api::tiffin::{StoreResult, store_request, store_result};
+        use keystore_api::tiffin::{StoreResult, store_op, store_request, store_result};
+        // BEGIN can reclaim an old version even if the following upload fails.
+        if matches!(op, store_op::BEGIN | store_op::COMMIT | store_op::REMOVE) {
+            self.next_usb = None;
+        }
         let conn = self.keystore_conn().ok_or(StoreResult::NoAnswer)?;
         let mut mem = xous::map_memory(None, None, 4096, xous::MemoryFlags::R | xous::MemoryFlags::W)
             .map_err(|_| StoreResult::NoAnswer)?;
@@ -465,6 +493,9 @@ impl Router {
             pg[8] = keystore_api::tiffin::store_op::BOOT_CHECK
         }) {
             writeln!(text, "- bootwait {}", pg[8]).ok();
+        }
+        if let Some(next) = self.next_usb() {
+            writeln!(text, "- usb {} {} {}", self.usb.mask(), next.mask(), (next != self.usb) as u8).ok();
         }
         // RAM a new app could be given: "- room bytes"
         if let Some(room) = self.ram_room() {
