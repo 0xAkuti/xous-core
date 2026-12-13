@@ -10,6 +10,7 @@ use num_traits::*;
 use usb_device::class_prelude::*;
 use usb_device::device::UsbDevice;
 use usb_device::prelude::*;
+#[cfg(any(feature = "bench", not(feature = "board-dabao")))]
 use usbd_serial::SerialPort;
 use utralib::{AtomicCsr, utra};
 use xous::Message;
@@ -43,6 +44,7 @@ pub struct Bao1xUsb<'a> {
     pub class: UsbHidClass<'a, CorigineWrapper, HidDevices<'a>>,
     // storage for hid_packets to expatriate from the interrupt handler
     pub hid_packet: VecDeque<[u8; 64]>,
+    #[cfg(any(feature = "bench", not(feature = "board-dabao")))]
     pub serial_port: SerialPort<'a, CorigineWrapper, [u8; 1024], [u8; 1024]>,
     /// Tiffin USB router (Tiffin `docs/usb-router.md`), over the vendor HID interface
     /// (`tiffin_hid`): frame bytes received in the interrupt handler, preallocated
@@ -106,9 +108,13 @@ impl<'a> Bao1xUsb<'a> {
             .add_device(RawFidoConfig::default())
             .build(usb_alloc);
 
-        let rx_buf = [0u8; SERIAL_MAX_PACKET_SIZE * 2];
-        let tx_buf = [0u8; SERIAL_MAX_PACKET_SIZE * 2];
-        let serial_port = SerialPort::new_with_store(&usb_alloc, rx_buf, tx_buf);
+        // Allocating a class consumes endpoints even if it is never polled.
+        #[cfg(any(feature = "bench", not(feature = "board-dabao")))]
+        let serial_port = SerialPort::new_with_store(
+            usb_alloc,
+            [0u8; SERIAL_MAX_PACKET_SIZE * 2],
+            [0u8; SERIAL_MAX_PACKET_SIZE * 2],
+        );
         // HACK ALERT: due to a shortcoming in the usb-device implementation, inside the interrupt handler we
         // have to catch and parse SETUP-OUT sequences. Basically the driver assumes that the OUT endpoint is
         // always configured to trigger, but in our stack every time we have an OUT on EP0, we have to
@@ -157,6 +163,7 @@ impl<'a> Bao1xUsb<'a> {
             kbd_tx_queue: RefCell::new(VecDeque::new()),
             irq_req: None,
             hid_packet: VecDeque::with_capacity(4),
+            #[cfg(any(feature = "bench", not(feature = "board-dabao")))]
             serial_port,
             #[cfg(feature = "board-dabao")]
             frames_rx: VecDeque::with_capacity(FRAMES_RX_CAP),
@@ -243,6 +250,14 @@ impl<'a> Bao1xUsb<'a> {
         self.irq_csr.wo(utra::irqarray1::EV_ENABLE, CORIGINE_IRQ_MASK | SW_IRQ_MASK);
     }
 
+    #[cfg(all(feature = "board-dabao", not(feature = "bench")))]
+    pub fn serial_write_irq_safe(&mut self, _data: &[u8]) -> usb_device::Result<usize> {
+        Err(UsbError::InvalidState)
+    }
+
+    #[cfg(all(feature = "board-dabao", not(feature = "bench")))]
+    pub fn serial_flush_irq_safe(&mut self) -> usb_device::Result<()> { Err(UsbError::InvalidState) }
+
     /// Writes data to the USB CDC serial transmit buffer while preventing
     /// re-entry from the Corigine USB interrupt handler.
     ///
@@ -257,6 +272,7 @@ impl<'a> Bao1xUsb<'a> {
     /// Pending interrupt events are not cleared here. An event raised while
     /// the interrupt is masked remains pending and is processed after the
     /// previous interrupt-enable state is restored.
+    #[cfg(any(feature = "bench", not(feature = "board-dabao")))]
     pub fn serial_write_irq_safe(&mut self, data: &[u8]) -> usb_device::Result<usize> {
         // IRQARRAY1 is currently dedicated to the Corigine USB implementation,
         // so this code assumes there are no concurrent writers to EV_ENABLE.
@@ -351,6 +367,7 @@ impl<'a> Bao1xUsb<'a> {
 
     /// Flushes the USB CDC serial transmit buffer without allowing the USB
     /// interrupt handler to access the same `usbd-serial` state concurrently.
+    #[cfg(any(feature = "bench", not(feature = "board-dabao")))]
     pub fn serial_flush_irq_safe(&mut self) -> usb_device::Result<()> {
         let previous_enable = self.irq_csr.r(utra::irqarray1::EV_ENABLE);
 
