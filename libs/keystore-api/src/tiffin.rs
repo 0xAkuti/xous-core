@@ -16,7 +16,7 @@ pub const IDENTITY_LEN: usize = 204;
 /// `TiffinWhoAmI` also answers how the device's master was made (`setup::origin`) at this offset.
 pub const WHOAMI_ORIGIN: usize = IDENTITY_LEN;
 /// Size of an app manifest (`tiffin_manifest::LEN`).
-pub const MAX_MANIFEST: usize = 464;
+pub const MAX_MANIFEST: usize = 976;
 /// Bytes of an app's wallet paths (`tiffin_manifest::wallet::AREA`).
 pub const WALLET_AREA: usize = 224;
 
@@ -704,7 +704,7 @@ pub const MAX_STORED_APPS: usize = 16;
 /// description for computers (Tiffin `docs/app-commands.md`), opaque here.
 pub const STORE_MAGIC: &[u8; 4] = b"TFNS";
 /// 6: manifests in format 3 (wallet paths on a curve, 464 bytes).
-pub const STORE_FORMAT: u32 = 6;
+pub const STORE_FORMAT: u32 = 7;
 pub const STORE_HEADER_LEN: usize = 4 + 4 + 4 + 4 + 64 + MAX_MANIFEST + 4;
 pub const STORE_IMAGE_OFFSET: usize = 4096;
 /// Largest host part.
@@ -841,7 +841,7 @@ pub mod store_op {
     /// Checks a paired computer's request to read the diagnostics log from a point on. in: from
     /// u32 at 8, owner signature [64] at 12 over `OWNER_OP_LOG`. The app manager keeps the log.
     pub const LOG: u8 = 26;
-    /// Verified USB providers for the next enumeration. See `usb::Providers`.
+    /// The USB declarations of verified stored apps for the next enumeration (`usb::write_declared`).
     pub const USB: u8 = 27;
 }
 

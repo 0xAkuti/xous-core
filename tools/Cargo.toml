@@ -36,7 +36,7 @@ hex-literal = "1.0.0"
 byteorder = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tiffin-manifest = { version = "=0.1.1" }
+tiffin-manifest = { version = "=0.3.0" }
 
 # Maintainer's note: bao1x-api has to be bumped anytime parameters such as the
 # size of the signature block or offsets in RRAM are changed, so that it can be

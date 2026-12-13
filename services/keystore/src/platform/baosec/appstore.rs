@@ -27,16 +27,10 @@ use keystore_api::tiffin::{
     STORE_HEADER_LEN, STORE_IMAGE_OFFSET, STORE_LIST_ENTRY, STORE_MAGIC, StoreResult, owner_message, store_answer, store_op,
 };
 use sha2::{Digest, Sha512};
-use tiffin_manifest::{Manifest, PageSource, perm};
-use keystore_api::tiffin::usb::Providers;
+use tiffin_manifest::{Manifest, PageSource};
+use keystore_api::tiffin::usb::{self as usb, Declared};
 
-fn usb_roles(m: &Manifest) -> Providers {
-    let identity = m.identity::<Sha512>();
-    Providers {
-        fido: (m.permissions & perm::FIDO != 0).then_some(identity),
-        ledger: (m.permissions & perm::LEDGER_HID != 0).then_some(identity),
-    }
-}
+fn declared(m: &Manifest) -> Declared { Declared { owner: m.identity::<Sha512>(), usb: m.usb().clone() } }
 
 const PAGE: usize = 4096;
 /// Most sections in a runtime image (as the app manager).
@@ -73,8 +67,9 @@ fn name_ok(name: &[u8; OWNER_NAME_LEN]) -> bool {
 /// Most runs of pages an entry may take.
 const MAX_RUNS: usize = 7;
 /// Directory version: entries list runs of pages (2); apps with manifest format 2 (3); format 3,
-/// wallet paths on a curve (4: older entries are dropped, their manifests no longer parse).
-const DIR_VERSION: u32 = 4;
+/// wallet paths on a curve (4); format 4, USB declarations (5: older entries are dropped, their
+/// manifests no longer parse).
+const DIR_VERSION: u32 = 5;
 
 /// A run of store pages, within one range.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -462,15 +457,7 @@ impl AppStore {
             store_op::COMMIT => self.commit(rram),
             store_op::REMOVE => self.remove(page, rram, owners),
             store_op::USB => {
-                let roles = self.entries().filter_map(|(_, e)| {
-                    let m = &e.manifest;
-                    if m.permissions & (perm::FIDO | perm::LEDGER_HID) == 0 {
-                        return None;
-                    }
-                    super::tiffin::check(m, &self.code_hash(&e)).ok()?;
-                    Some(usb_roles(m))
-                });
-                Providers::select(roles).write(page);
+                usb::write_declared(page, &self.declared_verified());
                 StoreResult::Ok
             }
             store_op::LIST => {
@@ -551,8 +538,8 @@ impl AppStore {
             return StoreResult::WalletTaken;
         }
         // Check before reclaiming an older version's pages.
-        let requested = usb_roles(&m);
-        if requested.mask() != 0 && self.entries().any(|(_, e)| requested.conflicts(usb_roles(&e.manifest))) {
+        if !m.usb().is_empty() && usb::conflicts(&declared(&m), &self.declared_stored()) {
+            log::warn!("app store: {} declares a USB interface another app has; refused", String::from_utf8_lossy(m.app_id()));
             return StoreResult::UsbTaken;
         }
         // a free directory entry and free pages; the old version is removed at commit, or now
@@ -709,6 +696,32 @@ impl AppStore {
         // a stale pin of this PID (an app that ended without being unregistered)
         self.unpin(pid);
         Ok(Start { pid, code_hash, manifest, slot })
+    }
+
+    /// The USB declarations of the stored apps, the newest version of each identity, in
+    /// directory order.
+    fn declared_stored(&self) -> Vec<Declared> { self.declared_where(|_, _| true) }
+
+    /// As `declared_stored`, only apps whose image matches the code hash their manifest signs
+    /// (what may start).
+    fn declared_verified(&self) -> Vec<Declared> {
+        self.declared_where(|store, e| super::tiffin::check(&e.manifest, &store.code_hash(e)).is_ok())
+    }
+
+    fn declared_where(&self, ok: impl Fn(&Self, &Entry) -> bool) -> Vec<Declared> {
+        let entries: Vec<Entry> = self.entries().map(|(_, e)| e).filter(|e| !e.manifest.usb().is_empty()).collect();
+        let newest = |e: &Entry| {
+            let id = e.manifest.identity::<Sha512>();
+            !entries.iter().any(|o| o.manifest.identity::<Sha512>() == id && o.manifest.app_version > e.manifest.app_version)
+        };
+        let mut out: Vec<Declared> = Vec::new();
+        for e in entries.iter().filter(|e| newest(e) && ok(self, e)) {
+            let d = declared(&e.manifest);
+            if !out.iter().any(|o| o.owner == d.owner) {
+                out.push(d);
+            }
+        }
+        out
     }
 
     fn code_hash(&self, e: &Entry) -> [u8; 64] {

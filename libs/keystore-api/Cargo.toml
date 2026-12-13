@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+tiffin-manifest = "=0.3.0"
 xous = "0.9.71"
 xous-ipc = { version = "0.10.12", optional = true }
 xous-names = { package = "xous-api-names", version = "0.9.73", optional = true }

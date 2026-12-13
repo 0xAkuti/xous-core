@@ -9,7 +9,7 @@ edition = "2021"
 unused_dependencies = "allow"
 
 [dependencies]
-tiffin-manifest = { version = "=0.1.1" }
+tiffin-manifest = { version = "=0.3.0" }
 utralib = { version = "0.1.27", optional = true, default-features = false, features = [
     "bao1x",
 ] }
