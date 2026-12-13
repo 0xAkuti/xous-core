@@ -7,6 +7,7 @@
 //! (`ApduRecv`, `ApduReply`). Report and APDU contents are never logged.
 
 use keystore_api::tiffin::usb::{ENDPOINTS, Owner, Selection};
+use tiffin_manifest::usb::Class;
 
 use crate::ccid::{Action, Reader};
 use crate::fido::{HidPort, answer_port, port, port_page};
@@ -98,6 +99,15 @@ impl Interfaces {
             Target::Ledger => crate::tiffin_hid::REPORT_LEN,
             Target::Hid(i) => self.sel.hid[i].info.input,
         }
+    }
+
+    /// Whether `report` on `t` acts on the computer and so needs the person: a keyboard or
+    /// mouse report with any key, button or movement (an all-zero report releases everything).
+    pub fn acts(&self, t: Target, report: &[u8]) -> bool {
+        let Target::Hid(i) = t else { return false };
+        let info = &self.sel.hid[i].info;
+        let body = if info.report_ids { report.get(1..).unwrap_or(&[]) } else { report };
+        matches!(info.class, Class::Keyboard | Class::Mouse) && body.iter().any(|b| *b != 0)
     }
 
     /// A report from the computer on app HID interface `i`.

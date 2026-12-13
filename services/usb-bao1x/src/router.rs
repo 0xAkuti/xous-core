@@ -56,6 +56,8 @@ pub struct Router {
     /// never reassigned); the app manager reloads it after loading or unloading an app.
     apps: Option<Vec<(u8, Identity, bool)>>,
     listeners: Vec<Listener>,
+    /// When the request being handled came (ms).
+    pub(crate) request_at: u64,
     /// Requests delivered to an app and not yet answered: (seq, pid).
     outstanding: Vec<(u32, u8)>,
     /// App manager upload in progress (manager.rs).
@@ -92,6 +94,7 @@ impl Router {
             keystore: None,
             apps: None,
             listeners: Vec::new(),
+            request_at: 0,
             outstanding: Vec::new(),
             upload: None,
             stream: None,
@@ -144,6 +147,18 @@ impl Router {
         let t = self.usb.target(&owner, index)?;
         let stored = &self.stored_pids;
         self.usb.claim(t, pid, |p| stored.contains(&p)).then_some(t)
+    }
+
+    /// Whether `pid` may send `report` on `t`: a keyboard or mouse report that acts on the
+    /// computer needs a touch (`FidoPort::acting`).
+    pub(crate) fn usb_send_allowed(&mut self, pid: u8, t: crate::usbif::Target, report: &[u8], now: u64) -> bool {
+        if !self.usb.acts(t, report) {
+            return true;
+        }
+        match self.usb_owner(pid) {
+            Some(o) => self.fido.acting((pid, o), now),
+            None => false,
+        }
     }
 
     /// Whether an app with identity `o` runs from the store now.
@@ -427,6 +442,7 @@ impl Router {
     /// prefixes), then optional `ram:used:limit:peak` and `touch:seconds` (an open touch window).
     /// Bytes 0x10-0x2f first: the app manager, store, setup and backup (manager.rs).
     fn router_request(&mut self, req: &Request, now: u64) -> Option<Vec<u8>> {
+        self.request_at = now;
         if matches!(req.payload.first(), Some(0x10..=0x2f)) {
             if let Some(r) = self.install_refusal(&req.payload) {
                 return Some(own_reply(req.seq, &r));

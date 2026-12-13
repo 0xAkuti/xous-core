@@ -57,6 +57,9 @@ pub mod port {
     pub const BUSY: u32 = super::page::BUSY;
     /// A report longer than the interface's, or an APDU that doesn't fit.
     pub const TOO_LONG: u32 = 7;
+    /// A keyboard or mouse report that acts on the computer, with no touch for it
+    /// (`FidoPort::acting`): wait for a press, then send it again.
+    pub const NEEDS_TOUCH: u32 = 8;
     pub const DATA: usize = 12;
     pub const MAX_DATA: usize = 512;
     pub const LEN: usize = DATA + MAX_DATA;
@@ -216,7 +219,14 @@ pub struct FidoPort {
     /// usb-bao1x itself waits for a touch (an app manager request, `manager.rs`), and its answer.
     self_wait: bool,
     self_answer: Option<Answer>,
+    /// By PID: when the app's last wait was approved (a touch, a hold or its window), or it
+    /// last sent a keyboard or mouse report that acts (`acting`).
+    approved: Vec<(u8, u64)>,
 }
+
+/// How long a keyboard or mouse report may act on the computer after the app's last approved
+/// touch, or its last such report.
+pub const ACTING_MS: u64 = 10_000;
 
 /// The waiter id usb-bao1x uses for its own waits (no app has PID 0).
 const SELF_PID: u8 = 0;
@@ -228,6 +238,7 @@ impl FidoPort {
             presence_wait: None,
             self_wait: false,
             self_answer: None,
+            approved: Vec::new(),
         }
     }
 
@@ -247,6 +258,7 @@ impl FidoPort {
         let owner = (pid, identity.unwrap_or([0; 32]));
         match self.presence.wait(pid, now, timeout, false, window) {
             Some(a) => {
+                self.note(a, pid, now);
                 let (c, d) = self.presence_answer(a, owner, now);
                 page::write(p, c, Some(&d))
             }
@@ -269,17 +281,26 @@ impl FidoPort {
 
     /// Development console: as if PROG was pressed (`hold`: as if PB1 was held).
     pub fn simulate_press(&mut self, now: u64, what: Simulated) {
+        if what == Simulated::Refuse {
+            // as the refuse pad: it also ends keyboard and mouse use (`acting`)
+            self.approved.clear();
+        }
         if let Some(a) = self.presence.simulate(now, what) {
             self.answer_presence(a, now);
         }
     }
 
     fn answer_presence(&mut self, a: Answer, now: u64) {
+        // any touch of the refuse pad also ends keyboard and mouse use (`acting`)
+        if matches!(a, Answer::Locked | Answer::Refused) {
+            self.approved.clear();
+        }
         if a == Answer::Locked {
             log::info!("presence: refuse pad, touch windows closed");
             return;
         }
         if let Some((env, owner)) = self.presence_wait.take() {
+            self.note(a, owner.0, now);
             let (c, d) = self.presence_answer(a, owner, now);
             answer(env, c, Some(&d));
         } else if self.self_wait {
@@ -288,8 +309,37 @@ impl FidoPort {
         }
     }
 
-    /// Closes every touch window (`tiffin lock`). Returns how many were open.
-    pub fn lock(&mut self) -> usize { self.presence.lock() }
+    /// Notes an approval of `pid`'s wait.
+    fn note(&mut self, a: Answer, pid: u8, now: u64) {
+        if code(a) == page::OK {
+            self.approved.retain(|(p, _)| *p != pid);
+            self.approved.push((pid, now));
+        }
+    }
+
+    /// Whether `owner` may send a keyboard or mouse report that acts on the computer: within
+    /// `ACTING_MS` of its last approved wait or of the last such report, or while its window is
+    /// open. If so, the time starts again.
+    pub fn acting(&mut self, owner: crate::presence::Owner, now: u64) -> bool {
+        let recent = self.approved.iter().any(|(p, at)| *p == owner.0 && now.saturating_sub(*at) <= ACTING_MS);
+        let ok = recent || self.presence.window_left(owner, now).is_some();
+        if ok {
+            self.note(Answer::Pressed, owner.0, now);
+        }
+        ok
+    }
+
+    /// Closes every touch window and ends keyboard and mouse use (`tiffin lock`). Returns how
+    /// many apps had either.
+    pub fn lock(&mut self, now: u64) -> usize {
+        let mut pids: Vec<u8> = self.presence.windows(now).iter().map(|(p, _)| *p).collect();
+        pids.extend(self.approved.iter().filter(|(_, at)| now.saturating_sub(*at) <= ACTING_MS).map(|(p, _)| *p));
+        pids.sort_unstable();
+        pids.dedup();
+        self.approved.clear();
+        self.presence.lock();
+        pids.len()
+    }
 
     /// Open touch windows: PID and ms left.
     pub fn windows(&self, now: u64) -> Vec<(u8, u64)> { self.presence.windows(now) }
@@ -340,6 +390,7 @@ impl FidoPort {
 
     /// `pid` is being unloaded: hand back what it waits in.
     pub fn forget(&mut self, pid: u8) {
+        self.approved.retain(|(p, _)| *p != pid);
         if self.presence.forget(pid) {
             if let Some((env, _)) = self.presence_wait.take() {
                 answer(env, page::DENIED, None);

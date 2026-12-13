@@ -655,6 +655,8 @@ pub(crate) fn main_hw() -> ! {
                     Some(d) if d.len() <= router.usb.max_report(t) => {
                         if cu.device.state() != usb_device::device::UsbDeviceState::Configured {
                             fido::port::HANGUP
+                        } else if !router.usb_send_allowed(pid, t, d, tt.elapsed_ms()) {
+                            fido::port::NEEDS_TOUCH
                         } else {
                             let sent = match t {
                                 usbif::Target::Ledger => {

@@ -683,8 +683,8 @@ impl Router {
                 vec![ST_OK, self.touch_needed(&p[1..]).map_or(0, |hold| 1 + hold as u8)]
             }
             Some(&OP_LOCK) if p.len() == 1 => {
-                let n = self.fido.lock();
-                log::info!("manager: lock closed {} touch windows", n);
+                let n = self.fido.lock(self.request_at);
+                log::info!("manager: lock: {} apps need a touch again", n);
                 vec![ST_OK, n.min(255) as u8]
             }
             Some(&OP_CHALLENGE) if p.len() == 1 => self.store_simple(store_op::CHALLENGE, &[], 8, 32),
