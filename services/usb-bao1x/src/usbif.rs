@@ -14,6 +14,9 @@ use crate::fido::{HidPort, answer_port, port, port_page};
 
 /// Endpoint numbers left for apps after the router's (and the bench console's two).
 pub const FREE: usize = ENDPOINTS - 1 - if cfg!(feature = "bench") { 2 } else { 0 };
+/// What installs are checked against: a release build's room, on bench builds too. The store is
+/// the same under both, so a bench build takes what a release build takes and leaves more off.
+pub const FREE_RELEASE: usize = ENDPOINTS - 1;
 
 /// How long an APDU waits for its app to take and answer it.
 const APDU_MS: u64 = 60_000;

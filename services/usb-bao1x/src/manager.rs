@@ -203,7 +203,7 @@ pub const ST_TOUCH_REFUSED: u8 = 10;
 /// seed belongs to one app (Tiffin docs: Wallets).
 pub const ST_WALLET_TAKEN: u8 = 11;
 /// The USB interfaces the app declares don't fit next to the other stored apps' (the device
-/// has `usbif::FREE` endpoints for apps).
+/// has `usbif::FREE_RELEASE` endpoints for apps, bench builds too).
 pub const ST_USB_NO_ROOM: u8 = 12;
 
 /// Whether `new` may do something `old` (the same app, installed) may not: a permission, a
@@ -592,7 +592,7 @@ impl Router {
             log::warn!("manager: another stored app declares the same USB interface");
             return Some(store_status(StoreResult::UsbTaken));
         }
-        if !fits(&new, &stored, crate::usbif::FREE) {
+        if !fits(&new, &stored, crate::usbif::FREE_RELEASE) {
             log::warn!("manager: no room for the app's USB interfaces");
             return Some(status(ST_USB_NO_ROOM));
         }
