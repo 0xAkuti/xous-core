@@ -4028,6 +4028,7 @@ dependencies = [
  "num-traits",
  "precursor-hal",
  "rkyv 0.8.8",
+ "tiffin-manifest",
  "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
  "xous-api-names",
  "xous-ipc 0.10.12 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -7094,9 +7095,9 @@ version = "0.1.0"
 
 [[package]]
 name = "tiffin-manifest"
-version = "0.1.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b41fb9ae0c559111ebd44e22ce6f21a214d443e022864b87c9cd7fd47be697a9"
+checksum = "0ab81bec89cddb631b99b4a4d7d56ff339711fa95e31086d7b6de61c9c746097"
 dependencies = [
  "digest 0.10.7",
 ]
@@ -7533,6 +7534,7 @@ dependencies = [
  "bao1x-hal",
  "bao1x-hal-service",
  "bio-lib",
+ "digest 0.10.7",
  "frunk_core",
  "keystore-api",
  "locales",
@@ -7541,7 +7543,6 @@ dependencies = [
  "num-traits",
  "packed_struct",
  "rkyv 0.8.8",
- "sha2 0.10.8",
  "tiffin-frames",
  "tiffin-manifest",
  "usb-device",
