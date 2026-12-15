@@ -75,6 +75,8 @@ struct Helper {
     later: [u64; LATER],
     known: u32,
     more: usize,
+    /// Its chains are of 20-byte nodes.
+    wide: bool,
     /// Not done before that (`Helpers::now`).
     due: usize,
 }
@@ -127,6 +129,7 @@ pub fn start(bio: &mut BioSharedState) {
                 later: [0; LATER],
                 known: 0,
                 more: 0,
+                wide: false,
                 due: 0,
             }
         }; CORES.len()],
@@ -202,7 +205,13 @@ impl Helpers {
                     self.looks += 1;
                     return if self.looks < PATIENCE { Ok(()) } else { Err(Stuck) };
                 }
-                self.take(b.result(i))?;
+                let mut r = [0; 25];
+                let got = self.take(&mut r[..b.lanes()]);
+                if got.is_ok() {
+                    b.put(i, &r[..b.lanes()]);
+                }
+                core::hint::black_box(&mut r).fill(0);
+                got?;
                 self.asked = false;
                 self.each[self.turn].job = None;
             }
@@ -244,7 +253,7 @@ impl Helpers {
         };
         let mut differ = 0;
         for l in if h.current { b.own() } else { 0..25 } {
-            let lane = b.lane(i, 0, [0; 2], l);
+            let lane = b.lane(i, 0, [0; 3], l);
             if h.last[l] != lane || !h.started {
                 h.last[l] = lane;
                 differ |= 1 << l;
@@ -256,6 +265,11 @@ impl Helpers {
         let mut other = 0;
         if !h.current {
             let more = b.steps() - 1;
+            let wide = matches!(b, Batch::Chains20 { .. });
+            if wide != h.wide {
+                // what it has of later steps is for the other kind
+                h.known = 0;
+            }
             let mut later = [(0, 0); LATER];
             let mut count = 0;
             for step in 1..=more {
@@ -263,10 +277,11 @@ impl Helpers {
                 for (j, &lane) in lanes.iter().enumerate() {
                     // It XORs 4 and 5 with the job's, 6 and 7 with the result, whose lane 1 is complemented.
                     // It keeps these, so there should be no secret in them: 8 to 10, where the first hash
-                    // may have one, are as they come.
-                    let l = match j + 4 {
-                        n @ (4 | 5) => lane ^ b.first(n),
-                        7 | 8 => !lane,
+                    // may have one, are as they come. With 20-byte nodes: 3 and 4 with the job's, 5 to 7
+                    // with the result, which it takes as it is.
+                    let l = match (wide, j + if wide { 3 } else { 4 }) {
+                        (true, n @ (3 | 4)) | (false, n @ (4 | 5)) => lane ^ b.first(n),
+                        (false, 7 | 8) => !lane,
                         _ => lane,
                     };
                     let at = (step - 1) * STEP_LANES + j;
@@ -278,10 +293,11 @@ impl Helpers {
                     }
                 }
             }
-            if count > 0 || more != h.more {
+            if count > 0 || more != h.more || wide != h.wide {
                 h.more = more;
+                h.wide = wide;
                 other = 1 << 31;
-                add(later[..count].iter().fold((more as u32) << 29, |m, (at, _)| m | 1 << at));
+                add(later[..count].iter().fold((more as u32) << 29 | (wide as u32) << 28, |m, (at, _)| m | 1 << at));
                 for (_, l) in &later[..count] {
                     add(*l as u32);
                     add((*l >> 32) as u32);

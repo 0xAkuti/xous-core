@@ -47,7 +47,9 @@ STEP = 56
 COUNT, EVENT, MORE = 4, 8, 12
 # and, while on a job, where the next step is and how many are left
 NEXT, LEFT = STEPS + 3 * STEP, STEPS + 3 * STEP + 4
-CODE = LEFT + 4
+# whether chains are of 20-byte nodes (see HEAD)
+WIDE = LEFT + 4
+CODE = WIDE + 4
 # x2: see above. D[0] stays in registers, the other D words are in memory.
 T, U = "x8", "x9"
 D0 = ("x1", "x3")
@@ -137,6 +139,40 @@ def plane(y):
             e("sw", T, 8 * (x + 5 * y) + 4 * h - 2048, "x2")
 
 
+def later():
+    """A later step of a chain, its lanes into the state at x2 from the step at x9, with the result before
+    in x4 to x7 and x12 (its first five words, as the state had them): the 16-byte layout, then the 20-byte one."""
+    for i in range(14):
+        lane, at = 4 + i // 2, 32 + 4 * i
+        e("lw", "x10", 4 * i, "x9")
+        if lane in (6, 7):
+            e("xor", "x10", "x10", f"x{i}")
+        elif lane in (4, 5):
+            e("lw", "x11", at, "x2")
+            e("xor", "x10", "x10", "x11")
+        e("sw", "x10", at, "x2")
+    narrow = taken()
+    # lanes 1 and 2 of the result are complemented, 5 to 7 of the state aren't
+    w = ["x4", "x5", "x6", "x7", "x12"]
+    for r in w[2:]:
+        e("xori", r, r, -1)
+    for i in range(4):  # lanes 3 and 4: XORed with the job's
+        e("lw", "x10", 4 * i, "x9")
+        e("lw", "x11", 24 + 4 * i, "x2")
+        e("xor", "x10", "x10", "x11")
+        e("sw", "x10", 24 + 4 * i, "x2")
+    for k in range(6):  # lanes 5 to 7: XORed with the result's 20 bytes from byte 42 (2 into lane 5) on
+        e("lw", "x10", 16 + 4 * k, "x9")
+        if k < 5:
+            e("slli", "x11", w[k], 16)
+            e("xor", "x10", "x10", "x11")
+        if k > 0:
+            e("srli", "x11", w[k - 1], 16)
+            e("xor", "x10", "x10", "x11")
+        e("sw", "x10", 40 + 4 * k, "x2")
+    return narrow, taken()
+
+
 def taken():
     out = code[:]
     code.clear()
@@ -166,16 +202,18 @@ HEAD = """# Keccak-f[1600] for a BIO core. Written by keccak_bio.py: change that
 #     wanted (bits 30:25) and which lanes of the state differ from its last job's (24:0), then
 #     two words for each of those
 #   - if that first word's bit 31 is set, takes a word with how many hashes each job is after the first
-#     (30:29) and which lanes of those steps differ from what it has (20:0), then two words for each of those
+#     (30:29), whether its nodes are of 20 bytes (28) and which lanes of those steps differ from what it has
+#     (20:0), then two words for each of those
 # A job is a chain of up to four hashes. A step after the first has seven lanes, for lanes 4 to 10 of its
 # state: 4 and 5 are XORed with the job's, 6 and 7 with the result so far (lanes 0 and 1, the second of
-# them complemented). Its other lanes are the job's.
+# them complemented). Its other lanes are the job's. With 20-byte nodes a step has five, for lanes 3 to 7:
+# 3 and 4 are XORed with the job's, and the result's first 20 bytes into bytes 42 to 61.
 # The host sets and clears the events (a core that set one could miss another's), so it decides
 # which core uses the FIFO. Six lanes of states and results are complemented (1 2 8 12 17 20).
 """
 
 
-def text(first, rest):
+def text(first, rest, narrow, wide):
     out = [HEAD + "    .option push", "    .option norelax", "    .option norvc", "keccak_bio:", "    beq x0, x0, .Linit",
            f"    .org keccak_bio + {RC_AT + 8}"]
     for c in reversed(RC):  # k = 1 is the last round
@@ -192,6 +230,7 @@ def text(first, rest):
     lw x4, 0(x7)
     lw x5, 4(x7)
     lw x6, 8(x7)
+    lw x12, 16(x7)
     lw x7, 12(x7)
     beq x0, x0, .Lcopy
 .Llast:
@@ -232,21 +271,17 @@ def text(first, rest):
 """.strip("\n").split("\n")
     for i in range(25):
         out += [f"    lw x10, {4 * i}(x8)", f"    lw x11, {4 * i}(x9)", f"    sw x10, {4 * i}(x2)", f"    sw x11, {100 + 4 * i}(x2)"]
-    out += ["    .option norvc", "    beq x3, x0, .Lround", "    mv x9, x3", "    .option rvc"]
-    for i in range(14):
-        lane, at = 4 + i // 2, 32 + 4 * i
-        out.append(f"    lw x10, {4 * i}(x9)")
-        if lane in (6, 7):
-            out += [f"    xor x10, x10, x{i}", f"    sw x10, {at}(x2)"]
-        elif lane in (4, 5):
-            out += [f"    lw x11, {at}(x2)", "    xor x10, x10, x11", f"    sw x10, {at}(x2)"]
-        else:
-            out.append(f"    sw x10, {at}(x2)")
+    out += ["    .option norvc", "    beq x3, x0, .Lround", "    mv x9, x3", f"    lw x8, {WIDE}(x0)",
+            "    bne x8, x0, .Lwide", "    .option rvc"]
+    out += [show(i) for i in narrow]
+    out += ["    .option norvc", "    beq x0, x0, .Lround", ".Lwide:", "    .option rvc"]
+    out += [show(i) for i in wide]
     out += ["    .option norvc", "    beq x0, x0, .Lround"]
     out += f"""
 .Linit:
     sw x0, {COUNT}(x0)
     sw x0, {MORE}(x0)
+    sw x0, {WIDE}(x0)
     srli x5, x31, 30            # the core's number
     li x6, 256
     sll x6, x6, x5
@@ -291,6 +326,9 @@ def text(first, rest):
     mv x5, x17
     srli x4, x5, 29
     sw x4, {MORE}(x0)
+    slli x4, x5, 3
+    srli x4, x4, 31
+    sw x4, {WIDE}(x0)
     slli x5, x5, 11
     srli x5, x5, 11
     li x7, {STEPS}
@@ -367,11 +405,50 @@ def check(first, rest):
     print(f"ok: {len(first)} and {len(rest)} instructions a round, at most {24 * (clocks(first) + clocks(rest) + 34)} clocks a permutation")
 
 
+def check_later(narrow, wide):
+    """The later steps against what the Keccak server says they are (`keccak.rs`, `Batch::lane`)."""
+    for i in narrow + wide:
+        if i[0] in ("slli", "srli", "xori"):
+            assert i[3] % 32 != 20, i
+        if i[0] == "lw":  # compressed for x8 to x15 and offsets to 124, else the erratum's field
+            assert i[1] in ("x10", "x11") and i[3] == "x9" and i[2] < 128 or i[2] % 32 != 20, i
+    random.seed(2)
+    M = 2**64 - 1
+    flip = lambda s: [v ^ M if i in COMPLEMENTED else v for i, v in enumerate(s)]
+    lane = lambda mem, at: mem[at // 4] | mem[at // 4 + 1] << 32
+    for block, own in ((narrow, range(4, 11)), (wide, range(3, 8))):
+        for _ in range(20):
+            job = [random.getrandbits(64) for _ in range(25)]  # the first step's state
+            step = [random.getrandbits(64) for _ in range(7)]  # as the server sends it
+            result = [random.getrandbits(64) for _ in range(25)]
+            mem = [random.getrandbits(32) for _ in range(1024)]
+            state = flip(job)
+            mem[STATE // 4:STATE // 4 + 50] = [w for v in state for w in (v & 0xFFFFFFFF, v >> 32)]
+            mem[STEPS // 4:STEPS // 4 + 14] = [w for v in step for w in (v & 0xFFFFFFFF, v >> 32)]
+            got = [w for v in flip(result) for w in (v & 0xFFFFFFFF, v >> 32)]
+            regs = {f"x{i}": random.getrandbits(32) for i in range(16)}
+            regs.update(x2=STATE + 2048 * 24, x9=STEPS, x4=got[0], x5=got[1], x6=got[2], x7=got[3], x12=got[4])
+            run(block, regs, mem)
+            want = state[:]
+            if block is narrow:
+                # the server sends 4 and 5 XORed with the job's first lanes, 7 and 8 complemented (keccak_bio.rs)
+                for n in own:
+                    want[n] = step[n - 4] ^ {4: job[4], 5: job[5], 6: result[0], 7: result[1] ^ M}.get(n, 0)
+            else:
+                node = int.from_bytes((result[0] | result[1] << 64 | result[2] << 128).to_bytes(24, "little")[:20], "little")
+                placed = node << 16
+                for n in own:
+                    want[n] = step[n - 3] ^ (job[n] if n < 5 else placed >> (64 * (n - 5)) & M)
+            assert [lane(mem, STATE + 8 * n) for n in range(25)] == want, "wrong later step"
+
+
 if __name__ == "__main__":
     first, rest = build()
     check(first, rest)
+    narrow, wide = later()
+    check_later(narrow, wide)
     if "--check" in sys.argv:
-        assert open(OUT).read() == text(first, rest), "keccak_bio.S isn't what keccak_bio.py writes"
+        assert open(OUT).read() == text(first, rest, narrow, wide), "keccak_bio.S isn't what keccak_bio.py writes"
     else:
         with open(OUT, "w") as f:
-            f.write(text(first, rest))
+            f.write(text(first, rest, narrow, wide))

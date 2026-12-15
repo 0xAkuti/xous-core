@@ -12,6 +12,7 @@
 //! - opcode 0, `valid` states of 25 little-endian lanes from the start of the memory. Each is permuted; its
 //!   first `offset` lanes (25 if none) are the result and the others are undefined.
 //! - opcode 1, `valid` chains of `offset` hashes: a head of 64 lanes, then a job of 6 for each ([`Batch`]).
+//! - opcode 2, the same for chains of 20-byte nodes ([`Batch::Chains20`]).
 //!
 //! Done: `valid` comes back unchanged; refused: none.
 
@@ -25,6 +26,7 @@ pub type State = [u64; 25];
 const SERVER_NAME: &str = "_Tiffin Keccak_";
 const OP_PERMUTE: usize = 0;
 const OP_CHAINS: usize = 1;
+const OP_CHAINS_20: usize = 2;
 /// Most states (about 10 ms of work) and chains (65 ms) of one request.
 const MAX_STATES: usize = 512;
 const MAX_JOBS: usize = 1024;
@@ -36,6 +38,10 @@ type Job = [u64; 6];
 pub const STEPS: usize = 4;
 /// The lanes of its state a later hash of a chain has from the head.
 pub const STEP_LANES: usize = 7;
+/// The same, for 20-byte nodes.
+pub const STEP_LANES_20: usize = 5;
+/// The first lanes of a result a later hash of a chain may need.
+pub type Last = [u64; 3];
 
 const MSG: usize = 0x400;
 const HOUT: usize = 0x600;
@@ -81,15 +87,21 @@ fn rounds(a: &mut State, buffer: &mut State, round: usize, n: usize) {
     unsafe { tiffin_keccak_rv32(a.as_mut_ptr(), buffer.as_mut_ptr(), rc.start, rc.end) }
 }
 
-/// The last round's first two lanes.
-fn last_round(a: &State) -> [u64; 2] {
+/// The last round's first three lanes.
+fn last_round(a: &State) -> Last {
     let c = |x: usize| a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
     let (c0, c1, c2, c3, c4) = (c(0), c(1), c(2), c(3), c(4));
     let b0 = a[0] ^ c4 ^ c1.rotate_left(1);
     let b1 = (a[6] ^ c0 ^ c2.rotate_left(1)).rotate_left(44);
     let b2 = (a[12] ^ c1 ^ c3.rotate_left(1)).rotate_left(43);
     let b3 = (a[18] ^ c2 ^ c4.rotate_left(1)).rotate_left(21);
-    [b0 ^ (!b1 & b2) ^ RC[23], b1 ^ (!b2 & b3)]
+    let b4 = (a[24] ^ c3 ^ c0.rotate_left(1)).rotate_left(14);
+    [b0 ^ (!b1 & b2) ^ RC[23], b1 ^ (!b2 & b3), b2 ^ (!b3 & b4)]
+}
+
+/// A result's first 20 bytes as lanes 5 to 7 of a state have them: from byte 42 on.
+fn placed(r: &[u64]) -> [u64; 3] {
+    [r[0] << 16, r[0] >> 48 | r[1] << 16, r[1] >> 48 | (r[2] & 0xffff_ffff) << 16]
 }
 
 /// What is asked for, and where the results go: a job's only once it is done.
@@ -101,20 +113,26 @@ pub enum Batch<'a> {
     /// first state. Of the later ones, lanes 4 and 5 get the same, and 6 and 7 the first two lanes of the
     /// result before. The last result's first two lanes replace the job's first two.
     Chains { head: &'a Head, jobs: &'a mut [Job], steps: usize },
+    /// Chains of hashes of 20-byte nodes from byte 42 on (after a 20-byte key and a 22-byte address), of
+    /// `steps` hashes. As `Chains`, but later ones have lanes 3 to 7 from the head, from lane 25 on. A job's
+    /// first five lanes are XORed into lanes 3 to 7 of its first state; in a later one, its first two into
+    /// lanes 3 and 4, and the result before's first 20 bytes into bytes 42 to 61. The last result's 20 bytes
+    /// replace the job's lanes 2 to 4 as they would be XORed into lanes 5 to 7.
+    Chains20 { head: &'a Head, jobs: &'a mut [Job], steps: usize },
 }
 
 impl Batch<'_> {
     pub fn len(&self) -> usize {
         match self {
             Batch::States { states, .. } => states.len(),
-            Batch::Chains { jobs, .. } => jobs.len(),
+            Batch::Chains { jobs, .. } | Batch::Chains20 { jobs, .. } => jobs.len(),
         }
     }
 
     pub fn steps(&self) -> usize {
         match self {
             Batch::States { .. } => 1,
-            Batch::Chains { steps, .. } => *steps,
+            Batch::Chains { steps, .. } | Batch::Chains20 { steps, .. } => *steps,
         }
     }
 
@@ -123,6 +141,7 @@ impl Batch<'_> {
         match self {
             Batch::States { lanes, .. } => *lanes,
             Batch::Chains { .. } => 2,
+            Batch::Chains20 { .. } => 3,
         }
     }
 
@@ -131,12 +150,13 @@ impl Batch<'_> {
         match self {
             Batch::States { .. } => 0..25,
             Batch::Chains { .. } => 4..4 + STEP_LANES,
+            Batch::Chains20 { .. } => 3..3 + STEP_LANES_20,
         }
     }
 
     /// Lane `n` of the state of job `i`'s hash `step`; `last`: the result before it.
     #[inline(always)]
-    pub fn lane(&self, i: usize, step: usize, last: [u64; 2], n: usize) -> u64 {
+    pub fn lane(&self, i: usize, step: usize, last: Last, n: usize) -> u64 {
         match self {
             Batch::States { states, .. } => states[i][n],
             Batch::Chains { head, jobs, .. } => {
@@ -149,14 +169,20 @@ impl Batch<'_> {
                     _ => common,
                 }
             }
+            Batch::Chains20 { head, jobs, .. } => match n {
+                3..=7 if step == 0 => head[n] ^ jobs[i][n - 3],
+                3 | 4 => head[20 + STEP_LANES_20 * step + n - 3] ^ jobs[i][n - 3],
+                5..=7 => head[20 + STEP_LANES_20 * step + n - 3] ^ placed(&last)[n - 5],
+                _ => head[n],
+            },
         }
     }
 
     /// That state.
-    fn state(&self, i: usize, step: usize, last: [u64; 2], out: &mut State) {
+    fn state(&self, i: usize, step: usize, last: Last, out: &mut State) {
         match self {
             Batch::States { states, .. } => *out = states[i],
-            Batch::Chains { head, .. } => {
+            Batch::Chains { head, .. } | Batch::Chains20 { head, .. } => {
                 out.copy_from_slice(&head[..25]);
                 for n in self.own() {
                     out[n] = self.lane(i, step, last, n);
@@ -168,24 +194,27 @@ impl Batch<'_> {
     /// Lane `n` of the first hashes' states, but for the jobs' part.
     pub fn first(&self, n: usize) -> u64 {
         match self {
-            Batch::Chains { head, .. } => head[n],
+            Batch::Chains { head, .. } | Batch::Chains20 { head, .. } => head[n],
             _ => 0,
         }
     }
 
-    /// Lanes 4 to 10 of the states of hash `step` (not the first), but for the jobs' part.
+    /// Lanes 4 to 10 (with 20-byte nodes, 3 to 7) of the states of hash `step` (not the first), but for the
+    /// jobs' part.
     pub fn later(&self, step: usize) -> Option<&[u64]> {
         match self {
             Batch::Chains { head, .. } => head.get(18 + STEP_LANES * step..)?.get(..STEP_LANES),
+            Batch::Chains20 { head, .. } => head.get(20 + STEP_LANES_20 * step..)?.get(..STEP_LANES_20),
             _ => None,
         }
     }
 
-    /// Where job `i`'s result goes; written to only at its end.
-    pub fn result(&mut self, i: usize) -> &mut [u64] {
+    /// Job `i`'s result, its first [`lanes`](Self::lanes) lanes; where it goes is written to only now.
+    pub fn put(&mut self, i: usize, r: &[u64]) {
         match self {
-            Batch::States { states, lanes } => &mut states[i][..*lanes],
-            Batch::Chains { jobs, .. } => &mut jobs[i][..2],
+            Batch::States { states, lanes } => states[i][..*lanes].copy_from_slice(r),
+            Batch::Chains { jobs, .. } => jobs[i][..2].copy_from_slice(r),
+            Batch::Chains20 { jobs, .. } => jobs[i][2..5].copy_from_slice(&placed(r)),
         }
     }
 }
@@ -231,7 +260,7 @@ impl Engine {
     }
 
     /// Starts on hash `step` of job `i`. The engine takes a lane's high word first.
-    fn start(&mut self, b: &Batch, i: usize, step: usize, last: [u64; 2]) {
+    fn start(&mut self, b: &Batch, i: usize, step: usize, last: Last) {
         for n in if self.started { b.own() } else { 0..25 } {
             let l = b.lane(i, step, last, n);
             if self.last[n] != l {
@@ -297,9 +326,14 @@ impl Keccak {
         let mut try_all = |k: &mut Self, mut helpers: Option<&mut Helpers>| {
             let mut states = Box::new(states);
             k.work(&mut Batch::States { states: &mut states[..], lanes: 25 }, helpers.as_deref_mut());
-            let mut jobs = [jobs; 2];
-            for (j, steps) in jobs.iter_mut().zip([STEPS, 2]) {
-                k.work(&mut Batch::Chains { head: &head, jobs: &mut j[..], steps }, helpers.as_deref_mut());
+            let mut jobs = [jobs; 4];
+            for (n, (j, steps)) in jobs.iter_mut().zip([STEPS, 2, STEPS, 1]).enumerate() {
+                let mut b = if n < 2 {
+                    Batch::Chains { head: &head, jobs: &mut j[..], steps }
+                } else {
+                    Batch::Chains20 { head: &head, jobs: &mut j[..], steps }
+                };
+                k.work(&mut b, helpers.as_deref_mut());
             }
             (states, jobs)
         };
@@ -347,21 +381,22 @@ impl Keccak {
             if let Some(e) = &mut self.engine {
                 since += 1;
                 if let Some((i, step)) = hard.filter(|_| since > ENGINE_STRIDES && e.done()) {
+                    let mut last = [0; 25];
+                    e.read(&mut last[..lanes]);
                     if step + 1 < steps {
-                        let mut last = [0; 2];
-                        e.read(&mut last);
-                        e.start(b, i, step + 1, last);
+                        e.start(b, i, step + 1, [last[0], last[1], last[2]]);
                         hard = Some((i, step + 1));
                         since = 0;
                         waited = 0;
                     } else {
-                        e.read(b.result(i));
+                        b.put(i, &last[..lanes]);
                         hard = None;
                     }
+                    core::hint::black_box(&mut last).fill(0);
                 }
                 // the CPU is faster, so a last one is its
                 if hard.is_none() && !broken && next + 1 < b.len() {
-                    e.start(b, next, 0, [0; 2]);
+                    e.start(b, next, 0, [0; 3]);
                     hard = Some((next, 0));
                     next += 1;
                     since = 0;
@@ -383,7 +418,7 @@ impl Keccak {
                 let i = again.iter_mut().find_map(|a| a.take()).or((next < b.len()).then_some(next));
                 next += (i == Some(next)) as usize;
                 if let Some(i) = i {
-                    b.state(i, 0, [0; 2], &mut self.state);
+                    b.state(i, 0, [0; 3], &mut self.state);
                     flip(&mut self.state);
                     soft = Some((i, 0, 0));
                 }
@@ -397,10 +432,10 @@ impl Keccak {
                 // the last rounds
                 (Some((i, step, round)), _) => {
                     soft = None;
-                    if lanes > 2 {
+                    if lanes > 3 {
                         rounds(&mut self.state, &mut self.buffer, round, STRIDE);
                         flip(&mut self.state);
-                        b.result(i).copy_from_slice(&self.state[..lanes]);
+                        b.put(i, &self.state[..lanes]);
                     } else {
                         rounds(&mut self.state, &mut self.buffer, round, STRIDE - 1);
                         flip(&mut self.buffer);
@@ -410,7 +445,7 @@ impl Keccak {
                             flip(&mut self.state);
                             soft = Some((i, step + 1, 0));
                         } else {
-                            b.result(i).copy_from_slice(&last[..lanes]);
+                            b.put(i, &last[..lanes]);
                         }
                     }
                 }
@@ -480,7 +515,7 @@ fn asked<'a>(m: &mut xous::MemoryMessage, count: usize) -> Option<Batch<'a>> {
             let states = unsafe { core::slice::from_raw_parts_mut(start as *mut State, count) };
             Some(Batch::States { states, lanes })
         }
-        OP_CHAINS => {
+        OP_CHAINS | OP_CHAINS_20 => {
             let steps = offset?;
             if count > MAX_JOBS || size_of::<Head>() + count * size_of::<Job>() > room || steps > STEPS {
                 return None;
@@ -490,7 +525,7 @@ fn asked<'a>(m: &mut xous::MemoryMessage, count: usize) -> Option<Batch<'a>> {
                 let jobs = start.add(size_of::<Head>()) as *mut Job;
                 (&*(start as *const Head), core::slice::from_raw_parts_mut(jobs, count))
             };
-            Some(Batch::Chains { head, jobs, steps })
+            Some(if m.id == OP_CHAINS { Batch::Chains { head, jobs, steps } } else { Batch::Chains20 { head, jobs, steps } })
         }
         _ => None,
     }

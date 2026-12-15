@@ -6,10 +6,12 @@
 #     wanted (bits 30:25) and which lanes of the state differ from its last job's (24:0), then
 #     two words for each of those
 #   - if that first word's bit 31 is set, takes a word with how many hashes each job is after the first
-#     (30:29) and which lanes of those steps differ from what it has (20:0), then two words for each of those
+#     (30:29), whether its nodes are of 20 bytes (28) and which lanes of those steps differ from what it has
+#     (20:0), then two words for each of those
 # A job is a chain of up to four hashes. A step after the first has seven lanes, for lanes 4 to 10 of its
 # state: 4 and 5 are XORed with the job's, 6 and 7 with the result so far (lanes 0 and 1, the second of
-# them complemented). Its other lanes are the job's.
+# them complemented). Its other lanes are the job's. With 20-byte nodes a step has five, for lanes 3 to 7:
+# 3 and 4 are XORed with the job's, and the result's first 20 bytes into bytes 42 to 61.
 # The host sets and clears the events (a core that set one could miss another's), so it decides
 # which core uses the FIFO. Six lanes of states and results are complemented (1 2 8 12 17 20).
     .option push
@@ -42,7 +44,7 @@ keccak_bio:
     .word 0x0000808a, 0x80000000
     .word 0x00008082, 0x00000000
     .word 0x00000001, 0x00000000
-    .org keccak_bio + 832
+    .org keccak_bio + 836
 .Lstep:
     addi x8, x8, -1
     sw x8, 828(x0)
@@ -53,6 +55,7 @@ keccak_bio:
     lw x4, 0(x7)
     lw x5, 4(x7)
     lw x6, 8(x7)
+    lw x12, 16(x7)
     lw x7, 12(x7)
     beq x0, x0, .Lcopy
 .Llast:
@@ -778,6 +781,8 @@ keccak_bio:
     .option norvc
     beq x3, x0, .Lround
     mv x9, x3
+    lw x8, 832(x0)
+    bne x8, x0, .Lwide
     .option rvc
     lw x10, 0(x9)
     lw x11, 32(x2)
@@ -821,9 +826,65 @@ keccak_bio:
     sw x10, 84(x2)
     .option norvc
     beq x0, x0, .Lround
+.Lwide:
+    .option rvc
+    xori x6, x6, -1
+    xori x7, x7, -1
+    xori x12, x12, -1
+    lw x10, 0(x9)
+    lw x11, 24(x2)
+    xor x10, x10, x11
+    sw x10, 24(x2)
+    lw x10, 4(x9)
+    lw x11, 28(x2)
+    xor x10, x10, x11
+    sw x10, 28(x2)
+    lw x10, 8(x9)
+    lw x11, 32(x2)
+    xor x10, x10, x11
+    sw x10, 32(x2)
+    lw x10, 12(x9)
+    lw x11, 36(x2)
+    xor x10, x10, x11
+    sw x10, 36(x2)
+    lw x10, 16(x9)
+    slli x11, x4, 16
+    xor x10, x10, x11
+    sw x10, 40(x2)
+    lw x10, 20(x9)
+    slli x11, x5, 16
+    xor x10, x10, x11
+    srli x11, x4, 16
+    xor x10, x10, x11
+    sw x10, 44(x2)
+    lw x10, 24(x9)
+    slli x11, x6, 16
+    xor x10, x10, x11
+    srli x11, x5, 16
+    xor x10, x10, x11
+    sw x10, 48(x2)
+    lw x10, 28(x9)
+    slli x11, x7, 16
+    xor x10, x10, x11
+    srli x11, x6, 16
+    xor x10, x10, x11
+    sw x10, 52(x2)
+    lw x10, 32(x9)
+    slli x11, x12, 16
+    xor x10, x10, x11
+    srli x11, x7, 16
+    xor x10, x10, x11
+    sw x10, 56(x2)
+    lw x10, 36(x9)
+    srli x11, x12, 16
+    xor x10, x10, x11
+    sw x10, 60(x2)
+    .option norvc
+    beq x0, x0, .Lround
 .Linit:
     sw x0, 4(x0)
     sw x0, 12(x0)
+    sw x0, 832(x0)
     srli x5, x31, 30            # the core's number
     li x6, 256
     sll x6, x6, x5
@@ -868,6 +929,9 @@ keccak_bio:
     mv x5, x17
     srli x4, x5, 29
     sw x4, 12(x0)
+    slli x4, x5, 3
+    srli x4, x4, 31
+    sw x4, 832(x0)
     slli x5, x5, 11
     srli x5, x5, 11
     li x7, 656
