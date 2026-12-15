@@ -119,7 +119,7 @@ pub const OP_LOG: u8 = 0x2f;
 /// Tiffin's firmware version, reported in the app list: `YYYY.MM.DD.N`, the date and that day's
 /// build number from 1. Bump N for every build that behaves differently (host tools gate features
 /// on it), even on the same day.
-pub const FIRMWARE_VERSION: &str = "2026.12.14.1";
+pub const FIRMWARE_VERSION: &str = "2026.12.15.1";
 const _: () = assert!(version_ok(FIRMWARE_VERSION.as_bytes()), "FIRMWARE_VERSION must be YYYY.MM.DD.N");
 /// `YYYY.MM.DD.N`: digits in groups of 4, 2, 2 and at least 1, N not starting with 0.
 const fn version_ok(v: &[u8]) -> bool {
